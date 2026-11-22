@@ -12,6 +12,8 @@ use crate::{
 
 pub struct Model {
     pub(crate) map: Mmap,
+    /// Native expert sidecar from `native::attach`; experts read from the GGUF without it.
+    pub(crate) experts: Option<Mmap>,
     pub(crate) config: Config,
     pub(crate) schedule: Schedule,
     pub(crate) layers: Vec<Layer>,
@@ -385,6 +387,7 @@ impl Model {
         }
         Ok(Self {
             map,
+            experts: None,
             config,
             schedule,
             layers,
@@ -394,6 +397,46 @@ impl Model {
             output_norm,
             output_query,
         })
+    }
+
+    /// Bytes that the layers' `gate_up` and `down` tensors index into.
+    pub(crate) fn expert_map(&self) -> &[u8] {
+        self.experts.as_deref().unwrap_or(&self.map)
+    }
+
+    /// Use routed experts from a sidecar written by `convert_experts` instead of the
+    /// GGUF's Q8_0 experts.
+    pub fn attach_experts(&mut self, path: impl AsRef<Path>) -> Result<()> {
+        crate::native::attach(self, path.as_ref())
+    }
+
+    /// Convert the native checkpoint's routed experts into a sidecar for `attach_experts`.
+    pub fn convert_experts(
+        &self,
+        checkpoint: impl AsRef<Path>,
+        out: impl AsRef<Path>,
+    ) -> Result<()> {
+        crate::native::convert(self, checkpoint.as_ref(), out.as_ref())
+    }
+
+    /// Decode the first `count` rows of one expert's `gate_up` (or `down`) matrix.
+    pub fn expert_rows(
+        &self,
+        layer: usize,
+        expert: usize,
+        down: bool,
+        count: usize,
+    ) -> Result<Vec<Vec<f32>>> {
+        let layer = self.layers.get(layer).context("no such layer")?;
+        ensure!(expert < layer.router.rows(), "no such expert");
+        let (tensor, rows) = if down {
+            (layer.down, self.config.width)
+        } else {
+            (layer.gate_up, 2 * layer.expert_width)
+        };
+        (expert * rows..expert * rows + count.min(rows))
+            .map(|row| tensor.row(self.expert_map(), row))
+            .collect()
     }
 
     pub fn schedule(&self) -> &Schedule {

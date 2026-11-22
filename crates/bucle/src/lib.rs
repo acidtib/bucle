@@ -1,6 +1,7 @@
 mod forward;
 mod gguf;
 mod model;
+mod native;
 mod state;
 mod tensor;
 

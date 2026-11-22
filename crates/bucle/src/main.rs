@@ -40,6 +40,28 @@ enum Command {
         #[arg(long)]
         replay_decode_tokens: Option<PathBuf>,
     },
+    /// Convert the native checkpoint's NVFP4/MXFP8 experts into a sidecar for --experts.
+    ConvertExperts {
+        model: PathBuf,
+        /// Directory holding model-00001-of-00001.safetensors.
+        checkpoint: PathBuf,
+        out: PathBuf,
+    },
+    /// Dump decoded expert weight rows as little-endian F32, for verifying a conversion.
+    ExpertRows {
+        model: PathBuf,
+        #[arg(long)]
+        experts: Option<PathBuf>,
+        #[arg(long)]
+        layer: usize,
+        #[arg(long)]
+        expert: usize,
+        /// `gate-up` or `down`.
+        #[arg(long)]
+        matrix: String,
+        #[arg(long, default_value_t = 16)]
+        rows: usize,
+    },
 }
 
 #[cfg(feature = "cuda")]
@@ -64,6 +86,9 @@ struct Input {
     /// Write the selected expert IDs as little-endian I32 [token][visit][expert].
     #[arg(long)]
     dump_routes: Option<PathBuf>,
+    /// Routed experts from a sidecar written by `convert-experts` (native NVFP4/MXFP8).
+    #[arg(long)]
+    experts: Option<PathBuf>,
     #[cfg(feature = "cuda")]
     #[arg(long, value_enum, default_value = "cpu")]
     device: Device,
@@ -141,8 +166,35 @@ fn main() -> Result<()> {
         | Command::Decode { input, .. }
         | Command::Trace(input)
         | Command::Bench { input, .. } => input,
+        Command::ConvertExperts {
+            model,
+            checkpoint,
+            out,
+        } => return Model::load(model)?.convert_experts(checkpoint, out),
+        Command::ExpertRows {
+            model,
+            experts,
+            layer,
+            expert,
+            matrix,
+            rows,
+        } => {
+            let mut model = Model::load(model)?;
+            if let Some(path) = experts {
+                model.attach_experts(path)?;
+            }
+            let mut output = BufWriter::new(io::stdout().lock());
+            for row in model.expert_rows(*layer, *expert, matrix == "down", *rows)? {
+                write_row(&mut output, &row, true)?;
+            }
+            output.flush()?;
+            return Ok(());
+        }
     };
-    let model = Model::load(&input.model)?;
+    let mut model = Model::load(&input.model)?;
+    if let Some(path) = &input.experts {
+        model.attach_experts(path)?;
+    }
     #[cfg(feature = "cuda")]
     if matches!(input.device, Device::Cuda) {
         let steps = match &command {

@@ -335,7 +335,15 @@ impl Model {
             )?;
         }
         rms(&mut mlp, Some(&layer.mlp_norm), config.epsilon);
-        let mlp = moe(map, config, layer, &mlp, forced, selected)?;
+        let mlp = moe(
+            map,
+            self.expert_map(),
+            config,
+            layer,
+            &mlp,
+            forced,
+            selected,
+        )?;
         add(&mut token.cur, conv_mlp.apply(mlp, &layer.conv[3], None));
         Ok(())
     }
@@ -516,6 +524,7 @@ fn attention(
 
 fn moe(
     map: &[u8],
+    experts_map: &[u8],
     config: &Config,
     layer: &Layer,
     input: &[f32],
@@ -572,12 +581,12 @@ fn moe(
         let start = expert * 2 * width;
         let gate_up = layer
             .gate_up
-            .project(map, input, start..start + 2 * width)?;
+            .project(experts_map, input, start..start + 2 * width)?;
         let active = situ(config, &gate_up, width);
         let start = expert * config.width;
         let down = layer
             .down
-            .project(map, &active, start..start + config.width)?;
+            .project(experts_map, &active, start..start + config.width)?;
         let weight = (prob / sum) * scale;
         for (output, down) in output.iter_mut().zip(down) {
             *output += down * weight;

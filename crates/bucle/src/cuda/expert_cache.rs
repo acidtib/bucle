@@ -10,9 +10,9 @@ use crate::{
 };
 
 use super::{
-    BATCH, Device, Matrix, THREADS, Vector,
+    BATCH, Device, KIND_Q8_REPACKED, Matrix, THREADS, Vector,
     experts::{ExpertWork, Group},
-    grid,
+    grid, repack_expert, repackable,
 };
 
 const MIB: usize = 1024 * 1024;
@@ -31,6 +31,9 @@ pub(super) struct Admission {
 }
 
 struct Policy {
+    /// Layers whose experts fit the uniform slot size. With native experts, slots match
+    /// the NVFP4 layers and the larger MXFP8 layers stay on the CPU.
+    cacheable: Vec<bool>,
     resident: Vec<Option<Resident>>,
     lookup: HashMap<Key, usize>,
     frequency: Vec<Vec<usize>>,
@@ -47,8 +50,13 @@ pub(super) struct CacheStats {
 }
 
 impl Policy {
-    fn new(experts_per_layer: impl IntoIterator<Item = usize>, slots: usize) -> Self {
+    fn new(
+        experts_per_layer: impl IntoIterator<Item = usize>,
+        cacheable: Vec<bool>,
+        slots: usize,
+    ) -> Self {
         Self {
+            cacheable,
             resident: (0..slots).map(|_| None).collect(),
             lookup: HashMap::with_capacity(slots),
             frequency: experts_per_layer
@@ -67,6 +75,12 @@ impl Policy {
         groups: &mut [Group],
     ) -> Result<Option<Admission>> {
         self.visit += 1;
+        if !self.cacheable.get(layer).copied().unwrap_or(false) {
+            for group in groups {
+                group.cache_slot = None;
+            }
+            return Ok(None);
+        }
         let epoch = position / AGE_INTERVAL;
         if epoch != self.epoch {
             let shift = epoch - self.epoch;
@@ -167,24 +181,42 @@ impl ExpertCache {
             .checked_mul(MIB)
             .context("expert cache budget is too large")?;
         let mut experts_per_layer = Vec::new();
-        let mut gate_bytes = 0;
-        let mut down_bytes = 0;
+        let mut sizes = Vec::new();
         let mut scratch = 0;
         for layer in &model.layers {
             let count = layer.router.rows();
             experts_per_layer.push(count);
             ensure!(
-                matches!(layer.gate_up.shape().0, Kind::Q8)
-                    && matches!(layer.down.shape().0, Kind::Q8),
-                "the CUDA expert cache requires Q8_0 expert weights"
+                matches!(layer.gate_up.shape().0, Kind::Q8 | Kind::Nv4 | Kind::Mx8)
+                    && matches!(layer.down.shape().0, Kind::Q8 | Kind::Nv4 | Kind::Mx8),
+                "the CUDA expert cache requires Q8_0, NVFP4 or MXFP8 expert weights"
             );
-            gate_bytes = gate_bytes.max(layer.gate_up.range().len() / count);
-            down_bytes = down_bytes.max(layer.down.range().len() / count);
+            ensure!(
+                repackable(model.config.width) && repackable(layer.expert_width),
+                "the CUDA expert cache requires expert widths divisible by 128"
+            );
+            sizes.push((
+                layer.gate_up.range().len() / count,
+                layer.down.range().len() / count,
+            ));
             scratch =
                 scratch.max(model.config.width * layer.experts_used * BATCH * size_of::<f32>());
         }
+        // Uniform slots sized for the smallest expert format; layers with larger experts
+        // are not cached.
+        let (gate_bytes, down_bytes) =
+            sizes.iter().copied().min().context("model has no layers")?;
+        let cacheable: Vec<bool> = sizes
+            .iter()
+            .map(|&size| size == (gate_bytes, down_bytes))
+            .collect();
         let slot_bytes = gate_bytes + down_bytes;
-        let count = (budget / slot_bytes).min(experts_per_layer.iter().sum());
+        let cacheable_experts: usize = experts_per_layer
+            .iter()
+            .zip(&cacheable)
+            .filter_map(|(&count, &cacheable)| cacheable.then_some(count))
+            .sum();
+        let count = (budget / slot_bytes).min(cacheable_experts);
         ensure!(
             count > 0,
             "expert cache budget is too small for one expert ({slot_bytes} bytes)"
@@ -202,13 +234,13 @@ impl ExpertCache {
                 Ok(Slot {
                     gate_up: Matrix {
                         data: device.buffer(gate_bytes)?,
-                        kind: 3,
+                        kind: KIND_Q8_REPACKED,
                         width: 0,
                         rows: 0,
                     },
                     down: Matrix {
                         data: device.buffer(down_bytes)?,
-                        kind: 3,
+                        kind: KIND_Q8_REPACKED,
                         width: 0,
                         rows: 0,
                     },
@@ -225,7 +257,7 @@ impl ExpertCache {
             })
             .collect::<Result<_>>()?;
         Ok(Self {
-            policy: Policy::new(experts_per_layer, count),
+            policy: Policy::new(experts_per_layer, cacheable, count),
             slots,
             staging,
             next_staging: 0,
@@ -331,12 +363,13 @@ impl ExpertCache {
 
     pub fn upload(&mut self, model: &Model, layer: &Layer, admission: Admission) -> Result<()> {
         let expert = admission.key.1;
-        let gate_up = layer
-            .gate_up
-            .expert_bytes(&model.map, expert, 2 * layer.expert_width)?;
+        let gate_up =
+            layer
+                .gate_up
+                .expert_bytes(model.expert_map(), expert, 2 * layer.expert_width)?;
         let down = layer
             .down
-            .expert_bytes(&model.map, expert, model.config.width)?;
+            .expert_bytes(model.expert_map(), expert, model.config.width)?;
         let slot = self
             .slots
             .get_mut(admission.slot)
@@ -346,18 +379,30 @@ impl ExpertCache {
             .get_mut(self.next_staging)
             .context("CUDA expert staging slot")?;
         self.next_staging = (self.next_staging + 1) % STAGING_BUFFERS;
-        staging
-            .gate_up
-            .as_mut_slice()?
-            .get_mut(..gate_up.len())
-            .context("gate/up staging size")?
-            .copy_from_slice(gate_up);
-        staging
-            .down
-            .as_mut_slice()?
-            .get_mut(..down.len())
-            .context("down staging size")?
-            .copy_from_slice(down);
+        // Repack while copying into pinned staging, so the slot holds the aligned
+        // layout the projection kernels read (see `repack_q8` and friends).
+        let gate_kind = repack_expert(
+            layer.gate_up.shape().0,
+            gate_up,
+            model.config.width,
+            2 * layer.expert_width,
+            staging
+                .gate_up
+                .as_mut_slice()?
+                .get_mut(..gate_up.len())
+                .context("gate/up staging size")?,
+        )?;
+        let down_kind = repack_expert(
+            layer.down.shape().0,
+            down,
+            layer.expert_width,
+            model.config.width,
+            staging
+                .down
+                .as_mut_slice()?
+                .get_mut(..down.len())
+                .context("down staging size")?,
+        )?;
 
         // Cudarc tracks cross-stream writes to each matrix independently. The
         // next hit waits for this DMA, while unrelated projections can proceed.
@@ -365,6 +410,8 @@ impl ExpertCache {
             .memcpy_htod(&staging.gate_up, &mut slot.gate_up.data)?;
         self.stream
             .memcpy_htod(&staging.down, &mut slot.down.data)?;
+        slot.gate_up.kind = gate_kind;
+        slot.down.kind = down_kind;
         slot.gate_up.width = model.config.width as u32;
         slot.gate_up.rows = (2 * layer.expert_width) as u32;
         slot.down.width = layer.expert_width as u32;
@@ -400,7 +447,7 @@ mod tests {
 
     #[test]
     fn admission_uses_physical_layer_frequency_and_pins_current_hits() -> Result<()> {
-        let mut policy = Policy::new([3, 3], 1);
+        let mut policy = Policy::new([3, 3], vec![true, true], 1);
         let mut group = [Group {
             expert: 0,
             routes: 0..1,
@@ -489,7 +536,7 @@ mod tests {
             down.range().start + cached * 34 * width,
         )?;
         let mut cache = ExpertCache {
-            policy: Policy::new([top], 1),
+            policy: Policy::new([top], vec![true], 1),
             slots: vec![Slot {
                 gate_up: device.matrix(&bytes, gate_gpu)?,
                 down: device.matrix(&bytes, down_gpu)?,

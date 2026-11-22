@@ -93,6 +93,208 @@ extern "C" __global__ void matbatch(const char *weights, const float *input, flo
     project<4>(weights, input, out, kind, width, rows, batch, cap);
 }
 
+// One block per row for unquantized matrices with few rows (the router has 128, the
+// loop controllers' down projection 64). With one warp per row, those launch too few
+// warps to keep memory busy. Each thread accumulates in the same order for every tile
+// size, so decode and prefill rows match bit for bit. Expects grid.x == rows.
+template <uint tile>
+__device__ void project_wide(const char *weights, const float *input, float *out,
+                             uint kind, uint width, uint rows, uint batch, float cap) {
+    __shared__ float reduce[threads / warp];
+    const uint row_id = blockIdx.x;
+    const uint token = blockIdx.y * tile;
+    const char *row = weights + size_t(row_id) * row_bytes(kind, width);
+    float sums[tile] = {};
+    for (uint column = threadIdx.x; column < width; column += blockDim.x) {
+        const float weight = scalar(row, kind, column);
+        #pragma unroll
+        for (uint i = 0; i < tile; ++i)
+            if (token + i < batch) sums[i] += weight * input[size_t(token + i) * width + column];
+    }
+    #pragma unroll
+    for (uint i = 0; i < tile; ++i) {
+        const float sum = block_sum(sums[i], reduce);
+        if (threadIdx.x == 0 && token + i < batch)
+            out[size_t(token + i) * rows + row_id] = cap == 0 ? sum : cap * tanhf(sum / cap);
+    }
+}
+
+extern "C" __global__ void matvec_wide(const char *weights, const float *input, float *out,
+                                       uint kind, uint width, uint rows, uint batch, float cap) {
+    project_wide<1>(weights, input, out, kind, width, rows, batch, cap);
+}
+
+extern "C" __global__ void matbatch_wide(const char *weights, const float *input, float *out,
+                                         uint kind, uint width, uint rows, uint batch, float cap) {
+    project_wide<4>(weights, input, out, kind, width, rows, batch, cap);
+}
+
+// Q8_0 repacked at load (kind 4): all int8 values row-major, then one fp16 scale per
+// 32 values. The original 34-byte blocks are only 2-byte aligned, which forced byte
+// loads; here each lane reads 4 contiguous values, so a warp reads 128 contiguous
+// bytes per step, and the unrolled loop keeps several loads in flight. Each lane
+// accumulates in the same order for every tile size, so decode and prefill rows match
+// bit for bit. Requires width % 128 == 0. `stored` is the matrix's full row count, which
+// locates the scales; `rows` may be smaller (the LM head skips padded vocabulary rows).
+template <uint tile>
+__device__ void project_q8r(const char *weights, const float *input, float *out,
+                            uint width, uint stored, uint rows, uint batch, float cap) {
+    const uint row_id = (blockIdx.x * blockDim.x + threadIdx.x) / warp;
+    if (row_id >= rows) return;
+    const uint lane = threadIdx.x % warp;
+    const uint token = blockIdx.y * tile;
+    const int *values = reinterpret_cast<const int *>(weights + size_t(row_id) * width);
+    const __half *scales = reinterpret_cast<const __half *>(weights + size_t(stored) * width) +
+                           size_t(row_id) * (width / 32);
+    float sums[tile] = {};
+    const uint steps = width / 128;
+    #pragma unroll 4
+    for (uint step = 0; step < steps; ++step) {
+        const uint chunk = step * warp + lane;
+        const int packed = __ldg(values + chunk);
+        const float scale = __half2float(__ldg(scales + chunk / 8));
+        const float w0 = static_cast<signed char>(packed);
+        const float w1 = static_cast<signed char>(packed >> 8);
+        const float w2 = static_cast<signed char>(packed >> 16);
+        const float w3 = static_cast<signed char>(packed >> 24);
+        #pragma unroll
+        for (uint i = 0; i < tile; ++i) {
+            if (token + i < batch) {
+                const float4 x =
+                    __ldg(reinterpret_cast<const float4 *>(input + size_t(token + i) * width) + chunk);
+                sums[i] += scale * (((w0 * x.x + w1 * x.y) + w2 * x.z) + w3 * x.w);
+            }
+        }
+    }
+    #pragma unroll
+    for (uint i = 0; i < tile; ++i) {
+        const float sum = warp_sum(sums[i]);
+        if (lane == 0 && token + i < batch)
+            out[size_t(token + i) * rows + row_id] = cap == 0 ? sum : cap * tanhf(sum / cap);
+    }
+}
+
+extern "C" __global__ void matvec_q8r(const char *weights, const float *input, float *out,
+                                      uint width, uint stored, uint rows, uint batch,
+                                      float cap) {
+    project_q8r<1>(weights, input, out, width, stored, rows, batch, cap);
+}
+
+extern "C" __global__ void matbatch_q8r(const char *weights, const float *input, float *out,
+                                        uint width, uint stored, uint rows, uint batch,
+                                        float cap) {
+    project_q8r<4>(weights, input, out, width, stored, rows, batch, cap);
+}
+
+// E4M3 as FP16: the sign moves to bit 15 and the other seven bits to bits 7..14, which
+// encodes value / 256 exactly (subnormals included). Callers fold the 256 into a scale.
+__device__ float e4m3_over_256(uint byte) {
+    return __half2float(__ushort_as_half(
+        static_cast<unsigned short>(((byte & 0x80u) << 8) | ((byte & 0x7Fu) << 7))));
+}
+
+__device__ float e2m1(uint code) {
+    const uint exponent = (code >> 1) & 3u;
+    const uint mantissa = code & 1u;
+    const float magnitude = exponent
+        ? __uint_as_float(((exponent + 126u) << 23) | (mantissa << 22))
+        : (mantissa ? 0.5f : 0.0f);
+    return code & 8u ? -magnitude : magnitude;
+}
+
+// Native NVFP4 repacked by the host (kind 5): packed values row-major (two per byte, low
+// nibble first), then one E4M3 scale byte per 16 values, then one FP32 expert factor
+// per row. Each lane reads 4 bytes (8 values) per step; the block dot is scaled per
+// block and the factor is applied once per row. Same lane order for every tile size.
+template <uint tile>
+__device__ void project_nv4r(const char *weights, const float *input, float *out,
+                             uint width, uint stored, uint rows, uint batch, float cap) {
+    const uint row_id = (blockIdx.x * blockDim.x + threadIdx.x) / warp;
+    if (row_id >= rows) return;
+    const uint lane = threadIdx.x % warp;
+    const uint token = blockIdx.y * tile;
+    const uint chunks = width / 8;
+    const uint *values = reinterpret_cast<const uint *>(weights + size_t(row_id) * (width / 2));
+    const unsigned char *scales = reinterpret_cast<const unsigned char *>(weights) +
+                                  size_t(stored) * (width / 2) + size_t(row_id) * (width / 16);
+    const float factor = __ldg(reinterpret_cast<const float *>(
+        weights + size_t(stored) * (width / 2 + width / 16)) + row_id);
+    float sums[tile] = {};
+    #pragma unroll 2
+    for (uint chunk = lane; chunk < chunks; chunk += warp) {
+        const uint packed = __ldg(values + chunk);
+        const float scale = e4m3_over_256(__ldg(scales + chunk / 2)) * 256.0f;
+        float w[8];
+        #pragma unroll
+        for (uint j = 0; j < 8; ++j) w[j] = e2m1((packed >> (4 * j)) & 15u);
+        #pragma unroll
+        for (uint i = 0; i < tile; ++i) {
+            if (token + i < batch) {
+                const float4 *x =
+                    reinterpret_cast<const float4 *>(input + size_t(token + i) * width) + 2 * chunk;
+                const float4 a = __ldg(x), b = __ldg(x + 1);
+                const float block = (((w[0] * a.x + w[1] * a.y) + (w[2] * a.z + w[3] * a.w)) +
+                                     ((w[4] * b.x + w[5] * b.y) + (w[6] * b.z + w[7] * b.w)));
+                sums[i] += scale * block;
+            }
+        }
+    }
+    #pragma unroll
+    for (uint i = 0; i < tile; ++i) {
+        const float sum = warp_sum(sums[i]) * factor;
+        if (lane == 0 && token + i < batch)
+            out[size_t(token + i) * rows + row_id] = cap == 0 ? sum : cap * tanhf(sum / cap);
+    }
+}
+
+// Native MXFP8 repacked by the host (kind 6): E4M3 values row-major, then one E8M0 scale
+// byte per 32 values. Each lane reads 4 values per step. The E8M0 scale times 256 is
+// 2^(s - 119), exact for every valid byte.
+template <uint tile>
+__device__ void project_mx8r(const char *weights, const float *input, float *out,
+                             uint width, uint stored, uint rows, uint batch, float cap) {
+    const uint row_id = (blockIdx.x * blockDim.x + threadIdx.x) / warp;
+    if (row_id >= rows) return;
+    const uint lane = threadIdx.x % warp;
+    const uint token = blockIdx.y * tile;
+    const uint *values = reinterpret_cast<const uint *>(weights + size_t(row_id) * width);
+    const unsigned char *scales = reinterpret_cast<const unsigned char *>(weights) +
+                                  size_t(stored) * width + size_t(row_id) * (width / 32);
+    float sums[tile] = {};
+    #pragma unroll 4
+    for (uint chunk = lane; chunk < width / 4; chunk += warp) {
+        const uint packed = __ldg(values + chunk);
+        const float scale = __uint_as_float((uint(__ldg(scales + chunk / 8)) + 8u) << 23);
+        const float w0 = e4m3_over_256(packed & 0xFFu), w1 = e4m3_over_256((packed >> 8) & 0xFFu);
+        const float w2 = e4m3_over_256((packed >> 16) & 0xFFu), w3 = e4m3_over_256(packed >> 24);
+        #pragma unroll
+        for (uint i = 0; i < tile; ++i) {
+            if (token + i < batch) {
+                const float4 x =
+                    __ldg(reinterpret_cast<const float4 *>(input + size_t(token + i) * width) + chunk);
+                sums[i] += scale * (((w0 * x.x + w1 * x.y) + w2 * x.z) + w3 * x.w);
+            }
+        }
+    }
+    #pragma unroll
+    for (uint i = 0; i < tile; ++i) {
+        const float sum = warp_sum(sums[i]);
+        if (lane == 0 && token + i < batch)
+            out[size_t(token + i) * rows + row_id] = cap == 0 ? sum : cap * tanhf(sum / cap);
+    }
+}
+
+#define NATIVE_ENTRY(name, body, tile)                                                          \
+    extern "C" __global__ void name(const char *weights, const float *input, float *out,     \
+                                    uint width, uint stored, uint rows, uint batch,          \
+                                    float cap) {                                             \
+        body<tile>(weights, input, out, width, stored, rows, batch, cap);                    \
+    }
+NATIVE_ENTRY(matvec_nv4r, project_nv4r, 1)
+NATIVE_ENTRY(matbatch_nv4r, project_nv4r, 4)
+NATIVE_ENTRY(matvec_mx8r, project_mx8r, 1)
+NATIVE_ENTRY(matbatch_mx8r, project_mx8r, 4)
+
 extern "C" __global__ void normalize(const float *input, const float *weight, float *out,
                                      uint width, uint heads, uint has_weight, uint clip,
                                      float epsilon, float limit, float floor, float alpha,
@@ -310,21 +512,53 @@ extern "C" __global__ void route(const float *logits, const float *bias, const u
         scores[i] = has_bias ? prob + bias[i] : prob;
     }
     __syncthreads();
-    // Top-k is short and deterministic, including ties and accumulation order.
+    // Each rank is a block-wide argmax: the highest score wins and ties go to the lowest
+    // index, as in a serial scan. Selection involves no arithmetic, so the chosen experts
+    // are exact; thread 0 then normalizes the weights in rank order.
+    __shared__ float warp_score[threads / warp];
+    __shared__ uint warp_index[threads / warp];
+    const size_t base = size_t(blockIdx.x) * top;
+    const uint lane = threadIdx.x % warp;
+    for (uint rank = 0; rank < top; ++rank) {
+        if (has_forced) {
+            if (threadIdx.x == 0) chosen[base + rank] = forced[base + rank];
+            continue;
+        }
+        float best_score = -INFINITY;
+        uint best = 0xffffffffu;
+        for (uint i = threadIdx.x; i < experts; i += blockDim.x)
+            if (scores[i] > best_score || (scores[i] == best_score && i < best)) {
+                best_score = scores[i];
+                best = i;
+            }
+        for (uint offset = warp / 2; offset; offset /= 2) {
+            const float other_score = __shfl_down_sync(0xffffffff, best_score, offset);
+            const uint other = __shfl_down_sync(0xffffffff, best, offset);
+            if (other_score > best_score || (other_score == best_score && other < best)) {
+                best_score = other_score;
+                best = other;
+            }
+        }
+        if (lane == 0) {
+            warp_score[threadIdx.x / warp] = best_score;
+            warp_index[threadIdx.x / warp] = best;
+        }
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            for (uint w = 1; w < blockDim.x / warp; ++w)
+                if (warp_score[w] > best_score || (warp_score[w] == best_score && warp_index[w] < best)) {
+                    best_score = warp_score[w];
+                    best = warp_index[w];
+                }
+            chosen[base + rank] = best;
+            scores[best] = -INFINITY;
+        }
+        __syncthreads();
+    }
     if (threadIdx.x == 0) {
-        const size_t base = size_t(blockIdx.x) * top;
         float sum = 0;
         for (uint rank = 0; rank < top; ++rank) {
-            uint best = 0;
-            if (has_forced) {
-                best = forced[base + rank];
-            } else {
-                for (uint i = 1; i < experts; ++i)
-                    if (scores[i] > scores[best]) best = i;
-                scores[best] = -INFINITY;
-            }
-            chosen[base + rank] = best;
-            const float prob = probabilities[best];
+            const float prob = probabilities[chosen[base + rank]];
             weights[base + rank] = prob;
             sum += prob;
         }

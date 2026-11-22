@@ -20,6 +20,10 @@ use crate::{
 };
 
 const THREADS: u32 = 128;
+/// Threads per block for the AttnRes mix, which runs one block per token.
+const MIX_THREADS: u32 = 1024;
+/// Unquantized matrices with at most this many rows use one block per row.
+const WIDE_ROWS: u32 = 512;
 const BATCH: usize = 8;
 const MIX_EPSILON: f32 = 1e-6;
 type Vector = CudaSlice<f32>;
@@ -77,6 +81,14 @@ kernels!(
     embedding,
     matvec,
     matbatch,
+    matvec_q8r,
+    matbatch_q8r,
+    matvec_nv4r,
+    matbatch_nv4r,
+    matvec_mx8r,
+    matbatch_mx8r,
+    matvec_wide,
+    matbatch_wide,
     normalize,
     mix,
     controller_pair,
@@ -97,6 +109,115 @@ struct Matrix {
     kind: u32,
     width: u32,
     rows: u32,
+}
+
+/// Device layout code for Q8_0 repacked by [`repack_q8`].
+const KIND_Q8_REPACKED: u32 = 4;
+/// Device layout code for native NVFP4 repacked by [`repack_nv4`].
+const KIND_NV4_REPACKED: u32 = 5;
+/// Device layout code for native MXFP8 repacked by [`repack_mx8`].
+const KIND_MX8_REPACKED: u32 = 6;
+const Q8_BLOCK: usize = 32;
+const Q8_BLOCK_BYTES: usize = 34;
+
+/// Whether a Q8_0 matrix of this width can use the repacked projection kernels,
+/// where each warp step covers 128 values.
+fn repackable(width: usize) -> bool {
+    width.is_multiple_of(128)
+}
+
+/// Rewrite GGUF Q8_0 rows (34-byte blocks: fp16 scale, 32 int8 values) as all int8
+/// values row-major followed by all fp16 scales, so the device kernels can use
+/// aligned 4-byte loads. The output has the same size as the input.
+/// Rewrite sidecar NVFP4 rows (FP32 factor, then 9-byte blocks of one E4M3 scale and
+/// eight packed bytes) as all packed values row-major, then all scale bytes, then one
+/// FP32 factor per row, for the `nv4r` kernels. The output has the same size.
+fn repack_nv4(raw: &[u8], width: usize, rows: usize, out: &mut [u8]) -> Result<()> {
+    let blocks = width / 16;
+    let row_bytes = 4 + blocks * 9;
+    ensure!(
+        width.is_multiple_of(16) && raw.len() == rows * row_bytes && out.len() == raw.len(),
+        "NVFP4 repack shape mismatch"
+    );
+    let (values, rest) = out.split_at_mut(rows * width / 2);
+    let (scales, factors) = rest.split_at_mut(rows * blocks);
+    for (((row, values), scales), factor) in raw
+        .chunks_exact(row_bytes)
+        .zip(values.chunks_exact_mut(width / 2))
+        .zip(scales.chunks_exact_mut(blocks))
+        .zip(factors.as_chunks_mut::<4>().0)
+    {
+        let (head, row) = row.split_at(4);
+        factor.copy_from_slice(head);
+        for ((block, value), scale) in row
+            .as_chunks::<9>()
+            .0
+            .iter()
+            .zip(values.as_chunks_mut::<8>().0)
+            .zip(scales.iter_mut())
+        {
+            let [first, rest @ ..] = block;
+            *scale = *first;
+            value.copy_from_slice(rest);
+        }
+    }
+    Ok(())
+}
+
+/// Rewrite sidecar MXFP8 rows (33-byte blocks of one E8M0 scale and 32 values) as all
+/// values row-major, then all scale bytes, for the `mx8r` kernels.
+fn repack_mx8(raw: &[u8], width: usize, rows: usize, out: &mut [u8]) -> Result<()> {
+    let blocks = width / 32;
+    ensure!(
+        width.is_multiple_of(32) && raw.len() == rows * blocks * 33 && out.len() == raw.len(),
+        "MXFP8 repack shape mismatch"
+    );
+    let (values, scales) = out.split_at_mut(rows * width);
+    for ((block, value), scale) in raw
+        .as_chunks::<33>()
+        .0
+        .iter()
+        .zip(values.as_chunks_mut::<32>().0)
+        .zip(scales.iter_mut())
+    {
+        let [first, rest @ ..] = block;
+        *scale = *first;
+        value.copy_from_slice(rest);
+    }
+    Ok(())
+}
+
+/// Repack an expert matrix for the device kernels, returning the device layout code.
+fn repack_expert(kind: Kind, raw: &[u8], width: usize, rows: usize, out: &mut [u8]) -> Result<u32> {
+    match kind {
+        Kind::Q8 => repack_q8(raw, width, rows, out).map(|()| KIND_Q8_REPACKED),
+        Kind::Nv4 => repack_nv4(raw, width, rows, out).map(|()| KIND_NV4_REPACKED),
+        Kind::Mx8 => repack_mx8(raw, width, rows, out).map(|()| KIND_MX8_REPACKED),
+        _ => anyhow::bail!("unsupported expert format {kind:?}"),
+    }
+}
+
+fn repack_q8(raw: &[u8], width: usize, rows: usize, out: &mut [u8]) -> Result<()> {
+    let blocks = width / Q8_BLOCK;
+    ensure!(
+        width.is_multiple_of(Q8_BLOCK)
+            && raw.len() == rows * blocks * Q8_BLOCK_BYTES
+            && out.len() == raw.len(),
+        "Q8_0 repack shape mismatch"
+    );
+    let (values, scales) = out.split_at_mut(rows * width);
+    for ((block, value), scale) in raw
+        .as_chunks::<Q8_BLOCK_BYTES>()
+        .0
+        .iter()
+        .zip(values.as_chunks_mut::<Q8_BLOCK>().0)
+        .zip(scales.as_chunks_mut::<2>().0)
+    {
+        let (head, tail) = block.split_at(2);
+        scale.copy_from_slice(head);
+        value.copy_from_slice(tail);
+    }
+    Ok(())
 }
 
 struct Controller {
@@ -245,7 +366,26 @@ pub struct CudaState<'a> {
 }
 
 impl Device {
+    /// Upload a projection matrix, repacking Q8_0 for the aligned kernels when the
+    /// width allows it.
     fn matrix(&self, map: &[u8], tensor: Tensor) -> Result<Matrix> {
+        let (kind, width, rows) = tensor.shape();
+        if !(matches!(kind, Kind::Q8) && repackable(width)) {
+            return self.matrix_raw(map, tensor);
+        }
+        let raw = map.get(tensor.range()).context("invalid tensor range")?;
+        let mut packed = vec![0; raw.len()];
+        repack_q8(raw, width, rows, &mut packed)?;
+        Ok(Matrix {
+            data: self.stream.clone_htod(&packed)?,
+            kind: KIND_Q8_REPACKED,
+            width: u32::try_from(width).context("CUDA matrix is too wide")?,
+            rows: u32::try_from(rows).context("CUDA matrix has too many rows")?,
+        })
+    }
+
+    /// Upload a matrix in its GGUF layout, as the row-gather kernel expects.
+    fn matrix_raw(&self, map: &[u8], tensor: Tensor) -> Result<Matrix> {
         let (kind, width, rows) = tensor.shape();
         Ok(Matrix {
             data: self
@@ -256,6 +396,9 @@ impl Device {
                 Kind::F16 => 1,
                 Kind::BF16 => 2,
                 Kind::Q8 => 3,
+                Kind::Nv4 | Kind::Mx8 => {
+                    anyhow::bail!("native expert formats are not dense CUDA matrices")
+                }
             },
             width: u32::try_from(width).context("CUDA matrix is too wide")?,
             rows: u32::try_from(rows).context("CUDA matrix has too many rows")?,
@@ -397,7 +540,51 @@ impl Device {
     ) -> Result<Vector> {
         let mut out = self.buffer(rows as usize * batch as usize)?;
         let blocks = rows.div_ceil(THREADS / 32);
-        if batch == 1 {
+        let repacked = match matrix.kind {
+            KIND_Q8_REPACKED => Some((&self.matvec_q8r, &self.matbatch_q8r)),
+            KIND_NV4_REPACKED => Some((&self.matvec_nv4r, &self.matbatch_nv4r)),
+            KIND_MX8_REPACKED => Some((&self.matvec_mx8r, &self.matbatch_mx8r)),
+            _ => None,
+        };
+        if let Some((single, batched)) = repacked {
+            let (kernel, tile) = if batch == 1 {
+                (single, 1)
+            } else {
+                (batched, 4)
+            };
+            let mut args = self.stream.launch_builder(kernel);
+            args.arg(&matrix.data)
+                .arg(input)
+                .arg(&mut out)
+                .arg(&matrix.width)
+                .arg(&matrix.rows)
+                .arg(&rows)
+                .arg(&batch)
+                .arg(&cap);
+            // SAFETY: matches the shared signature of the repacked projection kernels,
+            // with live buffers sized for `rows` outputs per token.
+            unsafe { args.launch(grid(blocks, batch.div_ceil(tile), 0)) }
+                .context("repacked projection")?;
+        } else if matrix.kind <= 2 && rows <= WIDE_ROWS {
+            let kernel = if batch == 1 {
+                &self.matvec_wide
+            } else {
+                &self.matbatch_wide
+            };
+            let tile = if batch == 1 { 1 } else { 4 };
+            let mut args = self.stream.launch_builder(kernel);
+            args.arg(&matrix.data)
+                .arg(input)
+                .arg(&mut out)
+                .arg(&matrix.kind)
+                .arg(&matrix.width)
+                .arg(&rows)
+                .arg(&batch)
+                .arg(&cap);
+            // SAFETY: matches the CUDA signature of matvec_wide and matbatch_wide, with
+            // live buffers sized for `rows` outputs per token.
+            unsafe { args.launch(grid(rows, batch.div_ceil(tile), 0)) }.context("matvec_wide")?;
+        } else if batch == 1 {
             launch!(
                 self,
                 matvec,
@@ -511,7 +698,11 @@ impl Device {
         launch!(
             self,
             mix,
-            grid(batch, 1, (2 * count + THREADS / 32) * 4),
+            LaunchConfig {
+                grid_dim: (batch, 1, 1),
+                block_dim: (MIX_THREADS, 1, 1),
+                shared_mem_bytes: (2 * count + MIX_THREADS / 32) * 4,
+            },
             packed,
             &query,
             &mut out,
@@ -696,7 +887,7 @@ impl<'a> CudaState<'a> {
             })
             .collect::<Result<_>>()?;
         let embedding = device
-            .matrix(map, model.embedding)
+            .matrix_raw(map, model.embedding)
             .context("could not upload CUDA token embeddings")?;
         let output = device
             .matrix(map, model.output)
@@ -1129,8 +1320,8 @@ impl<'a> CudaState<'a> {
             };
             let hit_end = if hits { timing.event(device)? } else { None };
             let weights = ExpertWeights {
-                gate_up: layer.gate_up.expert_rows(&model.map)?,
-                down: layer.down.expert_rows(&model.map)?,
+                gate_up: layer.gate_up.expert_rows(model.expert_map())?,
+                down: layer.down.expert_rows(model.expert_map())?,
                 hidden: layer.expert_width,
                 top,
             };
@@ -1391,6 +1582,158 @@ mod tests {
 
     fn sigmoid(value: f32) -> f32 {
         1.0 / (1.0 + (-value).exp())
+    }
+
+    #[test]
+    fn repacked_q8_matches_cpu_and_decode_matches_prefill() -> Result<()> {
+        // 37 rows is not a multiple of the four rows per block, and a batch of 9 leaves a
+        // partial tile of four tokens.
+        let width = 384;
+        let rows = 37;
+        let batch = 9;
+        let bytes: Vec<_> = samples(23, rows * width)
+            .as_chunks::<32>()
+            .0
+            .iter()
+            .flat_map(|block| {
+                let scale = f16::from_f32(block[0] * 0.01);
+                scale
+                    .to_le_bytes()
+                    .into_iter()
+                    .chain(block.iter().map(|x| (x * 127.0) as i8 as u8))
+            })
+            .collect();
+        let tensor = Tensor::new(Kind::Q8, &[width, rows], 0)?;
+        let mut packed = vec![0; bytes.len()];
+        repack_q8(&bytes, width, rows, &mut packed)?;
+        assert_eq!(packed[..32], bytes[2..34]);
+        assert_eq!(packed[rows * width..rows * width + 2], bytes[..2]);
+
+        let input = samples(29, batch * width);
+        let expected = input
+            .chunks_exact(width)
+            .map(|token| tensor.matvec(&bytes, token))
+            .collect::<Result<Vec<_>>>()?;
+        let Some(device) = device()? else {
+            return Ok(());
+        };
+        let matrix = device.matrix(&bytes, tensor)?;
+        assert_eq!(matrix.kind, KIND_Q8_REPACKED);
+        let all = device.stream.clone_htod(&input)?;
+        let batched = device
+            .stream
+            .clone_dtoh(&device.mat(&matrix, &all, batch as u32)?)?;
+        near(&batched, &expected.concat());
+        for (token, row) in input.chunks_exact(width).zip(batched.chunks_exact(rows)) {
+            let single = device.stream.clone_htod(token)?;
+            let decoded = device
+                .stream
+                .clone_dtoh(&device.mat(&matrix, &single, 1)?)?;
+            assert_eq!(
+                decoded.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                row.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                "decode and prefill rows must match bit for bit"
+            );
+        }
+        // Projecting fewer rows than are stored, as the LM head does for padded vocabulary.
+        let first = device.stream.clone_htod(&input[..width])?;
+        let partial = device.project(&matrix, &first, 1, rows as u32 - 5, 0.0)?;
+        near(
+            &device.stream.clone_dtoh(&partial)?,
+            &expected[0][..rows - 5],
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn native_expert_kernels_match_cpu_and_decode_matches_prefill() -> Result<()> {
+        // 1152 is the expert width that is not a multiple of 256, which leaves the NVFP4
+        // kernel a partial final step.
+        let width = 1152;
+        let rows = 7;
+        let batch = 6;
+        let values = samples(31, rows * width);
+        let bytes_of = |kind: Kind| -> Vec<u8> {
+            values
+                .chunks_exact(width)
+                .enumerate()
+                .flat_map(|(row, row_values)| {
+                    let mut out = Vec::new();
+                    if matches!(kind, Kind::Nv4) {
+                        out.extend((0.5f32 + row as f32 * 0.1).to_le_bytes());
+                        for block in row_values.as_chunks::<16>().0 {
+                            out.push(0x30 + (block[0].abs() * 15.0) as u8 % 16);
+                            out.extend(block.as_chunks::<2>().0.iter().map(|pair| {
+                                let code = |x: f32| {
+                                    ((x.abs() * 7.0) as u8 & 7) | if x < 0.0 { 8 } else { 0 }
+                                };
+                                code(pair[0]) | (code(pair[1]) << 4)
+                            }));
+                        }
+                    } else {
+                        for block in row_values.as_chunks::<32>().0 {
+                            out.push(124 + (block[0].abs() * 6.0) as u8);
+                            out.extend(block.iter().map(|x| {
+                                ((x.abs() * 120.0) as u8 & 0x7E) | if *x < 0.0 { 0x80 } else { 0 }
+                            }));
+                        }
+                    }
+                    out
+                })
+                .collect()
+        };
+        let input = samples(37, batch * width);
+        let Some(device) = device()? else {
+            return Ok(());
+        };
+        for kind in [Kind::Nv4, Kind::Mx8] {
+            let bytes = bytes_of(kind);
+            let tensor = Tensor::new(kind, &[width, rows], 0)?;
+            let expected = input
+                .chunks_exact(width)
+                .map(|token| tensor.matvec(&bytes, token))
+                .collect::<Result<Vec<_>>>()?;
+            let mut packed = vec![0; bytes.len()];
+            let code = repack_expert(kind, &bytes, width, rows, &mut packed)?;
+            let matrix = Matrix {
+                data: device.stream.clone_htod(&packed)?,
+                kind: code,
+                width: width as u32,
+                rows: rows as u32,
+            };
+            let all = device.stream.clone_htod(&input)?;
+            let batched = device
+                .stream
+                .clone_dtoh(&device.mat(&matrix, &all, batch as u32)?)?;
+            // Reordered FP32 sums: bound the error by each row's sum of absolute products.
+            let weights = tensor.values(&bytes)?;
+            for (token, (row, expected)) in input
+                .chunks_exact(width)
+                .zip(batched.chunks_exact(rows).zip(&expected))
+            {
+                for ((&actual, &expected), weights) in
+                    row.iter().zip(expected).zip(weights.chunks_exact(width))
+                {
+                    let scale: f32 = weights.iter().zip(token).map(|(w, x)| (w * x).abs()).sum();
+                    assert!(
+                        (actual - expected).abs() <= 1e-6 * scale.max(1.0),
+                        "{kind:?}: {actual} vs {expected} (sum of |terms| {scale})"
+                    );
+                }
+            }
+            for (token, row) in input.chunks_exact(width).zip(batched.chunks_exact(rows)) {
+                let single = device.stream.clone_htod(token)?;
+                let decoded = device
+                    .stream
+                    .clone_dtoh(&device.mat(&matrix, &single, 1)?)?;
+                assert_eq!(
+                    decoded.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                    row.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                    "{kind:?}: decode and prefill rows must match bit for bit"
+                );
+            }
+        }
+        Ok(())
     }
 
     #[test]
