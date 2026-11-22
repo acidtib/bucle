@@ -6,6 +6,8 @@ pub struct State<'a> {
     pub(crate) model: &'a Model,
     pub(crate) position: usize,
     pub(crate) slots: Vec<Slot>,
+    /// Test-only expert IDs, [absolute position][visit in execution order][expert].
+    pub(crate) forced_routes: Option<Vec<Vec<Vec<usize>>>>,
 }
 
 pub(crate) struct Slot {
@@ -50,6 +52,7 @@ impl State<'_> {
             model,
             position: 0,
             slots,
+            forced_routes: None,
         }
     }
 }

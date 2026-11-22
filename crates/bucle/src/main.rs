@@ -37,6 +37,10 @@ struct Input {
     /// Write contiguous little-endian F32 rows without a header.
     #[arg(long)]
     binary: bool,
+    /// Test only: use these expert IDs instead of the router's top-k. Little-endian
+    /// I32 `[token][visit][expert]`, as written by `tools/compare/llama_route.cpp`.
+    #[arg(long)]
+    routes: Option<PathBuf>,
 }
 
 fn write_row(output: &mut impl Write, row: &[f32], binary: bool) -> Result<()> {
@@ -62,6 +66,21 @@ fn main() -> Result<()> {
     };
     let model = Model::load(&input.model)?;
     let mut state = model.state();
+    if let Some(path) = &input.routes {
+        let bytes = std::fs::read(path)
+            .with_context(|| format!("could not read route file {}", path.display()))?;
+        ensure!(
+            bytes.len().is_multiple_of(4),
+            "route file is not a whole number of I32 values"
+        );
+        let ids: Vec<_> = bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&chunk| i32::from_le_bytes(chunk))
+            .collect();
+        state.force_routes(&ids)?;
+    }
     let mut output = BufWriter::new(io::stdout().lock());
     if matches!(command, Command::Trace(_)) {
         for token in state.trace(&input.tokens)? {

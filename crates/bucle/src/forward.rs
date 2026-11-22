@@ -41,6 +41,56 @@ impl State<'_> {
             .collect())
     }
 
+    /// Replace the router's top-k choice with reference expert IDs, so a comparison
+    /// against another engine is not derailed by a near-tie in the router. Mixture
+    /// weights still come from Bucle's own router scores for the forced experts.
+    ///
+    /// `ids` is `[token][visit in execution order][expert]` flattened, as written by
+    /// `tools/compare/llama_route.cpp`, starting at absolute position 0.
+    pub fn force_routes(&mut self, ids: &[i32]) -> Result<()> {
+        let model = self.model;
+        let visits = model.schedule.visits();
+        let experts = visits
+            .iter()
+            .map(|visit| {
+                model
+                    .layers
+                    .get(visit.layer)
+                    .map(|layer| layer.experts_used)
+            })
+            .collect::<Option<Vec<_>>>()
+            .context("invalid physical layer")?;
+        let per_token: usize = experts.iter().sum();
+        ensure!(
+            !ids.is_empty() && ids.len().is_multiple_of(per_token),
+            "route file holds {} IDs, not a multiple of {per_token} per token",
+            ids.len()
+        );
+        let mut routes = Vec::with_capacity(ids.len() / per_token);
+        for token in ids.chunks_exact(per_token) {
+            let mut rest = token;
+            let mut by_visit = Vec::with_capacity(visits.len());
+            for &count in &experts {
+                let (chosen, tail) = rest
+                    .split_at_checked(count)
+                    .context("route file row is too short")?;
+                rest = tail;
+                let chosen = chosen
+                    .iter()
+                    .map(|&id| usize::try_from(id).context("negative expert ID"))
+                    .collect::<Result<Vec<_>>>()?;
+                let mut sorted = chosen.clone();
+                sorted.sort_unstable();
+                sorted.dedup();
+                ensure!(sorted.len() == count, "duplicate expert ID in route file");
+                by_visit.push(chosen);
+            }
+            routes.push(by_visit);
+        }
+        self.forced_routes = Some(routes);
+        Ok(())
+    }
+
     fn run(&mut self, ids: &[usize], trace: bool) -> Result<Vec<Token>> {
         let model = self.model;
         ensure!(
@@ -68,7 +118,7 @@ impl State<'_> {
             })
             .collect::<Result<Vec<_>>>()?;
 
-        for &visit in model.schedule.visits() {
+        for (visit_index, &visit) in model.schedule.visits().iter().enumerate() {
             let layer = model
                 .layers
                 .get(visit.layer)
@@ -78,6 +128,20 @@ impl State<'_> {
                 .get_mut(visit.slot)
                 .context("invalid cache slot")?;
             for (index, token) in tokens.iter_mut().enumerate() {
+                let position = self.position + index;
+                let forced = self
+                    .forced_routes
+                    .as_ref()
+                    .map(|routes| {
+                        routes
+                            .get(position)
+                            .and_then(|token| token.get(visit_index))
+                            .map(Vec::as_slice)
+                            .with_context(|| {
+                                format!("route file has no entry for position {position}")
+                            })
+                    })
+                    .transpose()?;
                 if visit.layer == model.schedule.start {
                     if visit.pass == 0 {
                         token.prelude = Some((token.cur.clone(), token.blocks.len()));
@@ -89,7 +153,7 @@ impl State<'_> {
                             .push(std::mem::replace(&mut token.cur, prelude.clone()));
                     }
                 }
-                model.visit(token, layer, slot, visit, self.position + index)?;
+                model.visit(token, layer, slot, visit, position, forced)?;
                 if trace {
                     token.trace.push(token.cur.clone());
                 }
@@ -108,6 +172,7 @@ impl Model {
         slot: &mut Slot,
         visit: Visit,
         position: usize,
+        forced: Option<&[usize]>,
     ) -> Result<()> {
         let map = &self.map;
         let config = &self.config;
@@ -227,7 +292,7 @@ impl Model {
             )?;
         }
         rms(&mut mlp, Some(&layer.mlp_norm), config.epsilon);
-        let mlp = moe(map, config, layer, &mlp)?;
+        let mlp = moe(map, config, layer, &mlp, forced)?;
         add(&mut token.cur, conv_mlp.apply(mlp, &layer.conv[3], None));
         Ok(())
     }
@@ -406,28 +471,48 @@ fn attention(
     Ok(output)
 }
 
-fn moe(map: &[u8], config: &Config, layer: &Layer, input: &[f32]) -> Result<Vec<f32>> {
+fn moe(
+    map: &[u8],
+    config: &Config,
+    layer: &Layer,
+    input: &[f32],
+    forced: Option<&[usize]>,
+) -> Result<Vec<f32>> {
     let probs: Vec<_> = layer
         .router
         .matvec(map, input)?
         .into_iter()
         .map(sigmoid)
         .collect();
-    let mut experts: Vec<_> = probs
-        .into_iter()
-        .enumerate()
-        .map(|(index, prob)| {
-            let bias = layer
-                .router_bias
-                .as_ref()
-                .and_then(|bias| bias.get(index))
-                .copied()
-                .unwrap_or(0.0);
-            (index, prob, prob + bias)
-        })
-        .collect();
-    experts.sort_unstable_by(|a, b| b.2.total_cmp(&a.2).then(a.0.cmp(&b.0)));
-    experts.truncate(layer.experts_used);
+    let experts: Vec<_> = if let Some(forced) = forced {
+        forced
+            .iter()
+            .map(|&index| {
+                let prob = probs
+                    .get(index)
+                    .copied()
+                    .with_context(|| format!("forced expert {index} outside 0..{}", probs.len()))?;
+                Ok((index, prob, prob))
+            })
+            .collect::<Result<_>>()?
+    } else {
+        let mut experts: Vec<_> = probs
+            .into_iter()
+            .enumerate()
+            .map(|(index, prob)| {
+                let bias = layer
+                    .router_bias
+                    .as_ref()
+                    .and_then(|bias| bias.get(index))
+                    .copied()
+                    .unwrap_or(0.0);
+                (index, prob, prob + bias)
+            })
+            .collect();
+        experts.sort_unstable_by(|a, b| b.2.total_cmp(&a.2).then(a.0.cmp(&b.0)));
+        experts.truncate(layer.experts_used);
+        experts
+    };
     let sum = experts.iter().map(|(_, prob, _)| prob).sum::<f32>() + 1e-20;
     let scale = if config.expert_scale == 0.0 {
         1.0

@@ -45,3 +45,36 @@ prefill of the full sequence. The trace harness maps llama.cpp's `l_out-<slot>`
 tensors into execution order before comparing. Logit relative error uses
 `max(abs(reference), 1e-6)` as denominator; trace relative error uses the L2 norm
 of the reference activations, across all prompt positions at each visit.
+
+`llama_route_probs.cpp` dumps llama.cpp's MoE selection scores
+(`ffn_moe_probs_biased`, 128 FP32 values) for every token and visit, in
+execution order, as `[tokens, 48, 128]` little-endian FP32. Build it like the
+dump helper and run it with the `trace` command. A small gap between the 8th
+and 9th score marks a routing near-tie, where a tiny numeric difference can
+change the selected experts.
+
+## Forced routing
+
+A router near-tie (two expert scores a few `1e-7` apart) can flip one expert
+between engines. The difference then spreads through attention to every later
+token, so end-to-end logit tolerances stop meaning anything on long prompts.
+To compare without ties, run Bucle with the reference engine's expert choices:
+
+```sh
+c++ -std=c++20 -O2 -I/path/to/llama.cpp/include -I/path/to/llama.cpp/ggml/include \
+  tools/compare/llama_route.cpp -L/path/to/llama-build/bin \
+  -Wl,-rpath,/path/to/llama-build/bin -lllama -lggml-base -o compare-output/llama_route
+compare-output/llama_route trace MODEL TOKEN_FILE PREFILL_COUNT THREADS UBATCH > routes.i32
+bucle logits MODEL --binary --routes routes.i32 --tokens ...
+```
+
+`llama_route.cpp` writes the top-8 expert IDs (`ffn_moe_argsort`) as
+little-endian I32 `[token][visit in execution order][8]`. `--routes` replaces
+only Bucle's top-k choice: the mixture weights still come from Bucle's own
+router scores for those experts. It works with `logits`, `decode` and `trace`,
+and indexes by absolute position, so the file must cover every position the
+command runs. This mode is for testing only.
+
+For the FP32-activation diagnostic, run the helpers built against the stock
+build with `LD_LIBRARY_PATH` pointing at the FP32 build's `bin`, which holds
+only the patched `libggml-base` and `libggml-cpu`.
