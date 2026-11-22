@@ -4,11 +4,11 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use bucle::Model;
+use bucle::{Model, State};
 use clap::{Args, Parser, Subcommand};
 
 #[derive(Parser)]
-#[command(about = "Inkling 2 Mini CPU reference")]
+#[command(about = "Inkling 2 Mini inference")]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -27,6 +27,20 @@ enum Command {
     },
     /// Dump hidden-state rows in token order, then visit order.
     Trace(Input),
+    /// Measure prefill and greedy decode without writing logits.
+    Bench {
+        #[command(flatten)]
+        input: Input,
+        #[arg(long, default_value_t = 32)]
+        steps: usize,
+    },
+}
+
+#[cfg(feature = "cuda")]
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum Device {
+    Cpu,
+    Cuda,
 }
 
 #[derive(Args)]
@@ -41,7 +55,51 @@ struct Input {
     /// I32 `[token][visit][expert]`, as written by `tools/compare/llama_route.cpp`.
     #[arg(long)]
     routes: Option<PathBuf>,
+    /// Write the selected expert IDs as little-endian I32 [token][visit][expert].
+    #[arg(long)]
+    dump_routes: Option<PathBuf>,
+    #[cfg(feature = "cuda")]
+    #[arg(long, value_enum, default_value = "cpu")]
+    device: Device,
 }
+
+trait Inference {
+    fn force_routes(&mut self, ids: &[i32]) -> Result<()>;
+    fn record_routes(&mut self);
+    fn take_routes(&mut self) -> Vec<usize>;
+    fn trace(&mut self, ids: &[usize]) -> Result<Vec<Vec<Vec<f32>>>>;
+    fn prefill(&mut self, ids: &[usize]) -> Result<Vec<Vec<f32>>>;
+    fn decode(&mut self, id: usize) -> Result<Vec<f32>>;
+}
+
+macro_rules! inference {
+    ($state:ty) => {
+        impl Inference for $state {
+            fn force_routes(&mut self, ids: &[i32]) -> Result<()> {
+                self.force_routes(ids)
+            }
+            fn record_routes(&mut self) {
+                self.record_routes()
+            }
+            fn take_routes(&mut self) -> Vec<usize> {
+                self.take_routes()
+            }
+            fn trace(&mut self, ids: &[usize]) -> Result<Vec<Vec<Vec<f32>>>> {
+                self.trace(ids)
+            }
+            fn prefill(&mut self, ids: &[usize]) -> Result<Vec<Vec<f32>>> {
+                self.prefill(ids)
+            }
+            fn decode(&mut self, id: usize) -> Result<Vec<f32>> {
+                self.decode(id)
+            }
+        }
+    };
+}
+
+inference!(State<'_>);
+#[cfg(feature = "cuda")]
+inference!(bucle::cuda::CudaState<'_>);
 
 fn write_row(output: &mut impl Write, row: &[f32], binary: bool) -> Result<()> {
     if binary {
@@ -62,10 +120,35 @@ fn write_row(output: &mut impl Write, row: &[f32], binary: bool) -> Result<()> {
 fn main() -> Result<()> {
     let command = Cli::parse().command;
     let input = match &command {
-        Command::Logits(input) | Command::Decode { input, .. } | Command::Trace(input) => input,
+        Command::Logits(input)
+        | Command::Decode { input, .. }
+        | Command::Trace(input)
+        | Command::Bench { input, .. } => input,
     };
     let model = Model::load(&input.model)?;
-    let mut state = model.state();
+    #[cfg(feature = "cuda")]
+    if matches!(input.device, Device::Cuda) {
+        let steps = match &command {
+            Command::Decode { steps, .. } | Command::Bench { steps, .. } => *steps,
+            _ => 0,
+        };
+        let capacity = input
+            .tokens
+            .len()
+            .checked_add(steps)
+            .context("too many tokens")?;
+        let benchmark = matches!(command, Command::Bench { .. });
+        let mut state = bucle::cuda::CudaState::new(&model, capacity, benchmark)?;
+        run(&command, input, &mut state)?;
+        if benchmark {
+            state.report()?;
+        }
+        return Ok(());
+    }
+    run(&command, input, &mut model.state())
+}
+
+fn run(command: &Command, input: &Input, state: &mut impl Inference) -> Result<()> {
     if let Some(path) = &input.routes {
         let bytes = std::fs::read(path)
             .with_context(|| format!("could not read route file {}", path.display()))?;
@@ -81,6 +164,9 @@ fn main() -> Result<()> {
             .collect();
         state.force_routes(&ids)?;
     }
+    if input.dump_routes.is_some() {
+        state.record_routes();
+    }
     let mut output = BufWriter::new(io::stdout().lock());
     if matches!(command, Command::Trace(_)) {
         for token in state.trace(&input.tokens)? {
@@ -89,13 +175,19 @@ fn main() -> Result<()> {
             }
         }
     } else {
+        let bench = matches!(command, Command::Bench { .. });
+        let start = std::time::Instant::now();
         let mut rows = state.prefill(&input.tokens)?;
-        for row in &rows {
-            write_row(&mut output, row, input.binary)?;
+        let prefill = start.elapsed().as_secs_f64();
+        if !bench {
+            for row in &rows {
+                write_row(&mut output, row, input.binary)?;
+            }
         }
-        if let Command::Decode { steps, .. } = command {
+        if let Command::Decode { steps, .. } | Command::Bench { steps, .. } = command {
             let mut logits = rows.pop().context("empty prefill")?;
-            for _ in 0..steps {
+            let start = std::time::Instant::now();
+            for _ in 0..*steps {
                 ensure!(
                     logits.iter().all(|value| value.is_finite()),
                     "non-finite logits"
@@ -108,9 +200,36 @@ fn main() -> Result<()> {
                     })
                     .context("empty logits")?;
                 logits = state.decode(id)?;
-                write_row(&mut output, &logits, input.binary)?;
+                if !bench {
+                    write_row(&mut output, &logits, input.binary)?;
+                }
+            }
+            if bench {
+                let decode = start.elapsed().as_secs_f64();
+                writeln!(
+                    output,
+                    "prefill: {:.3} tokens/s ({prefill:.3} s, {} tokens)",
+                    input.tokens.len() as f64 / prefill,
+                    input.tokens.len()
+                )?;
+                if *steps > 0 {
+                    writeln!(
+                        output,
+                        "decode: {:.3} tokens/s ({decode:.3} s, {steps} tokens)",
+                        *steps as f64 / decode
+                    )?;
+                }
             }
         }
+    }
+    if let Some(path) = &input.dump_routes {
+        let bytes: Vec<_> = state
+            .take_routes()
+            .into_iter()
+            .flat_map(|id| (id as i32).to_le_bytes())
+            .collect();
+        std::fs::write(path, bytes)
+            .with_context(|| format!("could not write route file {}", path.display()))?;
     }
     output.flush()?;
     Ok(())

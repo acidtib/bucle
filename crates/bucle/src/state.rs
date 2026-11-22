@@ -7,8 +7,11 @@ pub struct State<'a> {
     pub(crate) position: usize,
     pub(crate) slots: Vec<Slot>,
     /// Test-only expert IDs, [absolute position][visit in execution order][expert].
-    pub(crate) forced_routes: Option<Vec<Vec<Vec<usize>>>>,
+    pub(crate) forced_routes: Option<Routes>,
+    pub(crate) recorded_routes: Option<Vec<Vec<usize>>>,
 }
+
+pub(crate) type Routes = Vec<Vec<Vec<usize>>>;
 
 pub(crate) struct Slot {
     pub kv: VecDeque<(Vec<f32>, Vec<f32>)>,
@@ -53,6 +56,7 @@ impl State<'_> {
             position: 0,
             slots,
             forced_routes: None,
+            recorded_routes: None,
         }
     }
 }

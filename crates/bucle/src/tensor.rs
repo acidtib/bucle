@@ -43,6 +43,15 @@ pub(crate) struct Tensor {
 }
 
 impl Tensor {
+    pub fn rows(self) -> usize {
+        self.rows
+    }
+
+    #[cfg(feature = "cuda")]
+    pub fn shape(self) -> (Kind, usize, usize) {
+        (self.kind, self.width, self.rows)
+    }
+
     pub fn new(kind: Kind, dims: &[usize], offset: usize) -> Result<Self> {
         let (&width, outer) = dims.split_first().context("empty tensor shape")?;
         ensure!(width > 0 && !outer.contains(&0), "zero tensor dimension");
@@ -150,6 +159,24 @@ impl Tensor {
         })
     }
 
+    #[cfg(feature = "cuda")]
+    pub fn expert_project(self, map: &[u8], input: &[f32], rows: Range<usize>) -> Result<Vec<f32>> {
+        #[cfg(target_arch = "x86_64")]
+        if matches!(self.kind, Kind::Q8)
+            && std::is_x86_feature_detected!("avx2")
+            && std::is_x86_feature_detected!("f16c")
+        {
+            let bytes = self.row_bytes(map, rows)?;
+            return Ok(bytes
+                .par_chunks_exact(self.row_bytes)
+                .with_min_len(32)
+                // SAFETY: AVX2 and F16C were detected and the tensor is block aligned.
+                .map(|row| unsafe { q8_avx2(row, input) })
+                .collect());
+        }
+        self.project(map, input, rows)
+    }
+
     fn dot_row(self, row: &[u8], input: &[f32]) -> f32 {
         match self.kind {
             Kind::F32 => row
@@ -191,6 +218,40 @@ impl Tensor {
                 .sum(),
         }
     }
+}
+
+#[cfg(all(feature = "cuda", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2,f16c")]
+fn q8_avx2(row: &[u8], input: &[f32]) -> f32 {
+    use std::arch::x86_64::*;
+
+    let mut sum = 0.0;
+    for (block, x) in row
+        .as_chunks::<34>()
+        .0
+        .iter()
+        .zip(input.as_chunks::<32>().0)
+    {
+        let [low, high, quants @ ..] = block;
+        let bits = _mm_cvtsi32_si128(i32::from(u16::from_le_bytes([*low, *high])));
+        let scale = _mm_cvtss_f32(_mm_cvtph_ps(bits));
+        let mut lanes = _mm256_setzero_ps();
+        for (quants, values) in quants.as_chunks::<8>().0.iter().zip(x.as_chunks::<8>().0) {
+            // SAFETY: Both unaligned loads read exactly one eight-element chunk.
+            unsafe {
+                let q = _mm_loadl_epi64(quants.as_ptr().cast());
+                let q = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(q));
+                lanes = _mm256_add_ps(lanes, _mm256_mul_ps(q, _mm256_loadu_ps(values.as_ptr())));
+            }
+        }
+        let mut products = [0.0; 8];
+        // SAFETY: The unaligned store writes exactly eight floats.
+        unsafe { _mm256_storeu_ps(products.as_mut_ptr(), lanes) };
+        // Keep the oracle's block scaling and accumulation order. Only the
+        // 32 products within each block are regrouped into SIMD lanes.
+        sum += scale * products.into_iter().sum::<f32>();
+    }
+    sum
 }
 
 #[cfg(test)]
