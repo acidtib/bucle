@@ -78,3 +78,68 @@ command runs. This mode is for testing only.
 For the FP32-activation diagnostic, run the helpers built against the stock
 build with `LD_LIBRARY_PATH` pointing at the FP32 build's `bin`, which holds
 only the patched `libggml-base` and `libggml-cpu`.
+
+## Pascal CUDA acceptance
+
+Build with CUDA 12.x (`nvcc` on `PATH`, or set `NVCC` to its path).
+The feature embeds an `sm_61` cubin. The default build needs no CUDA toolkit
+or driver. The CLI defaults to CPU even with the feature enabled.
+
+```sh
+cargo build --release --features cuda
+python3 tools/compare/compare_cuda.py compare-output/Inkling-2-Mini-Q8_0.gguf
+```
+
+The script runs both short prompts, a 67-token per-visit trace, a 32-step
+greedy continuation and the 1,104-token sliding-window wrap. For each case,
+the CPU oracle dumps its own expert IDs with `--dump-routes`. The CUDA run
+pins those IDs with `--routes` and writes back its selected IDs to check
+their order exactly. The gates use maximum relative L2 per row
+(`||cuda - cpu|| / max(||cpu||, 1e-12)`) below `1e-4` and identical logit
+argmax. Decode also compares GPU cached logits to GPU full recompute
+on the same token IDs. Unpinned logit and routing differences are diagnostic
+only. Each route difference reports both rank-order and expert-set changes.
+
+To run a subset, use `--cases short second trace decode`, for example.
+`--reuse-cpu` skips regenerating existing CPU dumps. Use it only for the
+same binary, model and prompts. The full run uses about 2.7 GB for dumps.
+
+## Pascal benchmarks
+
+Use the same GGUF and only one benchmark at a time. The Bucle benchmark below
+prefills a repeated 128-token prompt and generates 32 tokens. The llama.cpp
+baseline uses its synthetic prompt generator and separately times prefill
+and generation with the same prefix length. `llama-bench` does not request
+every prefill logit row, while Bucle `bench` times its normal prefill API,
+including copying every row back to the host. The pinned `llama-bench`
+uses its default FP16 K/V (it rejects `-ctk f32`), and its kernels may
+quantize the activation operand. These runs measure throughput, not parity.
+
+```sh
+MODEL=compare-output/Inkling-2-Mini-Q8_0.gguf
+RAYON_NUM_THREADS=8 target/release/bucle bench "$MODEL" --device cuda \
+  --tokens $(python3 -c 'print("13225 11 2375 0 198 47 787 4328 " * 16)') --steps 32
+
+CC=gcc-14 CXX=g++-14 CUDAHOSTCXX=g++-14 \
+cmake -S /path/to/llama.cpp -B /path/to/llama-cuda-build \
+  -DCMAKE_BUILD_TYPE=Release -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=61 \
+  -DLLAMA_BUILD_TESTS=OFF
+cmake --build /path/to/llama-cuda-build --target llama-bench -j8
+BENCH=/path/to/llama-cuda-build/bin/llama-bench
+"$BENCH" -m "$MODEL" -p 128 -n 0 -b 128 -ub 32 -t 8 -fa off -nopo 1 -r 3 \
+  -ngl 99 -ot 'exps=CPU'
+"$BENCH" -m "$MODEL" -p 0 -n 32 -d 128 -b 128 -ub 32 -t 8 -fa off -nopo 1 -r 3 \
+  -ngl 99 -ot 'exps=CPU'
+```
+
+For automatic placement, replace `-ngl 99 -ot 'exps=CPU'` on both commands
+with `-fitt 1024 -fitc 160`. This enables the automatic memory fitter used
+by the interactive CLI, which `llama-bench` does not enable by default.
+Keep `-nopo 1` for the runnable Pascal baseline. Without it, llama.cpp
+can schedule batched expert operations on CUDA even when their weights
+are assigned to CPU, and the CUDA compute buffer exceeds the card's VRAM.
+
+Bucle reports wall-clock throughput after loading, CUDA event timings for
+dense work, attention and transfers, and host time for CPU experts.
+Incremental VRAM is the largest drop in free device memory sampled during the
+run, relative to the initialized CUDA context before uploading weights.
