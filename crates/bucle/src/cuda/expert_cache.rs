@@ -1,7 +1,9 @@
 use std::{collections::HashMap, sync::Arc};
 
 use anyhow::{Context, Result, ensure};
-use cudarc::driver::{CudaSlice, CudaStream, PinnedHostSlice, PushKernelArg};
+use cudarc::driver::{
+    CudaEvent, CudaSlice, CudaStream, PinnedHostSlice, PushKernelArg, sys::CUevent_flags,
+};
 
 use crate::{
     Model,
@@ -156,14 +158,22 @@ impl Policy {
     }
 }
 
+/// Event tracking is off (see `Device::new`), so the two streams that touch a slot
+/// are ordered by hand: hits on the compute stream wait for `ready`, and an upload on
+/// the cache stream waits for `released`, the compute stream's last use.
 struct Slot {
     gate_up: Matrix,
     down: Matrix,
+    ready: Option<CudaEvent>,
+    released: Option<Arc<CudaEvent>>,
 }
 
 struct Staging {
     gate_up: PinnedHostSlice<u8>,
     down: PinnedHostSlice<u8>,
+    // Pinned buffers are untracked too: the host waits on this before rewriting
+    // a staging buffer whose previous upload may still be in flight.
+    uploaded: Option<CudaEvent>,
 }
 
 pub(super) struct ExpertCache {
@@ -244,6 +254,8 @@ impl ExpertCache {
                         width: 0,
                         rows: 0,
                     },
+                    ready: None,
+                    released: None,
                 })
             })
             .collect::<Result<Vec<_>>>()
@@ -253,6 +265,7 @@ impl ExpertCache {
                 Ok(Staging {
                     gate_up: device.pinned(gate_bytes)?,
                     down: device.pinned(down_bytes)?,
+                    uploaded: None,
                 })
             })
             .collect::<Result<_>>()?;
@@ -311,11 +324,16 @@ impl ExpertCache {
             .memcpy_htod(&buffers.ranks, &mut buffers.device_ranks)?;
         let width = config.width as u32;
         let top = top as u32;
+        let mut used = Vec::new();
         for group in &work.groups {
-            let Some(slot) = group.cache_slot else {
+            let Some(index) = group.cache_slot else {
                 continue;
             };
-            let slot = self.slots.get(slot).context("GPU expert slot")?;
+            used.push(index);
+            let slot = self.slots.get(index).context("GPU expert slot")?;
+            if let Some(ready) = &slot.ready {
+                device.stream.wait(ready)?;
+            }
             let batch = group.routes.len() as u32;
             let offset = group.routes.start as u32;
             let mut gathered = device.buffer(width as usize * batch as usize)?;
@@ -355,9 +373,19 @@ impl ExpertCache {
                 &width
             );
         }
+        let released = Arc::new(device.stream.record_event(None)?);
+        for index in used {
+            let slot = self.slots.get_mut(index).context("GPU expert slot")?;
+            slot.released = Some(Arc::clone(&released));
+        }
         device
             .stream
             .memcpy_dtoh(&buffers.device_output, &mut buffers.output)?;
+        buffers.downloaded = Some(
+            device
+                .stream
+                .record_event(Some(CUevent_flags::CU_EVENT_BLOCKING_SYNC))?,
+        );
         Ok((admission, true))
     }
 
@@ -379,6 +407,9 @@ impl ExpertCache {
             .get_mut(self.next_staging)
             .context("CUDA expert staging slot")?;
         self.next_staging = (self.next_staging + 1) % STAGING_BUFFERS;
+        if let Some(uploaded) = &staging.uploaded {
+            uploaded.synchronize()?;
+        }
         // Repack while copying into pinned staging, so the slot holds the aligned
         // layout the projection kernels read (see `repack_q8` and friends).
         let gate_kind = repack_expert(
@@ -404,12 +435,20 @@ impl ExpertCache {
                 .context("down staging size")?,
         )?;
 
-        // Cudarc tracks cross-stream writes to each matrix independently. The
-        // next hit waits for this DMA, while unrelated projections can proceed.
+        // Wait for hits still reading the evicted expert, upload, then mark the slot
+        // ready for the compute stream. Unrelated projections proceed meanwhile.
+        if let Some(released) = &slot.released {
+            self.stream.wait(released)?;
+        }
         self.stream
             .memcpy_htod(&staging.gate_up, &mut slot.gate_up.data)?;
         self.stream
             .memcpy_htod(&staging.down, &mut slot.down.data)?;
+        slot.ready = Some(self.stream.record_event(None)?);
+        staging.uploaded = Some(
+            self.stream
+                .record_event(Some(CUevent_flags::CU_EVENT_BLOCKING_SYNC))?,
+        );
         slot.gate_up.kind = gate_kind;
         slot.down.kind = down_kind;
         slot.gate_up.width = model.config.width as u32;
@@ -422,11 +461,21 @@ impl ExpertCache {
     }
 }
 
+impl Drop for ExpertCache {
+    fn drop(&mut self) {
+        // Slots are untracked, so let in-flight uploads finish before freeing them.
+        if let Err(error) = self.stream.synchronize() {
+            eprintln!("warning: could not synchronize the expert cache stream: {error}");
+        }
+    }
+}
+
 pub(super) struct HitBuffers {
     ranks: PinnedHostSlice<u32>,
     device_ranks: CudaSlice<u32>,
     device_output: Vector,
-    pub output: PinnedHostSlice<f32>,
+    output: PinnedHostSlice<f32>,
+    downloaded: Option<CudaEvent>,
 }
 
 impl HitBuffers {
@@ -437,7 +486,17 @@ impl HitBuffers {
             // Scatter skips CPU ranks, so initialize the holes before DMA reads them.
             device_output: device.stream.alloc_zeros::<f32>(width * routes)?,
             output: device.pinned(width * routes)?,
+            downloaded: None,
         })
+    }
+
+    /// The hit outputs, once their download has finished. The pinned buffer's own
+    /// event is not recorded while event tracking is off.
+    pub fn output(&self) -> Result<&[f32]> {
+        if let Some(downloaded) = &self.downloaded {
+            downloaded.synchronize()?;
+        }
+        Ok(self.output.as_slice()?)
     }
 }
 
@@ -540,6 +599,8 @@ mod tests {
             slots: vec![Slot {
                 gate_up: device.matrix(&bytes, gate_gpu)?,
                 down: device.matrix(&bytes, down_gpu)?,
+                ready: None,
+                released: None,
             }],
             stream: device.stream.context().new_stream()?,
             staging: Vec::new(),
@@ -559,13 +620,7 @@ mod tests {
         assert_eq!(cache.stats.routes, batch * top);
         work.compute(&config, &weights, &inputs, None)?;
         let mut actual = vec![0.0; batch * width];
-        work.merge(
-            width,
-            top,
-            &scales,
-            Some(hits.output.as_slice()?),
-            &mut actual,
-        )?;
+        work.merge(width, top, &scales, Some(hits.output()?), &mut actual)?;
         let error = actual
             .iter()
             .zip(&expected)

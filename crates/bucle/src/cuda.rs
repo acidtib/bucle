@@ -65,6 +65,17 @@ macro_rules! kernels {
                 ensure!(unsafe { cudarc::driver::sys::is_culib_present() },
                     "could not find the CUDA driver library");
                 let context = CudaContext::new(0).context("could not open CUDA device 0")?;
+                // Automatic event tracking recorded and awaited events on every buffer
+                // argument, about 17,000 driver calls per decode token. Work runs on one
+                // compute stream; the expert cache's upload stream is the only other one,
+                // and `expert_cache.rs` orders it against compute with explicit events.
+                // cudarc then also stops recording pinned host buffers' events, so
+                // every host read or rewrite of a pinned buffer waits on an explicit
+                // event (expert downloads here, hit outputs and staging in the cache).
+                // SAFETY: No buffer has been allocated yet, so every buffer is untracked,
+                // the cache synchronizes every cross-stream use of its slots, and every
+                // pinned buffer access waits on an explicit event as described above.
+                unsafe { context.disable_event_tracking() };
                 let module = context.load_module(Ptx::from_binary(
                     include_bytes!(concat!(env!("OUT_DIR"), "/inference.cubin")).to_vec()
                 )).context("could not load sm_61 cubin")?;
@@ -1297,8 +1308,16 @@ impl<'a> CudaState<'a> {
             device.stream.memcpy_dtoh(&mlp, &mut buffers.input)?;
             device.stream.memcpy_dtoh(&chosen, &mut buffers.chosen)?;
             device.stream.memcpy_dtoh(&mixing, &mut buffers.weights)?;
+            // Without event tracking cudarc no longer records the pinned buffers'
+            // events, so `as_slice` would not wait for these copies. This also
+            // orders the previous visit's uploads from the pinned buffers before
+            // the host rewrites them.
+            let downloaded = device
+                .stream
+                .record_event(Some(CUevent_flags::CU_EVENT_BLOCKING_SYNC))?;
             let transfer_end = timing.event(device)?;
             let wait_begin = Instant::now();
+            downloaded.synchronize()?;
             let inputs = buffers.input.as_slice()?;
             let choices = buffers.chosen.as_slice()?;
             let scales = buffers.weights.as_slice()?;
@@ -1346,7 +1365,7 @@ impl<'a> CudaState<'a> {
                 .hits
                 .as_ref()
                 .filter(|_| hits)
-                .map(|buffers| buffers.output.as_slice())
+                .map(|buffers| buffers.output())
                 .transpose()?;
             let merge_begin = Instant::now();
             work.merge(config.width, top, scales, gpu_output, destination)?;
