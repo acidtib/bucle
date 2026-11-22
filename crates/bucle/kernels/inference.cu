@@ -100,7 +100,7 @@ extern "C" __global__ void matbatch(const char *weights, const float *input, flo
 template <uint tile>
 __device__ void project_wide(const char *weights, const float *input, float *out,
                              uint kind, uint width, uint rows, uint batch, float cap) {
-    __shared__ float reduce[threads / warp];
+    __shared__ float reduce[32];
     const uint row_id = blockIdx.x;
     const uint token = blockIdx.y * tile;
     const char *row = weights + size_t(row_id) * row_bytes(kind, width);
@@ -117,6 +117,19 @@ __device__ void project_wide(const char *weights, const float *input, float *out
         if (threadIdx.x == 0 && token + i < batch)
             out[size_t(token + i) * rows + row_id] = cap == 0 ? sum : cap * tanhf(sum / cap);
     }
+}
+
+// An F32 matrix stored column-major (kind 7): one thread per output row, so a warp
+// reads 32 consecutive floats of each column. Each row sums its columns in order.
+extern "C" __global__ void matvec_columns(const float *weights, const float *input, float *out,
+                                          uint width, uint rows) {
+    const uint row = blockIdx.x * blockDim.x + threadIdx.x;
+    if (row >= rows) return;
+    const float *x = input + size_t(blockIdx.y) * width;
+    float sum = 0;
+    for (uint column = 0; column < width; ++column)
+        sum += weights[size_t(column) * rows + row] * x[column];
+    out[size_t(blockIdx.y) * rows + row] = sum;
 }
 
 extern "C" __global__ void matvec_wide(const char *weights, const float *input, float *out,
@@ -185,6 +198,26 @@ extern "C" __global__ void matbatch_q8r(const char *weights, const float *input,
                                         float cap) {
     project_q8r<4>(weights, input, out, width, stored, rows, batch, cap);
 }
+
+// Up to eight repacked Q8_0 matrices that read the same input, in one launch:
+// blockIdx.z picks the matrix. Each runs the single-matrix body, so outputs are
+// bit-identical to separate launches.
+constexpr uint max_projections = 8;
+struct Projections {
+    const char *weights[max_projections];
+    float *out[max_projections];
+    uint stored[max_projections];
+};
+
+#define MULTI_ENTRY(name, tile)                                                                \
+    extern "C" __global__ void name(Projections projections, const float *input, uint width, \
+                                    uint batch) {                                            \
+        const uint z = blockIdx.z;                                                           \
+        project_q8r<tile>(projections.weights[z], input, projections.out[z], width,          \
+                          projections.stored[z], projections.stored[z], batch, 0.0f);        \
+    }
+MULTI_ENTRY(matvec_multi_q8r, 1)
+MULTI_ENTRY(matbatch_multi_q8r, 4)
 
 // E4M3 as FP16: the sign moves to bit 15 and the other seven bits to bits 7..14, which
 // encodes value / 256 exactly (subnormals included). Callers fold the 256 into a scale.
@@ -325,7 +358,9 @@ extern "C" __global__ void normalize(const float *input, const float *weight, fl
                                      uint width, uint heads, uint has_weight, uint clip,
                                      float epsilon, float limit, float floor, float alpha,
                                      uint position) {
-    __shared__ float shared[threads / warp];
+    // Up to 1,024 threads: a full-width row (heads 1) runs as one block, and with 128
+    // threads its 18 dependent steps per pass took about 9 us.
+    __shared__ float shared[32];
     const uint token = blockIdx.y;
     const size_t offset = (size_t(token) * heads + blockIdx.x) * width;
     const size_t weight_offset = size_t(blockIdx.x) * width;
@@ -421,7 +456,8 @@ extern "C" __global__ void mix_blend(const float *stack, const float *partial,
 
 extern "C" __global__ void controller_pair(const float *dest, const float *message, float *pair,
                                            uint width) {
-    __shared__ float shared[threads / warp];
+    // Up to 1,024 threads (`MIX_THREADS`): each block normalizes one full hidden row.
+    __shared__ float shared[32];
     const size_t token = blockIdx.x;
     const float *values = (blockIdx.y == 0 ? dest : message) + token * width;
     float sum = 0;
@@ -431,10 +467,13 @@ extern "C" __global__ void controller_pair(const float *dest, const float *messa
         pair[(2 * token + blockIdx.y) * width + i] = values[i] * factor;
 }
 
-extern "C" __global__ void blend(const float *dest, const float *message, const float *gain,
-                                 const float *forget, float *out, size_t len) {
+// `gain_forget` holds each token's gain row, then its forget row (`Controller`).
+extern "C" __global__ void blend(const float *dest, const float *message,
+                                 const float *gain_forget, float *out, uint width, size_t len) {
     const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (i < len) out[i] = (dest[i] - tanhf(forget[i]) * dest[i]) + tanhf(gain[i]) * message[i];
+    if (i >= len) return;
+    const float *gates = gain_forget + (i / width) * 2 * width + i % width;
+    out[i] = (dest[i] - tanhf(gates[width]) * dest[i]) + tanhf(gates[0]) * message[i];
 }
 
 extern "C" __global__ void convolve(const float *input, const float *weights,
@@ -582,69 +621,49 @@ extern "C" __global__ void add(const float *a, const float *b, float *out, size_
     if (i < len) out[i] = a[i] + b[i];
 }
 
+// Most experts a token can use; the host checks `top` against it.
+constexpr uint route_top = 64;
+
 extern "C" __global__ void route(const float *logits, const float *bias, const uint *forced,
                                  uint *chosen, float *weights, uint experts, uint top,
                                  uint has_bias, uint has_forced, float scale) {
     extern __shared__ float probabilities[];
     float *scores = probabilities + experts;
+    // The picks stay in shared memory for the serial normalization below.
+    __shared__ uint picked[route_top];
+    const size_t base = size_t(blockIdx.x) * top;
     for (uint i = threadIdx.x; i < experts; i += blockDim.x) {
         const float prob = sigmoid(logits[size_t(blockIdx.x) * experts + i]);
         probabilities[i] = prob;
         scores[i] = has_bias ? prob + bias[i] : prob;
     }
+    if (has_forced)
+        for (uint rank = threadIdx.x; rank < top; rank += blockDim.x) picked[rank] = forced[base + rank];
     __syncthreads();
-    // Each rank is a block-wide argmax: the highest score wins and ties go to the lowest
-    // index, as in a serial scan. Selection involves no arithmetic, so the chosen experts
-    // are exact; thread 0 then normalizes the weights in rank order.
-    __shared__ float warp_score[threads / warp];
-    __shared__ uint warp_index[threads / warp];
-    const size_t base = size_t(blockIdx.x) * top;
-    const uint lane = threadIdx.x % warp;
-    for (uint rank = 0; rank < top; ++rank) {
-        if (has_forced) {
-            if (threadIdx.x == 0) chosen[base + rank] = forced[base + rank];
-            continue;
-        }
-        float best_score = -INFINITY;
-        uint best = 0xffffffffu;
-        for (uint i = threadIdx.x; i < experts; i += blockDim.x)
-            if (scores[i] > best_score || (scores[i] == best_score && i < best)) {
-                best_score = scores[i];
-                best = i;
+    // An expert's rank is the number of experts ahead of it: a higher score, or an equal
+    // score at a lower index, as in a serial argmax scan. Selection involves no
+    // arithmetic, so the chosen experts are exact. This replaces one block-wide argmax
+    // per rank, whose barriers made routing about 13 us per visit.
+    if (!has_forced)
+        for (uint i = threadIdx.x; i < experts; i += blockDim.x) {
+            const float score = scores[i];
+            uint rank = 0;
+            for (uint j = 0; j < experts; ++j) {
+                const float other = scores[j];
+                rank += other > score || (other == score && j < i);
             }
-        for (uint offset = warp / 2; offset; offset /= 2) {
-            const float other_score = __shfl_down_sync(0xffffffff, best_score, offset);
-            const uint other = __shfl_down_sync(0xffffffff, best, offset);
-            if (other_score > best_score || (other_score == best_score && other < best)) {
-                best_score = other_score;
-                best = other;
-            }
+            if (rank < top) picked[rank] = i;
         }
-        if (lane == 0) {
-            warp_score[threadIdx.x / warp] = best_score;
-            warp_index[threadIdx.x / warp] = best;
-        }
-        __syncthreads();
-        if (threadIdx.x == 0) {
-            for (uint w = 1; w < blockDim.x / warp; ++w)
-                if (warp_score[w] > best_score || (warp_score[w] == best_score && warp_index[w] < best)) {
-                    best_score = warp_score[w];
-                    best = warp_index[w];
-                }
-            chosen[base + rank] = best;
-            scores[best] = -INFINITY;
-        }
-        __syncthreads();
-    }
+    __syncthreads();
+    // Thread 0 normalizes the weights in rank order.
     if (threadIdx.x == 0) {
         float sum = 0;
-        for (uint rank = 0; rank < top; ++rank) {
-            const float prob = probabilities[chosen[base + rank]];
-            weights[base + rank] = prob;
-            sum += prob;
-        }
+        for (uint rank = 0; rank < top; ++rank) sum += probabilities[picked[rank]];
         sum += 1e-20f;
-        for (uint rank = 0; rank < top; ++rank) weights[base + rank] = weights[base + rank] / sum * scale;
+        for (uint rank = 0; rank < top; ++rank) {
+            chosen[base + rank] = picked[rank];
+            weights[base + rank] = probabilities[picked[rank]] / sum * scale;
+        }
     }
 }
 

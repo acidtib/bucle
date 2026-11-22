@@ -5,8 +5,9 @@ use std::{sync::Arc, time::Instant};
 use anyhow::{Context, Result, bail, ensure};
 use cudarc::{
     driver::{
-        CudaContext, CudaEvent, CudaFunction, CudaSlice, CudaStream, CudaView, DeviceRepr,
-        LaunchConfig, PinnedHostSlice, PushKernelArg, ValidAsZeroBits, sys::CUevent_flags,
+        CudaContext, CudaEvent, CudaFunction, CudaSlice, CudaStream, CudaView, DevicePtr,
+        DevicePtrMut, DeviceRepr, LaunchConfig, PinnedHostSlice, PushKernelArg, ValidAsZeroBits,
+        sys::CUevent_flags,
     },
     nvrtc::Ptx,
 };
@@ -24,6 +25,8 @@ const THREADS: u32 = 128;
 const MIX_THREADS: u32 = 1024;
 /// Unquantized matrices with at most this many rows use one block per row.
 const WIDE_ROWS: u32 = 512;
+/// Threads per block for those rows.
+const WIDE_THREADS: u32 = 512;
 /// Prefill chunk. Each visit reads every routed expert once per chunk, so wider chunks
 /// cut CPU miss reads; 64 was fastest on two cards (8: 40.0, 32: 46.7, 64: 48.3,
 /// 128: 47.7 Q8_0 prose tokens/s).
@@ -38,6 +41,20 @@ fn probe(i: usize, since: Instant) {
 }
 thread_local! { static LAST: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) }; }
 const MIX_EPSILON: f32 = 1e-6;
+/// `max_projections` in the kernel.
+const MAX_PROJECTIONS: usize = 8;
+
+/// `Projections` in the kernel: matrices, outputs and row counts of a shared launch.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct Projections {
+    weights: [u64; MAX_PROJECTIONS],
+    out: [u64; MAX_PROJECTIONS],
+    stored: [u32; MAX_PROJECTIONS],
+}
+
+// SAFETY: plain integers with the C layout of the kernel's `Projections`.
+unsafe impl DeviceRepr for Projections {}
 /// Key distances per attention block. One block per head walked the whole context, so
 /// decode used 24 blocks on 20 SMs and grew about 4 ms per token at 240 tokens.
 const ATTEND_SPLIT: u32 = 32;
@@ -121,6 +138,8 @@ kernels!(
     matbatch,
     matvec_q8r,
     matbatch_q8r,
+    matvec_multi_q8r,
+    matbatch_multi_q8r,
     matvec_nv4r,
     matbatch_nv4r,
     matvec_mx8r,
@@ -133,6 +152,7 @@ kernels!(
     experts_batch_mx8r,
     matvec_wide,
     matbatch_wide,
+    matvec_columns,
     normalize,
     mix_scores,
     mix_blend,
@@ -163,6 +183,10 @@ const KIND_Q8_REPACKED: u32 = 4;
 const KIND_NV4_REPACKED: u32 = 5;
 /// Device layout code for native MXFP8 repacked by [`repack_mx8`].
 const KIND_MX8_REPACKED: u32 = 6;
+/// Device layout code for an F32 matrix stored column-major (`Device::stacked`).
+const KIND_F32_COLUMNS: u32 = 7;
+/// Widest F32 matrix that `Device::stacked` stores column-major.
+const NARROW_WIDTH: usize = 128;
 const Q8_BLOCK: usize = 32;
 const Q8_BLOCK_BYTES: usize = 34;
 
@@ -268,8 +292,9 @@ fn repack_q8(raw: &[u8], width: usize, rows: usize, out: &mut [u8]) -> Result<()
 
 struct Controller {
     down: Matrix,
-    gain: Matrix,
-    forget: Matrix,
+    /// Gain rows, then forget rows: both read the same hidden vector, so one launch
+    /// computes both, each row exactly as on its own.
+    gain_forget: Matrix,
 }
 
 struct LayerWeights {
@@ -467,6 +492,44 @@ impl Device {
         })
     }
 
+    /// Uploads `first` with `second`'s rows appended. Both take the same input.
+    fn stacked(&self, map: &[u8], first: Tensor, second: Tensor) -> Result<Matrix> {
+        let (kind, width, rows) = first.shape();
+        let (second_kind, second_width, second_rows) = second.shape();
+        ensure!(
+            std::mem::discriminant(&kind) == std::mem::discriminant(&second_kind)
+                && width == second_width,
+            "stacked matrices need one format and width"
+        );
+        let mut bytes = map
+            .get(first.range())
+            .context("invalid tensor range")?
+            .to_vec();
+        bytes.extend_from_slice(map.get(second.range()).context("invalid tensor range")?);
+        let rows = rows + second_rows;
+        if !(matches!(kind, Kind::F32) && width <= NARROW_WIDTH) {
+            return self.matrix(&bytes, Tensor::new(kind, &[width, rows], 0)?);
+        }
+        // Narrow rows (the controllers' gain and forget, 64 columns) left a warp per row
+        // reading 256 bytes; column-major lets one thread per row read coalesced.
+        let mut columns = vec![0u8; bytes.len()];
+        for (row, values) in bytes.chunks_exact(width * 4).enumerate() {
+            for (column, value) in values.as_chunks::<4>().0.iter().enumerate() {
+                let start = (column * rows + row) * 4;
+                columns
+                    .get_mut(start..start + 4)
+                    .context("column-major matrix size")?
+                    .copy_from_slice(value);
+            }
+        }
+        Ok(Matrix {
+            data: self.stream.clone_htod(&columns)?,
+            kind: KIND_F32_COLUMNS,
+            width: u32::try_from(width).context("CUDA matrix is too wide")?,
+            rows: u32::try_from(rows).context("CUDA matrix has too many rows")?,
+        })
+    }
+
     /// Upload a matrix in its GGUF layout, as the row-gather kernel expects.
     fn matrix_raw(&self, map: &[u8], tensor: Tensor) -> Result<Matrix> {
         let (kind, width, rows) = tensor.shape();
@@ -530,8 +593,7 @@ impl Device {
                     let controller = |(down, gain, forget)| {
                         Ok::<_, anyhow::Error>(Controller {
                             down: matrix(down)?,
-                            gain: matrix(gain)?,
-                            forget: matrix(forget)?,
+                            gain_forget: self.stacked(map, gain, forget)?,
                         })
                     };
                     let [q, k, v, mlp] = weights.controllers;
@@ -671,7 +733,26 @@ impl Device {
                 .arg(&cap);
             // SAFETY: matches the CUDA signature of matvec_wide and matbatch_wide, with
             // live buffers sized for `rows` outputs per token.
-            unsafe { args.launch(grid(rows, batch.div_ceil(tile), 0)) }.context("matvec_wide")?;
+            // 512 threads: a block reads a whole 2,304- or 4,608-column row, and with 128
+            // threads too few loads were in flight (11.6 us for the controllers' 64 rows).
+            let config = LaunchConfig {
+                grid_dim: (rows, batch.div_ceil(tile), 1),
+                block_dim: (WIDE_THREADS, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            unsafe { args.launch(config) }.context("matvec_wide")?;
+        } else if matrix.kind == KIND_F32_COLUMNS {
+            ensure!(cap == 0.0, "column-major matrices take no soft cap");
+            launch!(
+                self,
+                matvec_columns,
+                grid(rows.div_ceil(THREADS), batch, 0),
+                &matrix.data,
+                input,
+                &mut out,
+                &matrix.width,
+                &rows
+            );
         } else if batch == 1 {
             launch!(
                 self,
@@ -750,6 +831,60 @@ impl Device {
         self.project(matrix, input, batch, matrix.rows, 0.0)
     }
 
+    /// Projects one input through several matrices. Repacked Q8_0 matrices of one width
+    /// share a launch: about half of a decode visit's projections are small (sinks 24
+    /// rows, dynamic convolution 32, relative 384), and a launch costs about 6 us however
+    /// little it reads. Outputs are bit-identical to `mat`.
+    fn mats(&self, matrices: &[&Matrix], input: &Vector, batch: u32) -> Result<Vec<Vector>> {
+        let shared = matrices.first().is_some_and(|first| {
+            matrices.len() <= MAX_PROJECTIONS
+                && matrices
+                    .iter()
+                    .all(|matrix| matrix.kind == KIND_Q8_REPACKED && matrix.width == first.width)
+        });
+        if !shared {
+            return matrices
+                .iter()
+                .map(|matrix| self.mat(matrix, input, batch))
+                .collect();
+        }
+        let mut outputs = matrices
+            .iter()
+            .map(|matrix| self.buffer(matrix.rows as usize * batch as usize))
+            .collect::<Result<Vec<Vector>>>()?;
+        let mut projections = Projections::default();
+        let mut most_rows = 0;
+        for (index, (matrix, output)) in matrices.iter().zip(&mut outputs).enumerate() {
+            // Event tracking is off (`Device::new`), so the guards record nothing and
+            // the stream order alone orders these buffers.
+            projections.weights[index] = matrix.data.device_ptr(&self.stream).0;
+            projections.out[index] = output.device_ptr_mut(&self.stream).0;
+            projections.stored[index] = matrix.rows;
+            most_rows = most_rows.max(matrix.rows);
+        }
+        let (kernel, tile) = if batch == 1 {
+            (&self.matvec_multi_q8r, 1)
+        } else {
+            (&self.matbatch_multi_q8r, 4)
+        };
+        let width = matrices.first().map_or(0, |matrix| matrix.width);
+        let mut args = self.stream.launch_builder(kernel);
+        args.arg(&projections).arg(input).arg(&width).arg(&batch);
+        let config = LaunchConfig {
+            grid_dim: (
+                most_rows.div_ceil(THREADS / 32),
+                batch.div_ceil(tile),
+                matrices.len() as u32,
+            ),
+            block_dim: (THREADS, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        // SAFETY: matches `Projections` and the multi-projection kernels; every pointer
+        // is a live matrix or an output sized for its rows times `batch`.
+        unsafe { args.launch(config) }.context("multi-matrix projection")?;
+        Ok(outputs)
+    }
+
     fn norm(
         &self,
         input: &Vector,
@@ -772,10 +907,21 @@ impl Device {
         let heads = input.len() as u32 / (width * batch);
         let has_weight = u32::from(weight.is_some());
         let clip = u32::from(limit > 0.0);
+        // One block per head; a single-head row is a full hidden row, so it gets the
+        // wide block. This changes that row's reduction order, within the gates.
+        let config = if heads == 1 {
+            LaunchConfig {
+                grid_dim: (1, batch, 1),
+                block_dim: (MIX_THREADS, 1, 1),
+                shared_mem_bytes: 0,
+            }
+        } else {
+            grid(heads, batch, 0)
+        };
         launch!(
             self,
             normalize,
-            grid(heads, batch, 0),
+            config,
             input,
             weight.unwrap_or(input),
             &mut out,
@@ -877,15 +1023,18 @@ impl Device {
         launch!(
             self,
             controller_pair,
-            grid(batch, 2, 0),
+            LaunchConfig {
+                grid_dim: (batch, 2, 1),
+                block_dim: (MIX_THREADS, 1, 1),
+                shared_mem_bytes: 0,
+            },
             dest,
             message,
             &mut pair,
             &width
         );
         let hidden = self.mat(&controller.down, &pair, batch)?;
-        let gain = self.mat(&controller.gain, &hidden, batch)?;
-        let forget = self.mat(&controller.forget, &hidden, batch)?;
+        let gain_forget = self.mat(&controller.gain_forget, &hidden, batch)?;
         let mut out = self.buffer(len)?;
         launch!(
             self,
@@ -893,9 +1042,9 @@ impl Device {
             grid((len as u32).div_ceil(THREADS), 1, 0),
             dest,
             message,
-            &gain,
-            &forget,
+            &gain_forget,
             &mut out,
+            &width,
             &len
         );
         Ok(out)
@@ -1004,6 +1153,11 @@ impl Device {
         (experts, top, batch): (u32, u32, u32),
         scale: f32,
     ) -> Result<(CudaSlice<u32>, Vector)> {
+        // `route_top` in the kernel.
+        ensure!(
+            top <= 64,
+            "at most 64 experts per token are supported on CUDA"
+        );
         let len = top as usize * batch as usize;
         let mut chosen = self.buffer(len)?;
         let mut weights = self.buffer(len)?;
@@ -1325,22 +1479,58 @@ impl<'a> CudaState<'a> {
                 if layer.sliding { 0.0 } else { config.log_alpha },
                 chunk.position,
             );
-            let q = device.mat(&weights.q, &in_q, chunk.batch)?;
-            let k = device.mat(&weights.k, in_k, chunk.batch)?;
-            let v = device.mat(&weights.v, in_v, chunk.batch)?;
-            let relative = device.mat(&weights.relative, &in_q, chunk.batch)?;
-            let sinks = device.mat(&weights.sink, &in_q, chunk.batch)?;
-            let gating = device.mat(&weights.gate, &in_q, chunk.batch)?;
-            let dynamic = weights
-                .dynamic
-                .as_ref()
-                .map(|[k, v]| {
-                    Ok::<_, anyhow::Error>((
-                        device.mat(k, in_k, chunk.batch)?,
-                        device.mat(v, in_v, chunk.batch)?,
-                    ))
-                })
-                .transpose()?;
+            // Group the projections by input; without distinct inputs all share in_q.
+            let mut groups: Vec<(&Vector, Vec<&Matrix>)> = vec![(
+                &in_q,
+                vec![&weights.q, &weights.relative, &weights.sink, &weights.gate],
+            )];
+            let k_group = if distinct {
+                groups.push((in_k, Vec::new()));
+                groups.len() - 1
+            } else {
+                0
+            };
+            let v_group = if distinct {
+                groups.push((in_v, Vec::new()));
+                groups.len() - 1
+            } else {
+                0
+            };
+            for (group, matrix) in [(k_group, &weights.k), (v_group, &weights.v)]
+                .into_iter()
+                .chain(
+                    weights
+                        .dynamic
+                        .iter()
+                        .flat_map(|[k, v]| [(k_group, k), (v_group, v)]),
+                )
+            {
+                groups
+                    .get_mut(group)
+                    .context("projection group")?
+                    .1
+                    .push(matrix);
+            }
+            let mut outputs = Vec::new();
+            for (input, matrices) in &groups {
+                outputs.push(device.mats(matrices, input, chunk.batch)?.into_iter());
+            }
+            let mut take = |group: usize| -> Result<Vector> {
+                outputs
+                    .get_mut(group)
+                    .and_then(Iterator::next)
+                    .context("missing projection output")
+            };
+            let q = take(0)?;
+            let relative = take(0)?;
+            let sinks = take(0)?;
+            let gating = take(0)?;
+            let k = take(k_group)?;
+            let v = take(v_group)?;
+            let dynamic = match weights.dynamic {
+                Some(_) => Some((take(k_group)?, take(v_group)?)),
+                None => None,
+            };
             let [conv_k, conv_v, conv_attention, conv_mlp] = &weights.conv;
             let [history_k, history_v, history_attention, history_mlp] = &mut slot.conv;
             let k = device.conv(
@@ -2168,10 +2358,15 @@ mod tests {
             device.matrix(&bytes, Tensor::new(Kind::F32, &dimensions, 0)?)
         };
         let [down, gain, forget] = &matrices;
+        let bytes: Vec<_> = [gain.as_slice(), forget.as_slice()]
+            .concat()
+            .iter()
+            .flat_map(|x| x.to_le_bytes())
+            .collect();
+        let tensor = |offset| Tensor::new(Kind::F32, &[5, width], offset);
         let controller = Controller {
             down: matrix(down, [2 * width, 5])?,
-            gain: matrix(gain, [5, width])?,
-            forget: matrix(forget, [5, width])?,
+            gain_forget: device.stacked(&bytes, tensor(0)?, tensor(5 * width * 4)?)?,
         };
         let blended = device.control(&dest_gpu, &message_gpu, &controller, shape.1)?;
         let mut expected = Vec::new();
