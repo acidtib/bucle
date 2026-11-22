@@ -295,6 +295,32 @@ NATIVE_ENTRY(matbatch_nv4r, project_nv4r, 4)
 NATIVE_ENTRY(matvec_mx8r, project_mx8r, 1)
 NATIVE_ENTRY(matbatch_mx8r, project_mx8r, 4)
 
+// One cached expert's share of a grouped launch: its slot and its run of packed routes.
+// The host writes it as two u64s, the pointer then `start | count << 32`.
+struct ExpertTask {
+    const char *weights;
+    uint start;
+    uint count;
+};
+
+// All cached experts of a visit in one launch, blockIdx.z selecting the expert. Each
+// expert runs the same projection body as a single-matrix launch (with its rows as
+// `stored`), so outputs are bit-identical; only the launch count changes.
+#define GROUPED_ENTRY(name, body, tile)                                                         \
+    extern "C" __global__ void name(const ExpertTask *tasks, const float *input, float *out, \
+                                    uint width, uint rows) {                                 \
+        const ExpertTask task = tasks[blockIdx.z];                                           \
+        if (blockIdx.y * tile >= task.count) return;                                         \
+        body<tile>(task.weights, input + size_t(task.start) * width,                         \
+                   out + size_t(task.start) * rows, width, rows, rows, task.count, 0.0f);    \
+    }
+GROUPED_ENTRY(experts_q8r, project_q8r, 1)
+GROUPED_ENTRY(experts_batch_q8r, project_q8r, 4)
+GROUPED_ENTRY(experts_nv4r, project_nv4r, 1)
+GROUPED_ENTRY(experts_batch_nv4r, project_nv4r, 4)
+GROUPED_ENTRY(experts_mx8r, project_mx8r, 1)
+GROUPED_ENTRY(experts_batch_mx8r, project_mx8r, 4)
+
 extern "C" __global__ void normalize(const float *input, const float *weight, float *out,
                                      uint width, uint heads, uint has_weight, uint clip,
                                      float epsilon, float limit, float floor, float alpha,

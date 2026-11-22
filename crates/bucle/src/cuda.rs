@@ -2,11 +2,11 @@
 
 use std::{sync::Arc, time::Instant};
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use cudarc::{
     driver::{
-        CudaContext, CudaEvent, CudaFunction, CudaSlice, CudaStream, DeviceRepr, LaunchConfig,
-        PinnedHostSlice, PushKernelArg, ValidAsZeroBits, sys::CUevent_flags,
+        CudaContext, CudaEvent, CudaFunction, CudaSlice, CudaStream, CudaView, DeviceRepr,
+        LaunchConfig, PinnedHostSlice, PushKernelArg, ValidAsZeroBits, sys::CUevent_flags,
     },
     nvrtc::Ptx,
 };
@@ -98,6 +98,12 @@ kernels!(
     matbatch_nv4r,
     matvec_mx8r,
     matbatch_mx8r,
+    experts_q8r,
+    experts_batch_q8r,
+    experts_nv4r,
+    experts_batch_nv4r,
+    experts_mx8r,
+    experts_batch_mx8r,
     matvec_wide,
     matbatch_wide,
     normalize,
@@ -624,6 +630,48 @@ impl Device {
                 &cap
             );
         }
+        Ok(out)
+    }
+
+    /// Grouped projection for all cached experts of one visit (`ExpertTask` in the
+    /// kernels): `tasks` holds two words per expert, `packed` input rows in total, at
+    /// most `widest` per expert. Each expert's rows match a `project` call on its slot.
+    fn experts(
+        &self,
+        kind: u32,
+        tasks: &CudaView<u64>,
+        input: &Vector,
+        (width, rows): (u32, u32),
+        (widest, experts): (u32, u32),
+        packed: u32,
+    ) -> Result<Vector> {
+        let mut out = self.buffer(rows as usize * packed as usize)?;
+        let (single, batched) = match kind {
+            KIND_Q8_REPACKED => (&self.experts_q8r, &self.experts_batch_q8r),
+            KIND_NV4_REPACKED => (&self.experts_nv4r, &self.experts_batch_nv4r),
+            KIND_MX8_REPACKED => (&self.experts_mx8r, &self.experts_batch_mx8r),
+            _ => bail!("cached experts must use a repacked format"),
+        };
+        let (kernel, tile) = if widest == 1 {
+            (single, 1)
+        } else {
+            (batched, 4)
+        };
+        let mut args = self.stream.launch_builder(kernel);
+        args.arg(tasks)
+            .arg(input)
+            .arg(&mut out)
+            .arg(&width)
+            .arg(&rows);
+        let config = LaunchConfig {
+            grid_dim: (rows.div_ceil(THREADS / 32), widest.div_ceil(tile), experts),
+            block_dim: (THREADS, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        // SAFETY: matches the grouped kernels' signature. Every task points at a live
+        // slot of this format holding `rows` rows of `width`, and its run of packed rows
+        // lies inside `input` and `out`.
+        unsafe { args.launch(config) }.context("grouped expert projection")?;
         Ok(out)
     }
 

@@ -2,7 +2,7 @@ use std::{collections::HashMap, ops::Range, sync::Arc};
 
 use anyhow::{Context, Result, ensure};
 use cudarc::driver::{
-    CudaEvent, CudaSlice, CudaStream, PinnedHostSlice, PushKernelArg, sys::CUevent_flags,
+    CudaEvent, CudaSlice, CudaStream, DevicePtr, PinnedHostSlice, PushKernelArg, sys::CUevent_flags,
 };
 
 use crate::{
@@ -356,73 +356,118 @@ impl ExpertCache {
             return Ok((admission, false));
         }
 
+        // Pack the hit routes expert by expert, so each cached expert owns one run of
+        // gathered rows and the whole visit takes one launch per stage.
         let ranks = buffers.ranks.as_mut_slice()?;
-        for group in work
-            .groups
-            .iter()
-            .filter(|group| group.cache_slot.is_some())
-        {
-            let dest = ranks
-                .get_mut(group.routes.clone())
-                .context("GPU expert ranks")?;
-            for (dest, rank) in dest.iter_mut().zip(work.route_positions(group)?) {
-                *dest = rank as u32;
-            }
-        }
-        device
-            .stream
-            .memcpy_htod(&buffers.ranks, &mut buffers.device_ranks)?;
-        let width = config.width as u32;
-        let top = top as u32;
+        let mut packed = 0;
+        let mut gate_tasks = Vec::new();
+        let mut down_tasks = Vec::new();
         let mut used = Vec::new();
+        let mut kind = None;
+        let mut widest = 0;
         for group in &work.groups {
             let Some(index) = group.cache_slot else {
                 continue;
             };
-            used.push(index);
             let slot = self.slots.get(index).context("GPU expert slot")?;
             if let Some(ready) = &slot.ready {
                 device.stream.wait(ready)?;
             }
-            let batch = group.routes.len() as u32;
-            let offset = group.routes.start as u32;
-            let mut gathered = device.buffer(width as usize * batch as usize)?;
-            launch!(
-                device,
-                expert_gather,
-                grid(width.div_ceil(THREADS), batch, 0),
-                input,
-                &buffers.device_ranks,
-                &mut gathered,
-                &offset,
-                &width,
-                &top
+            ensure!(
+                kind.is_none_or(|kind| kind == (slot.gate_up.kind, slot.down.kind)),
+                "cached experts of one visit have different formats"
             );
-            let gates = device.mat(&slot.gate_up, &gathered, batch)?;
-            let hidden = slot.down.width;
-            let mut active = device.buffer(hidden as usize * batch as usize)?;
-            launch!(
-                device,
-                expert_situ,
-                grid(hidden.div_ceil(THREADS), batch, 0),
-                &gates,
-                &mut active,
-                &hidden,
-                &config.beta,
-                &config.linear_beta
-            );
-            let values = device.mat(&slot.down, &active, batch)?;
-            launch!(
-                device,
-                expert_scatter,
-                grid(width.div_ceil(THREADS), batch, 0),
-                &values,
-                &buffers.device_ranks,
-                &mut buffers.device_output,
-                &offset,
-                &width
-            );
+            kind = Some((slot.gate_up.kind, slot.down.kind));
+            let count = group.routes.len();
+            let dest = ranks
+                .get_mut(packed..packed + count)
+                .context("GPU expert ranks")?;
+            for (dest, rank) in dest.iter_mut().zip(work.route_positions(group)?) {
+                *dest = rank as u32;
+            }
+            let run = packed as u64 | (count as u64) << 32;
+            let (gate_pointer, _) = slot.gate_up.data.device_ptr(&device.stream);
+            let (down_pointer, _) = slot.down.data.device_ptr(&device.stream);
+            gate_tasks.extend([gate_pointer, run]);
+            down_tasks.extend([down_pointer, run]);
+            used.push(index);
+            packed += count;
+            widest = widest.max(count as u32);
         }
+        let (gate_kind, down_kind) = kind.context("cache hits without a slot")?;
+        let first = self
+            .slots
+            .get(*used.first().context("cache hits without a slot")?)
+            .context("GPU expert slot")?;
+        let (hidden, gate_rows) = (first.down.width, first.gate_up.rows);
+        let experts = used.len() as u32;
+        let packed = packed as u32;
+        let width = config.width as u32;
+        let top = top as u32;
+        let ranks = buffers
+            .ranks
+            .as_slice()?
+            .get(..packed as usize)
+            .context("GPU expert ranks")?;
+        device
+            .stream
+            .memcpy_htod(ranks, &mut buffers.device_ranks)?;
+        gate_tasks.extend(down_tasks);
+        let tasks = device.stream.clone_htod(&gate_tasks)?;
+        let task_words = 2 * experts as usize;
+        let gate_view = tasks.slice(..task_words);
+        let down_view = tasks.slice(task_words..);
+
+        let mut gathered = device.buffer(width as usize * packed as usize)?;
+        let offset = 0u32;
+        launch!(
+            device,
+            expert_gather,
+            grid(width.div_ceil(THREADS), packed, 0),
+            input,
+            &buffers.device_ranks,
+            &mut gathered,
+            &offset,
+            &width,
+            &top
+        );
+        let gates = device.experts(
+            gate_kind,
+            &gate_view,
+            &gathered,
+            (width, gate_rows),
+            (widest, experts),
+            packed,
+        )?;
+        let mut active = device.buffer(hidden as usize * packed as usize)?;
+        launch!(
+            device,
+            expert_situ,
+            grid(hidden.div_ceil(THREADS), packed, 0),
+            &gates,
+            &mut active,
+            &hidden,
+            &config.beta,
+            &config.linear_beta
+        );
+        let values = device.experts(
+            down_kind,
+            &down_view,
+            &active,
+            (hidden, width),
+            (widest, experts),
+            packed,
+        )?;
+        launch!(
+            device,
+            expert_scatter,
+            grid(width.div_ceil(THREADS), packed, 0),
+            &values,
+            &buffers.device_ranks,
+            &mut buffers.device_output,
+            &offset,
+            &width
+        );
         let released = Arc::new(device.stream.record_event(None)?);
         for index in used {
             let slot = self.slots.get_mut(index).context("GPU expert slot")?;
@@ -638,8 +683,9 @@ mod tests {
         let Some(device) = super::super::tests::device()? else {
             return Ok(());
         };
-        let width = 32;
-        let hidden = 32;
+        // The cache only holds repacked experts, which need widths divisible by 128.
+        let width = 128;
+        let hidden = 128;
         let top = 3;
         let batch = 2;
         let config = Config {
@@ -663,7 +709,8 @@ mod tests {
         };
         let gate = Tensor::new(Kind::Q8, &[width, hidden * 2, top], 0)?;
         let down = Tensor::new(Kind::Q8, &[hidden, width, top], gate.range().end)?;
-        let bytes: Vec<_> = (0..gate.rows() + down.rows())
+        // Every row has width / 32 = hidden / 32 Q8_0 blocks of 34 bytes.
+        let bytes: Vec<_> = (0..(gate.rows() + down.rows()) * width / 32)
             .flat_map(|row| {
                 f16::from_f32(0.03125)
                     .to_le_bytes()
@@ -689,11 +736,15 @@ mod tests {
         work.merge(width, top, &scales, None, &mut expected)?;
 
         let cached = 0;
-        let gate_gpu = Tensor::new(Kind::Q8, &[width, hidden * 2], cached * 34 * hidden * 2)?;
+        let gate_gpu = Tensor::new(
+            Kind::Q8,
+            &[width, hidden * 2],
+            cached * 34 * hidden * 2 * width / 32,
+        )?;
         let down_gpu = Tensor::new(
             Kind::Q8,
             &[hidden, width],
-            down.range().start + cached * 34 * width,
+            down.range().start + cached * 34 * width * hidden / 32,
         )?;
         let mut cache = ExpertCache {
             policy: Policy::new([top], vec![Some(0)], std::iter::once(0..1).collect()),
