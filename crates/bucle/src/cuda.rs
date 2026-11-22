@@ -28,7 +28,19 @@ const WIDE_ROWS: u32 = 512;
 /// cut CPU miss reads; 64 was fastest on two cards (8: 40.0, 32: 46.7, 64: 48.3,
 /// 128: 47.7 Q8_0 prose tokens/s).
 const BATCH: usize = 64;
+pub static PROBE: [std::sync::atomic::AtomicU64; 8] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 8];
+fn probe(i: usize, since: Instant) {
+    PROBE[i].fetch_add(
+        since.elapsed().as_nanos() as u64,
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+thread_local! { static LAST: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) }; }
 const MIX_EPSILON: f32 = 1e-6;
+/// Key distances per attention block. One block per head walked the whole context, so
+/// decode used 24 blocks on 20 SMs and grew about 4 ms per token at 240 tokens.
+const ATTEND_SPLIT: u32 = 32;
 type Vector = CudaSlice<f32>;
 type Hidden = Arc<Vector>;
 
@@ -129,6 +141,7 @@ kernels!(
     convolve,
     append_kv,
     attend,
+    attend_combine,
     gate,
     add,
     route,
@@ -918,6 +931,59 @@ impl Device {
         Ok(out)
     }
 
+    /// Attention for `batch` queries at `position`. `inputs` are q, relative, sinks, the
+    /// relative bias table, keys and values; `shape` is (head width, heads, KV heads,
+    /// relative width, extent, KV capacity, window).
+    fn attend(
+        &self,
+        inputs: [&Vector; 6],
+        shape: [u32; 7],
+        (position, batch, split): (u32, u32, u32),
+    ) -> Result<Vector> {
+        let [q, relative, sinks, table, keys, values] = inputs;
+        let [width, heads, kv_heads, rel_width, extent, capacity, window] = shape;
+        let splits = (position + batch).min(window).div_ceil(split);
+        let mut partial =
+            self.buffer::<f32>((batch * heads * splits) as usize * (width as usize + 2))?;
+        launch!(
+            self,
+            attend,
+            LaunchConfig {
+                grid_dim: (heads, batch, splits),
+                block_dim: (THREADS, 1, 1),
+                shared_mem_bytes: 0,
+            },
+            q,
+            relative,
+            sinks,
+            table,
+            keys,
+            values,
+            &mut partial,
+            &width,
+            &heads,
+            &kv_heads,
+            &rel_width,
+            &extent,
+            &capacity,
+            &window,
+            &position,
+            &split
+        );
+        let mut out = self.buffer(q.len())?;
+        launch!(
+            self,
+            attend_combine,
+            grid(heads, batch, 0),
+            &partial,
+            &mut out,
+            &width,
+            &heads,
+            &splits
+        );
+        Ok(out)
+    }
+
     fn pointwise(&self, left: &Vector, right: &Vector, gate: bool) -> Result<Vector> {
         let len = left.len();
         let mut out = self.buffer(len)?;
@@ -1344,27 +1410,29 @@ impl<'a> CudaState<'a> {
                 &capacity,
                 &chunk.position
             );
-            let mut attention = device.buffer(q.len())?;
-            launch!(
-                device,
-                attend,
-                grid(heads, chunk.batch, 0),
-                &q,
-                &relative,
-                &sinks,
-                &weights.relative_bias,
-                &slot.keys,
-                &slot.values,
-                &mut attention,
-                &head_width,
-                &heads,
-                &kv_heads,
-                &rel_width,
-                &extent,
-                &capacity,
-                &window,
-                &chunk.position
-            );
+            let attention = device.attend(
+                [
+                    &q,
+                    &relative,
+                    &sinks,
+                    &weights.relative_bias,
+                    &slot.keys,
+                    &slot.values,
+                ],
+                [
+                    head_width, heads, kv_heads, rel_width, extent, capacity, window,
+                ],
+                // A prefill chunk already fills the GPU with heads x tokens blocks.
+                (
+                    chunk.position,
+                    chunk.batch,
+                    if chunk.batch == 1 {
+                        ATTEND_SPLIT
+                    } else {
+                        window
+                    },
+                ),
+            )?;
             let attention_end = timing.event(device)?;
 
             let gated = device.pointwise(&attention, &gating, true)?;
@@ -1463,6 +1531,9 @@ impl<'a> CudaState<'a> {
                 .record_event(Some(CUevent_flags::CU_EVENT_BLOCKING_SYNC))?;
             let transfer_end = timing.event(device)?;
             let wait_begin = Instant::now();
+            if let Some(last) = LAST.with(|c| c.get()) {
+                probe(0, last);
+            }
             downloaded.synchronize()?;
             let inputs = buffers.input.as_slice()?;
             let choices = buffers.chosen.as_slice()?;
@@ -1484,6 +1555,8 @@ impl<'a> CudaState<'a> {
                 _ => (Vec::new(), false),
             };
             let hit_end = if hits { timing.event(device)? } else { None };
+            probe(1, expert_begin);
+            let compute_begin = Instant::now();
             let weights = ExpertWeights {
                 gate_up: layer.gate_up.expert_rows(model.expert_map())?,
                 down: layer.down.expert_rows(model.expert_map())?,
@@ -1508,6 +1581,7 @@ impl<'a> CudaState<'a> {
             }
 
             let hit_wait = Instant::now();
+            probe(2, compute_begin);
             let gpu_output = buffers
                 .hits
                 .as_ref()
@@ -1529,6 +1603,8 @@ impl<'a> CudaState<'a> {
                 destination,
             )?;
             let merge_end = Instant::now();
+            probe(3, hit_wait);
+            probe(4, wait_begin);
             if timing.enabled {
                 timing.expert_phases.download_wait +=
                     expert_begin.duration_since(wait_begin).as_secs_f64();
@@ -1544,6 +1620,7 @@ impl<'a> CudaState<'a> {
             }
 
             let upload_begin = timing.event(device)?;
+            let tail = Instant::now();
             device
                 .stream
                 .memcpy_htod(&buffers.output, &mut buffers.device_output)?;
@@ -1579,7 +1656,10 @@ impl<'a> CudaState<'a> {
                 }
             }
             timing.sample(device)?;
+            probe(5, tail);
+            LAST.with(|c| c.set(Some(Instant::now())));
         }
+        LAST.with(|c| c.set(None));
         if let (Some(dest), Some(rows)) = (&mut self.recorded_routes, recorded) {
             dest.extend(rows.into_iter().flatten());
         }
@@ -1697,6 +1777,12 @@ impl<'a> CudaState<'a> {
     }
 
     pub fn report_phase(&mut self, phase: &str) -> Result<()> {
+        for (i, p) in PROBE.iter().enumerate() {
+            eprintln!(
+                "probe {i}: {:.3} s",
+                p.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 * 1e-9
+            );
+        }
         self.write_report(phase)?;
         if let Some(cache) = &mut self.expert_cache {
             cache.stats = Default::default();
@@ -2228,7 +2314,6 @@ mod tests {
         let relative_gpu = stream.clone_htod(&relative)?;
         let sinks_gpu = stream.clone_htod(&sinks)?;
         let table_gpu = stream.clone_htod(&table)?;
-        let mut out = device.buffer::<f32>(query.len())?;
         let [
             channel_count,
             head_count,
@@ -2242,26 +2327,28 @@ mod tests {
             width, heads, kv_heads, rel_width, extent, capacity, window, position,
         ]
         .map(|x| x as u32);
-        launch!(
-            device,
-            attend,
-            grid(head_count, batch as u32, 0),
-            &q,
-            &relative_gpu,
-            &sinks_gpu,
-            &table_gpu,
-            &keys_gpu,
-            &values_gpu,
-            &mut out,
-            &channel_count,
-            &head_count,
-            &kv_count,
-            &bias_width,
-            &bias_extent,
-            &cap,
-            &win,
-            &pos
-        );
+        // A split of 3 distances exercises several splits, a partial last split and
+        // splits past a token's context.
+        let out = device.attend(
+            [
+                &q,
+                &relative_gpu,
+                &sinks_gpu,
+                &table_gpu,
+                &keys_gpu,
+                &values_gpu,
+            ],
+            [
+                channel_count,
+                head_count,
+                kv_count,
+                bias_width,
+                bias_extent,
+                cap,
+                win,
+            ],
+            (pos, batch as u32, 3),
+        )?;
         let mut expected = Vec::new();
         for token in 0..batch {
             for head in 0..heads {

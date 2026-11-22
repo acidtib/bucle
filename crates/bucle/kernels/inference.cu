@@ -476,31 +476,37 @@ extern "C" __global__ void append_kv(const float *k, const float *v, float *keys
     values[dst] = v[src];
 }
 
+// Attention in splits (flash-decoding): blockIdx.z takes `split` consecutive distances
+// of one (token, head), so a decode token runs heads x splits blocks instead of one block
+// per head walking the whole window. Each split keeps the original online softmax and
+// writes its state (maximum, sum, weighted values); `attend_combine` merges the splits in
+// order. With one split the result is bit-identical to the former single-block kernel.
 extern "C" __global__ void attend(const float *q, const float *relative, const float *sinks,
                                   const float *table, const float *keys, const float *values,
-                                  float *out, uint width, uint heads, uint kv_heads,
+                                  float *partial, uint width, uint heads, uint kv_heads,
                                   uint rel_width, uint extent, uint capacity, uint window,
-                                  uint position) {
-    // One block per output head. Warps compute different logits within a
-    // tile; then channels cooperate on the weighted values. Only one tile
-    // of scores is retained. The initial online softmax state is the sink.
+                                  uint position, uint split) {
+    // Warps compute different logits within a tile; then channels cooperate on the
+    // weighted values. Only one tile of scores is retained. Split 0 starts from the sink.
     constexpr uint tile = 32;
     __shared__ float weights[tile];
     __shared__ float carry;
     const uint head = blockIdx.x;
     const uint pos = position + blockIdx.y;
     const uint max_distance = min(pos + 1, window);
+    const uint first = blockIdx.z * split;
+    const uint last = min(first + split, max_distance);
     const uint lane = threadIdx.x % warp;
     const uint kv_head = head / (heads / kv_heads);
     const size_t query = size_t(blockIdx.y) * heads + head;
     const float scale = 1.0f / sqrtf(float(width));
     const float sink = sinks[query];
-    float maximum = 0;
-    float sum = 1;
+    float maximum = blockIdx.z == 0 ? 0.0f : -INFINITY;
+    float sum = blockIdx.z == 0 ? 1.0f : 0.0f;
     // The host limits head widths to the number of channels handled here.
     float result = 0;
-    for (uint start = 0; start < max_distance; start += tile) {
-        const uint count = min(tile, max_distance - start);
+    for (uint start = first; start < last; start += tile) {
+        const uint count = min(tile, last - start);
         for (uint offset = threadIdx.x / warp; offset < count; offset += blockDim.x / warp) {
             const uint distance = start + offset;
             const size_t kv = (size_t((pos - distance) % capacity) * kv_heads + kv_head) * width;
@@ -536,9 +542,32 @@ extern "C" __global__ void attend(const float *q, const float *relative, const f
         }
         __syncthreads();
     }
-    if (threadIdx.x == 0) carry = 1.0f / sum;
-    __syncthreads();
-    if (threadIdx.x < width) out[query * width + threadIdx.x] = result * carry;
+    float *state = partial + (query * gridDim.z + blockIdx.z) * (width + 2);
+    if (threadIdx.x == 0) {
+        state[width] = maximum;
+        state[width + 1] = sum;
+    }
+    if (threadIdx.x < width) state[threadIdx.x] = result;
+}
+
+extern "C" __global__ void attend_combine(const float *partial, float *out, uint width,
+                                          uint heads, uint splits) {
+    const size_t query = size_t(blockIdx.y) * heads + blockIdx.x;
+    const float *states = partial + query * splits * (width + 2);
+    // Split 0 holds the sink, so the maximum is finite. Splits past a token's context
+    // hold maximum -inf and sum 0 and add exactly zero.
+    float maximum = states[width];
+    for (uint split = 1; split < splits; ++split)
+        maximum = fmaxf(maximum, states[split * (width + 2) + width]);
+    float sum = 0;
+    float result = 0;
+    for (uint split = 0; split < splits; ++split) {
+        const float *state = states + split * (width + 2);
+        const float factor = expf(state[width] - maximum);
+        sum += state[width + 1] * factor;
+        if (threadIdx.x < width) result += state[threadIdx.x] * factor;
+    }
+    if (threadIdx.x < width) out[query * width + threadIdx.x] = result * (1.0f / sum);
 }
 
 __device__ float sigmoid(float x) { return 1.0f / (1.0f + expf(-x)); }
