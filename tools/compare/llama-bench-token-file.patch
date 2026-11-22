@@ -1,0 +1,80 @@
+--- a/tools/llama-bench/llama-bench.cpp
++++ b/tools/llama-bench/llama-bench.cpp
+@@ -7,6 +7,7 @@
+ #include <cmath>
+ #include <cstdio>
+ #include <cstdlib>
++#include <fstream>
+ #include <cstring>
+ #include <ctime>
+ #include <iterator>
+@@ -2168,6 +2169,25 @@
+     std::vector<uint8_t> buf; // the llama_context state buffer
+ };
+ 
++static const std::vector<llama_token> & replay_tokens() {
++    static const auto tokens = [] {
++        std::vector<llama_token> ids;
++        if (const char * path = std::getenv("LLAMA_BENCH_TOKEN_FILE")) {
++            std::ifstream file(path);
++            llama_token id;
++            while (file >> id) {
++                ids.push_back(id);
++            }
++            if (ids.empty() || !file.eof()) {
++                fprintf(stderr, "could not read token IDs from %s\n", path);
++                std::exit(2);
++            }
++        }
++        return ids;
++    }();
++    return tokens;
++}
++
+ static bool test_prompt(llama_context * ctx, int n_prompt, int n_batch, int n_threads) {
+     llama_set_n_threads(ctx, n_threads, n_threads);
+ 
+@@ -2175,15 +2195,24 @@
+     const llama_vocab * vocab   = llama_model_get_vocab(model);
+     const int32_t       n_vocab = llama_vocab_n_tokens(vocab);
+ 
++    const auto & replay = replay_tokens();
++    if (!replay.empty() && size_t(n_prompt) > replay.size()) {
++        fprintf(stderr, "token file is too short for prefill\n");
++        return false;
++    }
+     std::vector<llama_token> tokens(n_batch);
+ 
+     int n_processed = 0;
+ 
+     while (n_processed < n_prompt) {
+         int n_tokens = std::min(n_prompt - n_processed, n_batch);
+-        tokens[0]    = n_processed == 0 && llama_vocab_get_add_bos(vocab) ? llama_vocab_bos(vocab) : std::rand() % n_vocab;
+-        for (int i = 1; i < n_tokens; i++) {
+-            tokens[i] = std::rand() % n_vocab;
++        if (replay.empty()) {
++            tokens[0] = n_processed == 0 && llama_vocab_get_add_bos(vocab) ? llama_vocab_bos(vocab) : std::rand() % n_vocab;
++            for (int i = 1; i < n_tokens; i++) {
++                tokens[i] = std::rand() % n_vocab;
++            }
++        } else {
++            std::copy_n(replay.begin() + n_processed, n_tokens, tokens.begin());
+         }
+         common_batch batch = common_batch_get_one(ctx, tokens.data(), n_tokens);
+         int res = llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+@@ -2210,7 +2239,15 @@
+     common_batch batch(ctx);
+     llama_pos pos = llama_memory_seq_pos_max(llama_get_memory(ctx), 0) + 1;
+ 
++    const auto & replay = replay_tokens();
++    if (!replay.empty() && size_t(pos + n_gen) > replay.size()) {
++        fprintf(stderr, "token file is too short for decode\n");
++        return false;
++    }
+     for (int i = 0; i < n_gen; i++) {
++        if (!replay.empty()) {
++            token = replay.at(pos);
++        }
+         batch.clear();
+         batch.add(token, pos++, 0, true);
+         int res = llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get());
