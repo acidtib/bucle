@@ -146,3 +146,87 @@ Bucle reports wall-clock throughput after loading, CUDA event timings for
 dense work, attention and transfers, and host time for CPU experts.
 Incremental VRAM is the largest drop in free device memory sampled during the
 run, relative to the initialized CUDA context before uploading weights.
+
+## Expert benchmarks
+
+The [token fixtures](prompts/README.md) cover prose, source code, and a
+110-token chat prompt followed by 128 decode steps. Use a warm file cache
+and run inference jobs one at a time. The chat benchmark replays one
+continuation on both engines to keep the expert workload comparable.
+
+```sh
+MODEL=compare-output/Inkling-2-Mini-Q8_0.gguf
+RUSTFLAGS="-C target-cpu=native" cargo build --release --features cuda
+tools/compare/bench_experts.sh target/release/bucle "$MODEL" compare-output/expert-bench
+```
+
+Pass a list of budgets in MiB after the output directory to choose a subset.
+The default is 0, 1024, 2048, 3072 and 4096 MiB. The cache is off by
+default for normal inference. When enabled, the requested weight budget
+must fit beside the CUDA context, dense weights, KV and convolution state
+for the request's configured capacity. Each hit counts one token/expert
+assignment, so several tokens can hit one resident expert in a visit.
+
+Apply `llama-bench-token-file.patch` to the pinned llama.cpp checkout and
+rebuild `llama-bench` with the CUDA configuration above. Then run:
+
+```sh
+tools/compare/bench_llama.sh /path/to/llama-cuda-build/bin/llama-bench "$MODEL" \
+  tools/compare/prompts/chat-continuation.txt compare-output/llama-expert-bench
+```
+
+The patch supplies prompt and decode IDs to the existing timing loops. The
+script runs the CPU expert placement and both automatic placement settings,
+at eight threads each. It uses one timed repetition by default. Set
+`LLAMA_BENCH_REPEATS=3` for a three-run average. As in milestone 2,
+`llama-bench` requests fewer prefill logit rows than Bucle.
+
+### Host bandwidth and routing
+
+Use the pinned llama.cpp checkout's `gguf-py` package to locate the mapped
+expert tensor payloads. The benchmark uses equal byte counts and reads the
+buffers with one through eight threads after a warm-up pass. It reports
+actual anonymous huge page backing from `smaps`.
+
+```sh
+PYTHONPATH=/path/to/llama.cpp/gguf-py python3 - "$MODEL" > compare-output/expert-ranges.tsv <<'PY'
+import sys
+from gguf import GGUFReader
+
+for tensor in GGUFReader(sys.argv[1]).tensors:
+    if tensor.name.endswith((".ffn_gate_up_exps.weight", ".ffn_down_exps.weight")):
+        print(tensor.data_offset, tensor.n_bytes)
+PY
+c++ -O3 -march=native -std=c++20 -pthread tools/compare/memory_bandwidth.cpp \
+  -o compare-output/memory_bandwidth
+compare-output/memory_bandwidth "$MODEL" < compare-output/expert-ranges.tsv
+
+RAYON_NUM_THREADS=8 target/release/bucle bench "$MODEL" --device cuda \
+  --tokens $(cat tools/compare/prompts/chat.txt) --steps 128 \
+  --replay-decode-tokens tools/compare/prompts/chat-continuation.txt \
+  --dump-routes compare-output/chat.i32
+python3 tools/compare/expert_stats.py compare-output/chat.i32 --decode 128
+```
+
+The per-phase profile includes expert DMA intervals, host waits, CPU
+projection and merge, and the idle interval on the compute stream between
+expert input and output transfers. The GPU hit window includes output DMA
+and any stream waits for admitted weights, and is removed from this idle
+interval. Upload DMA is on a separate stream. Host waits can overlap the
+reported GPU intervals, so the phase measurements are not additive.
+
+### Correctness with the expert cache
+
+Use one directory for shared CPU dumps and a different output directory for
+each cache budget. The cache-off decode/recompute gate checks FP32 bits.
+Cache-on decode and recompute are compared within tolerance and the cached
+run is repeated to check determinism.
+
+```sh
+for budget in 0 4096; do
+  OPENBLAS_NUM_THREADS=1 python3 tools/compare/compare_cuda.py "$MODEL" \
+    --cases short second trace decode wrap chat prose code \
+    --cpu-dir compare-output/expert-oracle --reuse-cpu \
+    --out "compare-output/expert-check-${budget}" --expert-cache-mib "$budget"
+done
+```

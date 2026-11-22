@@ -2,6 +2,7 @@
 """Check Pascal inference against Bucle's FP32 CPU oracle on Inkling 2 Mini."""
 
 import argparse
+import filecmp
 import os
 from pathlib import Path
 import subprocess
@@ -15,6 +16,8 @@ LIMIT = 1e-4
 SHORT = [13225, 11, 2375, 0]
 SECOND = [47, 787, 4328, 458, 8291, 30]
 WRAP = [13225, 11, 2375, 0, 198, 47, 787, 4328] * 138
+PROMPTS = Path(__file__).parent / "prompts"
+REALISTIC = ("prose", "code", "chat")
 
 
 def compare(label, actual, oracle, *, logits=True, gate=True, row_base=0):
@@ -48,19 +51,28 @@ def main():
     parser.add_argument("--bucle", type=Path, default=Path("target/release/bucle"))
     parser.add_argument("--out", type=Path, default=Path("compare-output/milestone-2"))
     parser.add_argument("--threads", type=int, default=8)
-    parser.add_argument("--cases", nargs="+", choices=("short", "second", "trace", "decode", "wrap"),
+    parser.add_argument("--cases", nargs="+", choices=("short", "second", "trace", "decode", "wrap", *REALISTIC),
                         default=("short", "second", "trace", "decode", "wrap"))
+    parser.add_argument("--expert-cache-mib", type=int, default=0)
+    parser.add_argument("--cpu-dir", type=Path, help="Directory for shared CPU oracle dumps.")
+    parser.add_argument("--oracle-only", action="store_true", help="Generate only the CPU dumps.")
+    parser.add_argument("--skip-unpinned", action="store_true")
     parser.add_argument("--reuse-cpu", action="store_true",
                         help="Reuse CPU dumps in --out only if model, prompts and oracle are unchanged.")
     args = parser.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
+    cpu_dir = args.cpu_dir or args.out
+    cpu_dir.mkdir(parents=True, exist_ok=True)
     env = dict(os.environ, RAYON_NUM_THREADS=str(args.threads))
 
     def run(label, device, command, tokens, *, pin=None, dump=False, steps=0):
-        path = args.out / f"{label}.f32"
-        routes = args.out / f"{label}.i32"
+        directory = cpu_dir if device == "cpu" else args.out
+        path = directory / f"{label}.f32"
+        routes = directory / f"{label}.i32"
         prefix = [args.bucle, command, args.model, "--device", device, "--binary",
                   "--tokens", *map(str, tokens)]
+        if device == "cuda" and args.expert_cache_mib:
+            prefix.extend(("--expert-cache-mib", str(args.expert_cache_mib)))
         if pin is not None:
             prefix.extend(("--routes", pin))
         if dump:
@@ -99,13 +111,15 @@ def main():
         trace = label == "trace"
         command = "trace" if trace else "logits"
         oracle, routes = run(f"{label}.cpu", "cpu", command, tokens, dump=True)
+        if args.oracle_only:
+            return True
         pinned, selected = run(f"{label}.pinned", "cuda", command, tokens, pin=routes, dump=True)
         passed = compare(f"{label} pinned", pinned, oracle, logits=not trace)
         passed &= route_check(f"{label} pinned", routes, selected, len(tokens), pinned=True)
         if label == "wrap":
             passed &= compare("wrap pinned after first eviction", pinned[1024:], oracle[1024:],
                               row_base=1024)
-        if not trace:
+        if not trace and not args.skip_unpinned:
             unpinned, selected = run(f"{label}.unpinned", "cuda", command, tokens, dump=True)
             compare(f"{label} unpinned", unpinned, oracle, gate=False)
             route_check(f"{label} unpinned", routes, selected, len(tokens), pinned=False)
@@ -121,21 +135,38 @@ def main():
     if "decode" in args.cases:
         steps = 32
         oracle, routes = run("decode.cpu", "cpu", "decode", SHORT, steps=steps, dump=True)
-        cached, selected = run("decode.pinned", "cuda", "decode", SHORT, pin=routes, steps=steps, dump=True)
-        sequence = SHORT + [int(row.argmax()) for row in oracle[len(SHORT) - 1:-1]]
-        recomputed, _ = run("decode.recomputed", "cuda", "logits", sequence, pin=routes)
-        ok &= compare("decode prefill pinned", cached[:len(SHORT)], oracle[:len(SHORT)])
-        ok &= compare("decode pinned vs oracle", cached[-steps:], oracle[-steps:],
-                      row_base=len(SHORT))
-        ok &= compare("decode pinned vs GPU recompute", cached[-steps:], recomputed[-steps:],
-                      row_base=len(SHORT))
-        ok &= route_check("decode pinned", routes, selected, len(sequence), pinned=True)
-        unpinned, selected = run("decode.unpinned", "cuda", "decode", SHORT, steps=steps, dump=True)
-        compare("decode unpinned", unpinned[-steps:], oracle[-steps:], gate=False,
-                row_base=len(SHORT))
-        route_check("decode unpinned", routes, selected, len(sequence), pinned=False)
+        if not args.oracle_only:
+            cached, selected = run("decode.pinned", "cuda", "decode", SHORT, pin=routes, steps=steps, dump=True)
+            sequence = SHORT + [int(row.argmax()) for row in oracle[len(SHORT) - 1:-1]]
+            recomputed, _ = run("decode.recomputed", "cuda", "logits", sequence, pin=routes)
+            ok &= compare("decode prefill pinned", cached[:len(SHORT)], oracle[:len(SHORT)])
+            ok &= compare("decode pinned vs oracle", cached[-steps:], oracle[-steps:],
+                          row_base=len(SHORT))
+            ok &= compare("decode pinned vs GPU recompute", cached[-steps:], recomputed[-steps:],
+                          row_base=len(SHORT))
+            ok &= route_check("decode pinned", routes, selected, len(sequence), pinned=True)
+            if args.expert_cache_mib:
+                run("decode.repeated", "cuda", "decode", SHORT, pin=routes, steps=steps, dump=True)
+                for suffix in ("f32", "i32"):
+                    identical = filecmp.cmp(args.out / f"decode.pinned.{suffix}",
+                                            args.out / f"decode.repeated.{suffix}", shallow=False)
+                    print(f"cache determinism ({suffix}): {'pass' if identical else 'FAIL'}", flush=True)
+                    ok &= identical
+            else:
+                identical = np.array_equal(cached.view(np.uint32), recomputed.view(np.uint32))
+                print(f"cache-off decode bit identity: {'pass' if identical else 'FAIL'}", flush=True)
+                ok &= identical
+            if not args.skip_unpinned:
+                unpinned, selected = run("decode.unpinned", "cuda", "decode", SHORT, steps=steps, dump=True)
+                compare("decode unpinned", unpinned[-steps:], oracle[-steps:], gate=False,
+                        row_base=len(SHORT))
+                route_check("decode unpinned", routes, selected, len(sequence), pinned=False)
     if "wrap" in args.cases:
         ok &= compare_prompt("wrap", WRAP)
+    for label in REALISTIC:
+        if label in args.cases:
+            tokens = list(map(int, (PROMPTS / f"{label}.txt").read_text().split()))
+            ok &= compare_prompt(label, tokens)
     return 0 if ok else 1
 
 
