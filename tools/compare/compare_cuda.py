@@ -54,6 +54,8 @@ def main():
     parser.add_argument("--cases", nargs="+", choices=("short", "second", "trace", "decode", "wrap", *REALISTIC),
                         default=("short", "second", "trace", "decode", "wrap"))
     parser.add_argument("--expert-cache-mib", type=int, default=0)
+    parser.add_argument("--experts", type=Path,
+                        help="Native expert sidecar from bucle convert-experts, used by both devices.")
     parser.add_argument("--cpu-dir", type=Path, help="Directory for shared CPU oracle dumps.")
     parser.add_argument("--oracle-only", action="store_true", help="Generate only the CPU dumps.")
     parser.add_argument("--skip-unpinned", action="store_true")
@@ -71,6 +73,8 @@ def main():
         routes = directory / f"{label}.i32"
         prefix = [args.bucle, command, args.model, "--device", device, "--binary",
                   "--tokens", *map(str, tokens)]
+        if args.experts:
+            prefix.extend(("--experts", args.experts))
         if device == "cuda" and args.expert_cache_mib:
             prefix.extend(("--expert-cache-mib", str(args.expert_cache_mib)))
         if pin is not None:

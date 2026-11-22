@@ -230,3 +230,36 @@ for budget in 0 4096; do
     --out "compare-output/expert-check-${budget}" --expert-cache-mib "$budget"
 done
 ```
+
+## Native NVFP4/MXFP8 experts
+
+The GGUF's Q8_0 experts are a re-quantization of an FP32 decode of the native
+weights. Bucle can instead read the routed experts in their native formats (NVFP4
+in layers 0-19, MXFP8 in layers 20-23), which are both exact and about half the
+size. Dense weights still come from the GGUF.
+
+1. Download the official checkpoint (`thinkingmachines/Inkling-2-Mini`, about
+   20 GB). Only `model-00001-of-00001.safetensors` is read. Check its SHA-256
+   against the Hugging Face file listing.
+2. Convert once (about 30 seconds, writes a 15.7 GB sidecar):
+
+   ```sh
+   target/release/bucle convert-experts compare-output/Inkling-2-Mini-Q8_0.gguf \
+     path/to/Inkling-2-Mini compare-output/inkling-2-mini-experts.bxp
+   ```
+3. Verify the decode bit for bit against the reference converter's formula:
+
+   ```sh
+   python3 tools/compare/verify_native_experts.py compare-output/Inkling-2-Mini-Q8_0.gguf \
+     compare-output/inkling-2-mini-experts.bxp path/to/Inkling-2-Mini
+   ```
+4. Pass `--experts compare-output/inkling-2-mini-experts.bxp` to any `bucle`
+   inference command, or to `compare_cuda.py`, which then uses the native CPU
+   oracle as the reference.
+
+The CPU oracle decodes each native weight exactly as the reference converter does
+and then takes the same sequential FP32 dot as for F32 rows. The AVX2 and CUDA
+paths apply block scales after each block dot and the NVFP4 expert factor once
+per row, which rounds differently but within the usual tolerance. The GPU expert
+cache sizes its slots for NVFP4 experts and keeps the larger MXFP8 layers on the
+CPU.
