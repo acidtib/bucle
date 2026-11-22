@@ -263,3 +263,21 @@ paths apply block scales after each block dot and the NVFP4 expert factor once
 per row, which rounds differently but within the usual tolerance. The GPU expert
 cache keeps one slot class per expert format (NVFP4 and MXFP8) and splits its
 budget between them by each format's share of expert bytes.
+
+## Cache simulator
+
+`simulate_cache.py` replays a route dump through a copy of the GPU expert cache
+policy (`crates/bucle/src/cuda/expert_cache.rs`) and predicts hits and uploads for
+any budget, including budgets that do not fit on one card. Record routes with the run
+you want to model, then check that the simulator reproduces the `expert cache:` lines
+bench printed before trusting other budgets:
+
+```bash
+target/release/bucle bench MODEL --device cuda --expert-cache-mib 4096 --experts EXPERTS \
+  --steps 128 --replay-decode-tokens tools/compare/prompts/chat-continuation.txt \
+  --dump-routes compare-output/chat-routes.i32 --tokens ...
+python3 tools/compare/simulate_cache.py compare-output/chat-routes.i32 --prefill 110 \
+  --budgets 4096 8192 11264
+```
+
+Keep the simulator in step with the policy when either changes.
