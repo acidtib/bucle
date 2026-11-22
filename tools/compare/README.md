@@ -208,7 +208,10 @@ RAYON_NUM_THREADS=8 target/release/bucle bench "$MODEL" --device cuda \
 python3 tools/compare/expert_stats.py compare-output/chat.i32 --decode 128
 ```
 
-The per-phase profile includes expert DMA intervals, host waits, CPU
+`bench` reports throughput without profiling. Add `--profile` for the per-phase
+profile and cache statistics; it records GPU events at every visit, which slows the
+run (by about a quarter in decode), so do not compare its tokens/s with unprofiled
+runs. The per-phase profile includes expert DMA intervals, host waits, CPU
 projection and merge, and the idle interval on the compute stream between
 expert input and output transfers. The GPU hit window includes output DMA
 and any stream waits for admitted weights, and is removed from this idle
@@ -270,11 +273,11 @@ budget between them by each format's share of expert bytes.
 policy (`crates/bucle/src/cuda/expert_cache.rs`) and predicts hits and uploads for
 any budget, including budgets that do not fit on one card. Record routes with the run
 you want to model, then check that the simulator reproduces the `expert cache:` lines
-bench printed before trusting other budgets:
+`bench --profile` printed before trusting other budgets:
 
 ```bash
 target/release/bucle bench MODEL --device cuda --expert-cache-mib 4096 --experts EXPERTS \
-  --steps 128 --replay-decode-tokens tools/compare/prompts/chat-continuation.txt \
+  --profile --steps 128 --replay-decode-tokens tools/compare/prompts/chat-continuation.txt \
   --dump-routes compare-output/chat-routes.i32 --tokens ...
 python3 tools/compare/simulate_cache.py compare-output/chat-routes.i32 --prefill 110 \
   --budgets 4096 8192 11264

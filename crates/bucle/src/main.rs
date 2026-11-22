@@ -39,6 +39,11 @@ enum Command {
         /// Replay whitespace-separated token IDs for the decode steps.
         #[arg(long)]
         replay_decode_tokens: Option<PathBuf>,
+        /// Print a per-phase breakdown and cache statistics. Profiling records GPU
+        /// events at every visit and slows the run, so throughput is measured
+        /// without it by default.
+        #[arg(long)]
+        profile: bool,
     },
     /// Convert the native checkpoint's NVFP4/MXFP8 experts into a sidecar for --experts.
     ConvertExperts {
@@ -211,7 +216,7 @@ fn main() -> Result<()> {
             .len()
             .checked_add(steps)
             .context("too many tokens")?;
-        let benchmark = matches!(command, Command::Bench { .. });
+        let benchmark = matches!(command, Command::Bench { profile: true, .. });
         let mut state = bucle::cuda::CudaState::with_expert_cache(
             &model,
             capacity,
@@ -256,6 +261,7 @@ fn run(command: &Command, input: &Input, state: &mut impl Inference) -> Result<(
         }
     } else {
         let bench = matches!(command, Command::Bench { .. });
+        let profile = matches!(command, Command::Bench { profile: true, .. });
         let start = std::time::Instant::now();
         let mut rows = state.prefill(&input.tokens)?;
         let prefill = start.elapsed().as_secs_f64();
@@ -274,7 +280,9 @@ fn run(command: &Command, input: &Input, state: &mut impl Inference) -> Result<(
                     input.tokens.len()
                 )?;
                 output.flush()?;
-                state.report_phase("prefill")?;
+                if profile {
+                    state.report_phase("prefill")?;
+                }
             }
             let replay = if let Command::Bench {
                 replay_decode_tokens: Some(path),
@@ -329,7 +337,9 @@ fn run(command: &Command, input: &Input, state: &mut impl Inference) -> Result<(
                     *steps as f64 / decode
                 )?;
                 output.flush()?;
-                state.report_phase("decode")?;
+                if profile {
+                    state.report_phase("decode")?;
+                }
             }
             if let Command::Bench {
                 dump_decode_tokens: Some(path),

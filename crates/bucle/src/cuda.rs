@@ -334,9 +334,26 @@ struct ExpertTiming {
     hit_wait: f64,
 }
 
+/// One visit's GPU timestamps, resolved after the forward pass: reading an event's
+/// elapsed time waits for it, so resolving each visit at once stalled the host before
+/// the next visit and slowed profiled decode by about a quarter.
+struct VisitEvents {
+    dense_begin: Option<CudaEvent>,
+    attention_begin: Option<CudaEvent>,
+    attention_end: Option<CudaEvent>,
+    transfer_begin: Option<CudaEvent>,
+    transfer_end: Option<CudaEvent>,
+    hit_begin: Option<CudaEvent>,
+    hit_end: Option<CudaEvent>,
+    upload_begin: Option<CudaEvent>,
+    upload_end: Option<CudaEvent>,
+    dense_end: Option<CudaEvent>,
+}
+
 #[derive(Default)]
 struct Timing {
     enabled: bool,
+    pending: Vec<VisitEvents>,
     dense: f64,
     attention: f64,
     transfers: f64,
@@ -357,6 +374,26 @@ impl Timing {
             })
             .transpose()
             .map_err(Into::into)
+    }
+
+    fn resolve(&mut self) -> Result<()> {
+        for visit in std::mem::take(&mut self.pending) {
+            let seconds = Self::seconds;
+            self.dense += seconds(&visit.dense_begin, &visit.attention_begin)?
+                + seconds(&visit.attention_end, &visit.transfer_begin)?
+                + seconds(&visit.upload_end, &visit.dense_end)?;
+            self.attention += seconds(&visit.attention_begin, &visit.attention_end)?;
+            let download = seconds(&visit.transfer_begin, &visit.transfer_end)?;
+            let upload = seconds(&visit.upload_begin, &visit.upload_end)?;
+            self.transfers += download + upload;
+            self.expert_phases.download += download;
+            self.expert_phases.upload += upload;
+            let hits = seconds(&visit.hit_begin, &visit.hit_end)?;
+            self.expert_phases.gpu_hits += hits;
+            self.expert_phases.idle +=
+                (seconds(&visit.transfer_end, &visit.upload_begin)? - hits).max(0.0);
+        }
+        Ok(())
     }
 
     fn seconds(start: &Option<CudaEvent>, end: &Option<CudaEvent>) -> Result<f64> {
@@ -1518,19 +1555,20 @@ impl<'a> CudaState<'a> {
             )?;
             cur = Arc::new(device.pointwise(&cur, &mlp_out, false)?);
             let dense_end = timing.event(device)?;
-            timing.dense += Timing::seconds(&dense_begin, &attention_begin)?
-                + Timing::seconds(&attention_end, &transfer_begin)?
-                + Timing::seconds(&upload_end, &dense_end)?;
-            timing.attention += Timing::seconds(&attention_begin, &attention_end)?;
-            let download = Timing::seconds(&transfer_begin, &transfer_end)?;
-            let upload = Timing::seconds(&upload_begin, &upload_end)?;
-            timing.transfers += download + upload;
-            timing.expert_phases.download += download;
-            timing.expert_phases.upload += upload;
-            let hit_seconds = Timing::seconds(&hit_begin, &hit_end)?;
-            timing.expert_phases.gpu_hits += hit_seconds;
-            timing.expert_phases.idle +=
-                (Timing::seconds(&transfer_end, &upload_begin)? - hit_seconds).max(0.0);
+            if timing.enabled {
+                timing.pending.push(VisitEvents {
+                    dense_begin,
+                    attention_begin,
+                    attention_end,
+                    transfer_begin,
+                    transfer_end,
+                    hit_begin,
+                    hit_end,
+                    upload_begin,
+                    upload_end,
+                    dense_end,
+                });
+            }
             if let Some(trace) = &mut trace {
                 let rows = device.stream.clone_dtoh(&*cur)?;
                 for (dest, row) in trace.iter_mut().zip(rows.chunks_exact(config.width)) {
@@ -1575,7 +1613,7 @@ impl<'a> CudaState<'a> {
                 .extend(rows.chunks_exact(config.vocab).map(<[f32]>::to_vec));
             timing.sample(device)?;
         }
-        Ok(())
+        timing.resolve()
     }
 
     pub fn report(&self) -> Result<()> {
