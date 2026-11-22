@@ -193,15 +193,6 @@ __device__ float e4m3_over_256(uint byte) {
         static_cast<unsigned short>(((byte & 0x80u) << 8) | ((byte & 0x7Fu) << 7))));
 }
 
-__device__ float e2m1(uint code) {
-    const uint exponent = (code >> 1) & 3u;
-    const uint mantissa = code & 1u;
-    const float magnitude = exponent
-        ? __uint_as_float(((exponent + 126u) << 23) | (mantissa << 22))
-        : (mantissa ? 0.5f : 0.0f);
-    return code & 8u ? -magnitude : magnitude;
-}
-
 // Native NVFP4 repacked by the host (kind 5): packed values row-major (two per byte, low
 // nibble first), then one E4M3 scale byte per 16 values, then one FP32 expert factor
 // per row. Each lane reads 4 bytes (8 values) per step; the block dot is scaled per
@@ -223,10 +214,19 @@ __device__ void project_nv4r(const char *weights, const float *input, float *out
     #pragma unroll 2
     for (uint chunk = lane; chunk < chunks; chunk += warp) {
         const uint packed = __ldg(values + chunk);
-        const float scale = e4m3_over_256(__ldg(scales + chunk / 2)) * 256.0f;
+        // The weights below are value / 2^14, so the block scale carries the 2^14.
+        const float scale = e4m3_over_256(__ldg(scales + chunk / 2)) * (256.0f * 16384.0f);
         float w[8];
+        // An E2M1 code's magnitude bits placed in FP16 bits 9..11 (and its sign in bit 15)
+        // encode value / 2^14 exactly, subnormal 0.5 included. Scaling by a power of two
+        // leaves every product and sum exact relative to decoding the values directly,
+        // so results are unchanged.
         #pragma unroll
-        for (uint j = 0; j < 8; ++j) w[j] = e2m1((packed >> (4 * j)) & 15u);
+        for (uint j = 0; j < 8; ++j) {
+            const uint code = packed >> (4 * j);
+            w[j] = __half2float(__ushort_as_half(
+                static_cast<unsigned short>(((code & 0x7u) << 9) | ((code & 0x8u) << 12))));
+        }
         #pragma unroll
         for (uint i = 0; i < tile; ++i) {
             if (token + i < batch) {
@@ -351,45 +351,61 @@ extern "C" __global__ void normalize(const float *input, const float *weight, fl
 
 // Sources are packed as [source][token][channel]. The host packs completed
 // blocks newest first, followed by the partial block (when present).
-extern "C" __global__ void mix(const float *sources, const float *query, float *out,
-                               uint width, uint batch, uint count) {
+// AttnRes mix (block attention residuals), in two launches so a decode token uses more
+// than one SM. mix_scores: one 1,024-thread block per (token, source) computes that
+// source's RMS factor and its score against the query. mix_blend: column blocks take
+// the softmax over sources and the weighted sum. Each value is computed exactly as in
+// the former single-block kernel, in the same order, so results are unchanged.
+extern "C" __global__ void mix_scores(const float *sources, const float *query, float *scores,
+                                      uint width, uint batch, uint count) {
+    __shared__ float reduce[32];
+    const uint token = blockIdx.x;
+    const uint source = blockIdx.y;
+    const float *values = sources + (size_t(source) * batch + token) * width;
+    float squares = 0;
+    for (uint i = threadIdx.x; i < width; i += blockDim.x)
+        squares += values[i] * values[i];
+    const float factor = 1.0f / sqrtf(block_sum(squares, reduce) / float(width) + 1e-6f);
+    float dot = 0;
+    for (uint i = threadIdx.x; i < width; i += blockDim.x)
+        dot += query[i] * (factor * values[i]);
+    const float score = block_sum(dot, reduce) * (1.0f / sqrtf(float(width)));
+    if (threadIdx.x == 0) {
+        scores[(size_t(token) * count + source) * 2] = factor;
+        scores[(size_t(token) * count + source) * 2 + 1] = score;
+    }
+}
+
+extern "C" __global__ void mix_blend(const float *sources, const float *scores, float *out,
+                                     uint width, uint batch, uint count) {
     extern __shared__ float storage[];
     float *factors = storage;
-    float *scores = factors + count;
-    float *reduce = scores + count;
-    float max_score = -INFINITY;
-    for (uint source = 0; source < count; ++source) {
-        const float *values = sources + (size_t(source) * batch + blockIdx.x) * width;
-        float squares = 0;
-        for (uint i = threadIdx.x; i < width; i += blockDim.x)
-            squares += values[i] * values[i];
-        const float factor = 1.0f / sqrtf(block_sum(squares, reduce) / float(width) + 1e-6f);
-        float dot = 0;
-        for (uint i = threadIdx.x; i < width; i += blockDim.x)
-            dot += query[i] * (factor * values[i]);
-        const float score = block_sum(dot, reduce) * (1.0f / sqrtf(float(width)));
-        if (threadIdx.x == 0) {
-            factors[source] = factor;
-            scores[source] = score;
-            max_score = fmaxf(max_score, score);
-        }
-    }
+    float *weights = factors + count;
+    const uint token = blockIdx.y;
     if (threadIdx.x == 0) {
+        const float *pairs = scores + size_t(token) * count * 2;
+        float max_score = -INFINITY;
+        for (uint source = 0; source < count; ++source) {
+            factors[source] = pairs[2 * source];
+            weights[source] = pairs[2 * source + 1];
+            max_score = fmaxf(max_score, weights[source]);
+        }
         float sum = 0;
         for (uint source = 0; source < count; ++source) {
-            scores[source] = expf(scores[source] - max_score);
-            sum += scores[source];
+            weights[source] = expf(weights[source] - max_score);
+            sum += weights[source];
         }
-        for (uint source = 0; source < count; ++source) scores[source] /= sum;
+        for (uint source = 0; source < count; ++source) weights[source] /= sum;
     }
     __syncthreads();
-    for (uint i = threadIdx.x; i < width; i += blockDim.x) {
+    const uint i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < width) {
         float result = 0;
         for (uint source = 0; source < count; ++source) {
-            const float x = sources[(size_t(source) * batch + blockIdx.x) * width + i];
-            result += scores[source] * (x * factors[source]);
+            const float x = sources[(size_t(source) * batch + token) * width + i];
+            result += weights[source] * (x * factors[source]);
         }
-        out[size_t(blockIdx.x) * width + i] = result;
+        out[size_t(token) * width + i] = result;
     }
 }
 

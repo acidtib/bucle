@@ -108,7 +108,8 @@ kernels!(
     matvec_wide,
     matbatch_wide,
     normalize,
-    mix,
+    mix_scores,
+    mix_blend,
     controller_pair,
     blend,
     convolve,
@@ -759,17 +760,33 @@ impl Device {
             .0
             .try_slice(start..start + width as usize)
             .context("missing query row")?;
-        let mut out = self.buffer(len)?;
+        let mut scores: Vector = self.buffer(2 * count as usize * batch as usize)?;
         launch!(
             self,
-            mix,
+            mix_scores,
             LaunchConfig {
-                grid_dim: (batch, 1, 1),
+                grid_dim: (batch, count, 1),
                 block_dim: (MIX_THREADS, 1, 1),
-                shared_mem_bytes: (2 * count + MIX_THREADS / 32) * 4,
+                shared_mem_bytes: 0,
             },
             packed,
             &query,
+            &mut scores,
+            &width,
+            &batch,
+            &count
+        );
+        let mut out = self.buffer(len)?;
+        launch!(
+            self,
+            mix_blend,
+            LaunchConfig {
+                grid_dim: (width.div_ceil(THREADS), batch, 1),
+                block_dim: (THREADS, 1, 1),
+                shared_mem_bytes: 2 * count * 4,
+            },
+            packed,
+            &scores,
             &mut out,
             &width,
             &batch,
