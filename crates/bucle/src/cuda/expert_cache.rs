@@ -20,6 +20,11 @@ use super::{
 const MIB: usize = 1024 * 1024;
 const AGE_INTERVAL: usize = 128;
 const STAGING_BUFFERS: usize = 2;
+/// Experts admitted per prefill visit. One per visit left a cold cache at 48.7% hits
+/// over a 110-token prompt with 4 GiB; four reach 71.9% (prefill 25.1 to 28.2 tokens/s),
+/// and eight add little. Decode keeps one: more only churns the cache there
+/// (`tools/compare/simulate_cache.py` reproduces these counts exactly).
+const PREFILL_ADMISSIONS: usize = 4;
 type Key = (usize, usize);
 
 struct Resident {
@@ -74,18 +79,21 @@ impl Policy {
         }
     }
 
+    /// Marks this visit's hits and picks up to `limit` misses to upload, most frequent
+    /// first (earliest group on ties, as for a single admission).
     fn plan(
         &mut self,
         layer: usize,
         position: usize,
         groups: &mut [Group],
-    ) -> Result<Option<Admission>> {
+        limit: usize,
+    ) -> Result<Vec<Admission>> {
         self.visit += 1;
         let Some(class) = self.classes.get(layer).copied().flatten() else {
             for group in groups {
                 group.cache_slot = None;
             }
-            return Ok(None);
+            return Ok(Vec::new());
         };
         let range = self.ranges.get(class).context("cache slot class")?.clone();
         let epoch = position / AGE_INTERVAL;
@@ -97,7 +105,7 @@ impl Policy {
             self.epoch = epoch;
         }
         let counts = self.frequency.get_mut(layer).context("cache layer")?;
-        let mut candidate = None::<(usize, usize)>;
+        let mut candidates = Vec::new();
         for group in groups {
             let count = counts.get_mut(group.expert).context("cache expert")?;
             *count += group.routes.len();
@@ -109,46 +117,56 @@ impl Policy {
                     .and_then(Option::as_mut)
                     .context("cache residency")?
                     .last_visit = self.visit;
-            } else if candidate.is_none_or(|(best_count, _)| *count > best_count) {
-                candidate = Some((*count, group.expert));
+            } else {
+                candidates.push((*count, group.expert));
             }
         }
+        // Stable, so equal counts keep group order.
+        candidates.sort_by_key(|&(count, _)| std::cmp::Reverse(count));
 
-        let Some((count, expert)) = candidate else {
-            return Ok(None);
-        };
-        let key = (layer, expert);
-        let residents = self
-            .resident
-            .get(range.clone())
-            .context("cache slot range")?;
-        if let Some(empty) = residents.iter().position(Option::is_none) {
-            return Ok(Some(Admission {
-                slot: range.start + empty,
-                key,
-            }));
-        }
-        let mut victim = None::<((usize, usize), usize)>;
-        for (slot, resident) in range.zip(residents) {
-            let resident = resident.as_ref().context("empty cache slot")?;
-            if resident.last_visit == self.visit {
+        let mut admissions: Vec<Admission> = Vec::new();
+        for (count, expert) in candidates.into_iter().take(limit) {
+            let key = (layer, expert);
+            let taken = |slot: usize| admissions.iter().any(|admission| admission.slot == slot);
+            let residents = self
+                .resident
+                .get(range.clone())
+                .context("cache slot range")?;
+            let empty = range
+                .clone()
+                .zip(residents)
+                .find(|(slot, resident)| resident.is_none() && !taken(*slot));
+            if let Some((slot, _)) = empty {
+                admissions.push(Admission { slot, key });
                 continue;
             }
-            let frequency = self
-                .frequency
-                .get(resident.key.0)
-                .and_then(|row| row.get(resident.key.1))
-                .context("resident expert frequency")?;
-            let priority = (*frequency, resident.last_visit);
-            if victim.is_none_or(|(best, _)| priority < best) {
-                victim = Some((priority, slot));
+            let mut victim = None::<((usize, usize), usize)>;
+            for (slot, resident) in range.clone().zip(residents) {
+                let Some(resident) = resident else {
+                    continue;
+                };
+                if resident.last_visit == self.visit || taken(slot) {
+                    continue;
+                }
+                let frequency = self
+                    .frequency
+                    .get(resident.key.0)
+                    .and_then(|row| row.get(resident.key.1))
+                    .context("resident expert frequency")?;
+                let priority = (*frequency, resident.last_visit);
+                if victim.is_none_or(|(best, _)| priority < best) {
+                    victim = Some((priority, slot));
+                }
+            }
+            // A strict frequency improvement avoids uploading one-off misses to
+            // evict an equally useful resident. Recent residents break eviction ties.
+            if let Some(((frequency, _), slot)) = victim
+                && count > frequency
+            {
+                admissions.push(Admission { slot, key });
             }
         }
-        // A strict frequency improvement avoids uploading one-off misses to
-        // evict an equally useful resident. Recent residents break eviction ties.
-        Ok(victim.and_then(|((frequency, _), slot)| {
-            (count > frequency).then_some(Admission { slot, key })
-        }))
+        Ok(admissions)
     }
 
     fn install(&mut self, admission: Admission) -> Result<()> {
@@ -337,9 +355,16 @@ impl ExpertCache {
         work: &mut ExpertWork,
         config: &Config,
         visit: (usize, usize, usize),
-    ) -> Result<(Option<Admission>, bool)> {
+    ) -> Result<(Vec<Admission>, bool)> {
         let (layer, position, top) = visit;
-        let admission = self.policy.plan(layer, position, &mut work.groups)?;
+        let tokens = work
+            .groups
+            .iter()
+            .map(|group| group.routes.len())
+            .sum::<usize>()
+            / top;
+        let limit = if tokens > 1 { PREFILL_ADMISSIONS } else { 1 };
+        let admissions = self.policy.plan(layer, position, &mut work.groups, limit)?;
         let hits: usize = work
             .groups
             .iter()
@@ -353,7 +378,7 @@ impl ExpertCache {
             .map(|group| group.routes.len())
             .sum::<usize>();
         if hits == 0 {
-            return Ok((admission, false));
+            return Ok((admissions, false));
         }
 
         // Pack the hit routes expert by expert, so each cached expert owns one run of
@@ -481,10 +506,22 @@ impl ExpertCache {
                 .stream
                 .record_event(Some(CUevent_flags::CU_EVENT_BLOCKING_SYNC))?,
         );
-        Ok((admission, true))
+        Ok((admissions, true))
     }
 
-    pub fn upload(&mut self, model: &Model, layer: &Layer, admission: Admission) -> Result<()> {
+    pub fn upload_all(
+        &mut self,
+        model: &Model,
+        layer: &Layer,
+        admissions: Vec<Admission>,
+    ) -> Result<()> {
+        for admission in admissions {
+            self.upload(model, layer, admission)?;
+        }
+        Ok(())
+    }
+
+    fn upload(&mut self, model: &Model, layer: &Layer, admission: Admission) -> Result<()> {
         let expert = admission.key.1;
         let gate_up =
             layer
@@ -628,19 +665,57 @@ mod tests {
             cache_slot: None,
         }];
         let admission = policy
-            .plan(0, 0, &mut group)?
+            .plan(0, 0, &mut group, 1)?
+            .pop()
             .context("initial admission")?;
         policy.install(admission)?;
-        assert!(policy.plan(0, 0, &mut group)?.is_none());
+        assert!(policy.plan(0, 0, &mut group, 1)?.is_empty());
         assert_eq!(group[0].cache_slot, Some(0));
-        assert!(policy.plan(1, 0, &mut group)?.is_none());
+        assert!(policy.plan(1, 0, &mut group, 1)?.is_empty());
         assert_eq!(group[0].cache_slot, None);
         group[0].routes = 0..3;
-        let admission = policy.plan(1, 1, &mut group)?.context("eviction")?;
+        let admission = policy
+            .plan(1, 1, &mut group, 1)?
+            .pop()
+            .context("eviction")?;
         policy.install(admission)?;
         group[0].routes = 0..1;
-        assert!(policy.plan(0, 1, &mut group)?.is_none());
+        assert!(policy.plan(0, 1, &mut group, 1)?.is_empty());
         assert_eq!(group[0].cache_slot, None);
+        Ok(())
+    }
+
+    #[test]
+    fn several_admissions_take_distinct_slots_most_frequent_first() -> Result<()> {
+        let mut policy = Policy::new([4], vec![Some(0)], std::iter::once(0..3).collect());
+        let group = |expert, routes: Range<usize>| Group {
+            expert,
+            routes,
+            cache_slot: None,
+        };
+        let mut groups = [group(0, 0..1), group(1, 1..4), group(2, 4..6)];
+        let admissions = policy.plan(0, 0, &mut groups, 2)?;
+        let keys: Vec<_> = admissions.iter().map(|admission| admission.key).collect();
+        assert_eq!(keys, [(0, 1), (0, 2)]);
+        assert_eq!(admissions[0].slot, 0);
+        assert_eq!(admissions[1].slot, 1);
+        for admission in admissions {
+            policy.install(admission)?;
+        }
+        // One empty slot left: the hotter of two new misses takes it, and the other
+        // may not evict experts this visit used.
+        let mut groups = [
+            group(1, 0..1),
+            group(2, 1..2),
+            group(3, 2..6),
+            group(0, 6..8),
+        ];
+        let admissions = policy.plan(0, 0, &mut groups, 4)?;
+        let keys: Vec<_> = admissions
+            .iter()
+            .map(|admission| (admission.key, admission.slot))
+            .collect();
+        assert_eq!(keys, [((0, 3), 2)]);
         Ok(())
     }
 
@@ -657,20 +732,26 @@ mod tests {
         };
         for (layer, expert, slot) in [(0, 0, 0), (1, 0, 2), (0, 1, 1)] {
             let mut groups = group(expert, 0..1);
-            let admission = policy.plan(layer, 0, &mut groups)?.context("fill")?;
+            let admission = policy
+                .plan(layer, 0, &mut groups, 1)?
+                .pop()
+                .context("fill")?;
             assert_eq!(admission.slot, slot);
             policy.install(admission)?;
         }
         // Class 1 is full: a hotter layer 1 expert evicts slot 2, never a class 0 slot.
         let mut groups = group(1, 0..3);
-        let admission = policy.plan(1, 0, &mut groups)?.context("eviction")?;
+        let admission = policy
+            .plan(1, 0, &mut groups, 1)?
+            .pop()
+            .context("eviction")?;
         assert_eq!(admission.slot, 2);
         policy.install(admission)?;
         let mut groups = group(0, 0..1);
-        policy.plan(0, 0, &mut groups)?;
+        policy.plan(0, 0, &mut groups, 1)?;
         assert_eq!(groups[0].cache_slot, Some(0));
         let mut groups = group(0, 0..4);
-        assert!(policy.plan(2, 0, &mut groups)?.is_none());
+        assert!(policy.plan(2, 0, &mut groups, 1)?.is_empty());
         assert_eq!(groups[0].cache_slot, None);
         Ok(())
     }

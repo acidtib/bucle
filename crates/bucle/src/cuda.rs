@@ -1374,7 +1374,7 @@ impl<'a> CudaState<'a> {
             let work = &mut self.expert_work;
             work.group(choices);
             let hit_begin = timing.event(device)?;
-            let (admission, hits) = match (&mut self.expert_cache, &mut buffers.hits) {
+            let (admissions, hits) = match (&mut self.expert_cache, &mut buffers.hits) {
                 (Some(cache), Some(buffers)) => cache.launch_hits(
                     device,
                     buffers,
@@ -1383,7 +1383,7 @@ impl<'a> CudaState<'a> {
                     config,
                     (visit.layer, position, top),
                 )?,
-                _ => (None, false),
+                _ => (Vec::new(), false),
             };
             let hit_end = if hits { timing.event(device)? } else { None };
             let weights = ExpertWeights {
@@ -1400,8 +1400,9 @@ impl<'a> CudaState<'a> {
                     timing.enabled.then_some(&mut timing.expert_phases),
                 )
             };
-            if let (Some(cache), Some(admission)) = (&mut self.expert_cache, admission) {
-                let (cpu, upload) = rayon::join(compute, || cache.upload(model, layer, admission));
+            if let (Some(cache), false) = (&mut self.expert_cache, admissions.is_empty()) {
+                let (cpu, upload) =
+                    rayon::join(compute, || cache.upload_all(model, layer, admissions));
                 cpu?;
                 upload?;
             } else {
