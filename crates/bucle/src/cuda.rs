@@ -60,11 +60,12 @@ macro_rules! kernels {
         }
 
         impl Device {
-            fn new() -> Result<Self> {
+            fn new(ordinal: usize) -> Result<Self> {
                 // SAFETY: This only probes for a loadable system CUDA driver.
                 ensure!(unsafe { cudarc::driver::sys::is_culib_present() },
                     "could not find the CUDA driver library");
-                let context = CudaContext::new(0).context("could not open CUDA device 0")?;
+                let context = CudaContext::new(ordinal)
+                    .with_context(|| format!("could not open CUDA device {ordinal}"))?;
                 // Automatic event tracking recorded and awaited events on every buffer
                 // argument, about 17,000 driver calls per decode token. Work runs on one
                 // compute stream; the expert cache's upload stream is the only other one,
@@ -521,9 +522,14 @@ impl Device {
     }
 
     fn pinned<T: DeviceRepr + ValidAsZeroBits>(&self, len: usize) -> Result<PinnedHostSlice<T>> {
+        // Portable, so the second card can copy from it too (`docs/two-gpu-plan.md`).
         // SAFETY: Use cacheable host memory for CPU reads and initialize it
         // before exposing typed slices.
-        let mut buffer = unsafe { self.stream.context().alloc_pinned_with_flags::<T>(len, 0)? };
+        let mut buffer = unsafe {
+            self.stream
+                .context()
+                .alloc_pinned_with_flags::<T>(len, cudarc::driver::sys::CU_MEMHOSTALLOC_PORTABLE)?
+        };
         unsafe { buffer.as_mut_ptr()?.write_bytes(0, len) };
         Ok(buffer)
     }
@@ -886,16 +892,20 @@ impl Device {
 
 impl<'a> CudaState<'a> {
     pub fn new(model: &'a Model, capacity: usize, benchmark: bool) -> Result<Self> {
-        Self::with_expert_cache(model, capacity, benchmark, 0)
+        Self::with_expert_cache(model, capacity, benchmark, (0, 0))
     }
 
     pub fn with_expert_cache(
         model: &'a Model,
         capacity: usize,
         benchmark: bool,
-        expert_cache_mib: usize,
+        expert_cache_mib: (usize, usize),
     ) -> Result<Self> {
         let config = &model.config;
+        ensure!(
+            expert_cache_mib.0 != 0 || expert_cache_mib.1 == 0,
+            "a second-GPU expert cache also needs a cache on the first GPU"
+        );
         ensure!(
             (1..=config.context.min(i32::MAX as usize)).contains(&capacity),
             "invalid CUDA request context capacity {capacity}"
@@ -928,7 +938,7 @@ impl<'a> CudaState<'a> {
             model.schedule.visits().len() <= 4096,
             "too many visits for CUDA AttnRes scratch"
         );
-        let device = Device::new()?;
+        let device = Device::new(0)?;
         let initial_free = if benchmark {
             device.stream.context().mem_get_info()?.0
         } else {
@@ -972,7 +982,7 @@ impl<'a> CudaState<'a> {
             })
             .collect::<Result<_>>()?;
         device.stream.synchronize()?;
-        let expert_cache = (expert_cache_mib != 0)
+        let expert_cache = (expert_cache_mib.0 != 0)
             .then(|| ExpertCache::new(&device, model, expert_cache_mib))
             .transpose()?;
         device.stream.synchronize()?;
@@ -1378,7 +1388,7 @@ impl<'a> CudaState<'a> {
                 (Some(cache), Some(buffers)) => cache.launch_hits(
                     device,
                     buffers,
-                    &mlp,
+                    (&mlp, inputs),
                     work,
                     config,
                     (visit.layer, position, top),
@@ -1417,7 +1427,19 @@ impl<'a> CudaState<'a> {
                 .map(|buffers| buffers.output())
                 .transpose()?;
             let merge_begin = Instant::now();
-            work.merge(config.width, top, scales, gpu_output, destination)?;
+            let second_output = self
+                .expert_cache
+                .as_ref()
+                .map(ExpertCache::second_output)
+                .transpose()?
+                .flatten();
+            work.merge(
+                config.width,
+                top,
+                scales,
+                [gpu_output, second_output],
+                destination,
+            )?;
             let merge_end = Instant::now();
             if timing.enabled {
                 timing.expert_phases.download_wait +=
@@ -1568,6 +1590,9 @@ impl<'a> CudaState<'a> {
                 stats.uploads,
                 stats.upload_bytes as f64 / (1u64 << 30) as f64
             )?;
+            if cache.has_second() {
+                writeln!(output, "second GPU hits: {}", stats.second_hits)?;
+            }
             writeln!(
                 output,
                 "GPU expert hit window: {:.3} s, host wait: {:.3} s",
@@ -1614,7 +1639,7 @@ mod tests {
             eprintln!("skipping GPU kernel test: CUDA device unavailable");
             return Ok(None);
         }
-        Device::new().map(Some)
+        Device::new(0).map(Some)
     }
 
     fn samples(seed: u32, count: usize) -> Vec<f32> {

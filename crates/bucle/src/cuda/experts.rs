@@ -31,13 +31,15 @@ pub(super) struct ExpertWork {
 #[derive(Clone, Copy)]
 enum RouteOutput {
     Cpu(usize, usize),
-    Gpu,
+    /// A cache hit, computed on this CUDA device.
+    Gpu(usize),
 }
 
 pub(super) struct Group {
     pub expert: usize,
     pub routes: Range<usize>,
     pub cache_slot: Option<usize>,
+    pub cache_device: usize,
 }
 
 impl ExpertWork {
@@ -56,6 +58,7 @@ impl ExpertWork {
                 expert: expert as usize,
                 routes: start..end,
                 cache_slot: None,
+                cache_device: 0,
             });
             start = end;
         }
@@ -85,7 +88,7 @@ impl ExpertWork {
             top,
         } = *weights;
         self.cpu_groups.clear();
-        self.ranks.resize(self.routes.len(), RouteOutput::Gpu);
+        self.ranks.resize(self.routes.len(), RouteOutput::Gpu(0));
         for (index, group) in self.groups.iter().enumerate() {
             let cpu_index = self.cpu_groups.len();
             if group.cache_slot.is_none() {
@@ -99,7 +102,7 @@ impl ExpertWork {
                 // Route positions form a permutation of all ranks in the visit.
                 let rank = self.ranks.get_mut(rank).context("expert rank")?;
                 *rank = if group.cache_slot.is_some() {
-                    RouteOutput::Gpu
+                    RouteOutput::Gpu(group.cache_device)
                 } else {
                     RouteOutput::Cpu(cpu_index, lane)
                 };
@@ -210,7 +213,7 @@ impl ExpertWork {
         width: usize,
         top: usize,
         scales: &[f32],
-        gpu_output: Option<&[f32]>,
+        gpu_outputs: [Option<&[f32]>; 2],
         output: &mut [f32],
     ) -> Result<()> {
         let stride = width.next_multiple_of(ROW_BLOCK);
@@ -233,9 +236,12 @@ impl ExpertWork {
                             *dest += value.get(lane).context("expert output lane")? * scale;
                         }
                     }
-                    RouteOutput::Gpu => {
+                    RouteOutput::Gpu(device) => {
                         let start = (token * top + rank) * width;
-                        let values = gpu_output
+                        let values = gpu_outputs
+                            .get(device)
+                            .copied()
+                            .flatten()
                             .and_then(|values| values.get(start..start + width))
                             .context("GPU expert output")?;
                         for (dest, value) in dest.iter_mut().zip(values) {

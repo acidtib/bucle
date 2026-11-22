@@ -54,6 +54,8 @@ def main():
     parser.add_argument("--cases", nargs="+", choices=("short", "second", "trace", "decode", "wrap", *REALISTIC),
                         default=("short", "second", "trace", "decode", "wrap"))
     parser.add_argument("--expert-cache-mib", type=int, default=0)
+    parser.add_argument("--second-gpu-cache-mib", type=int, default=0,
+                        help="Expert cache budget on CUDA device 1 (needs --expert-cache-mib).")
     parser.add_argument("--experts", type=Path,
                         help="Native expert sidecar from bucle convert-experts, used by both devices.")
     parser.add_argument("--cpu-dir", type=Path, help="Directory for shared CPU oracle dumps.")
@@ -77,6 +79,8 @@ def main():
             prefix.extend(("--experts", args.experts))
         if device == "cuda" and args.expert_cache_mib:
             prefix.extend(("--expert-cache-mib", str(args.expert_cache_mib)))
+        if device == "cuda" and args.second_gpu_cache_mib:
+            prefix.extend(("--second-gpu-cache-mib", str(args.second_gpu_cache_mib)))
         if pin is not None:
             prefix.extend(("--routes", pin))
         if dump:

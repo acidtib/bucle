@@ -1,4 +1,4 @@
-use std::{collections::HashMap, ops::Range, sync::Arc};
+use std::{collections::HashMap, sync::Arc};
 
 use anyhow::{Context, Result, ensure};
 use cudarc::driver::{
@@ -39,10 +39,12 @@ pub(super) struct Admission {
 
 struct Policy {
     /// Slot class of each physical layer, or `None` when the layer is not cached. Each
-    /// class owns a contiguous range of slots sized for one expert format (native
-    /// checkpoints mix NVFP4 and MXFP8 layers), and evicts only within that range.
+    /// class owns the slots sized for one expert format (native checkpoints mix NVFP4
+    /// and MXFP8 layers), on every device, and evicts only among them. Slots are listed
+    /// in device order, so one pool spans both cards and placement never changes which
+    /// experts are resident.
     classes: Vec<Option<usize>>,
-    ranges: Vec<Range<usize>>,
+    class_slots: Vec<Vec<usize>>,
     resident: Vec<Option<Resident>>,
     lookup: HashMap<Key, usize>,
     frequency: Vec<Vec<usize>>,
@@ -53,6 +55,7 @@ struct Policy {
 #[derive(Default)]
 pub(super) struct CacheStats {
     pub hits: usize,
+    pub second_hits: usize,
     pub routes: usize,
     pub uploads: usize,
     pub upload_bytes: usize,
@@ -62,12 +65,12 @@ impl Policy {
     fn new(
         experts_per_layer: impl IntoIterator<Item = usize>,
         classes: Vec<Option<usize>>,
-        ranges: Vec<Range<usize>>,
+        class_slots: Vec<Vec<usize>>,
     ) -> Self {
-        let slots = ranges.iter().map(|range| range.end).max().unwrap_or(0);
+        let slots = class_slots.iter().map(Vec::len).sum();
         Self {
             classes,
-            ranges,
+            class_slots,
             resident: (0..slots).map(|_| None).collect(),
             lookup: HashMap::with_capacity(slots),
             frequency: experts_per_layer
@@ -95,7 +98,7 @@ impl Policy {
             }
             return Ok(Vec::new());
         };
-        let range = self.ranges.get(class).context("cache slot class")?.clone();
+        let class_slots = self.class_slots.get(class).context("cache slot class")?;
         let epoch = position / AGE_INTERVAL;
         if epoch != self.epoch {
             let shift = epoch - self.epoch;
@@ -128,21 +131,20 @@ impl Policy {
         for (count, expert) in candidates.into_iter().take(limit) {
             let key = (layer, expert);
             let taken = |slot: usize| admissions.iter().any(|admission| admission.slot == slot);
-            let residents = self
-                .resident
-                .get(range.clone())
-                .context("cache slot range")?;
-            let empty = range
-                .clone()
-                .zip(residents)
-                .find(|(slot, resident)| resident.is_none() && !taken(*slot));
-            if let Some((slot, _)) = empty {
+            let mut empty = None;
+            for &slot in class_slots {
+                if self.resident.get(slot).context("cache slot")?.is_none() && !taken(slot) {
+                    empty = Some(slot);
+                    break;
+                }
+            }
+            if let Some(slot) = empty {
                 admissions.push(Admission { slot, key });
                 continue;
             }
             let mut victim = None::<((usize, usize), usize)>;
-            for (slot, resident) in range.clone().zip(residents) {
-                let Some(resident) = resident else {
+            for &slot in class_slots {
+                let Some(resident) = self.resident.get(slot).context("cache slot")? else {
                     continue;
                 };
                 if resident.last_visit == self.visit || taken(slot) {
@@ -186,9 +188,10 @@ impl Policy {
 }
 
 /// Event tracking is off (see `Device::new`), so the two streams that touch a slot
-/// are ordered by hand: hits on the compute stream wait for `ready`, and an upload on
-/// the cache stream waits for `released`, the compute stream's last use.
+/// are ordered by hand: hits on its device's compute stream wait for `ready`, and an
+/// upload on that device's cache stream waits for `released`, the last hit's use.
 struct Slot {
+    device: usize,
     gate_up: Matrix,
     down: Matrix,
     ready: Option<CudaEvent>,
@@ -203,20 +206,35 @@ struct Staging {
     uploaded: Option<CudaEvent>,
 }
 
+/// One device's upload path: its own stream, so uploads overlap that device's hits.
+struct Uploader {
+    stream: Arc<CudaStream>,
+    staging: Vec<Staging>,
+    next_staging: usize,
+}
+
+/// A second card that holds only expert slots (`docs/two-gpu-plan.md`). Each visit's
+/// MoE input rows are already on the host for the CPU misses, so they are copied here
+/// directly; no peer access between the cards is needed.
+struct Second {
+    device: Device,
+    input: Vector,
+    buffers: HitBuffers,
+    hits: bool,
+}
+
 pub(super) struct ExpertCache {
     policy: Policy,
     slots: Vec<Slot>,
-    staging: Vec<Staging>,
-    next_staging: usize,
-    stream: Arc<CudaStream>,
+    uploaders: Vec<Uploader>,
+    second: Option<Second>,
     pub stats: CacheStats,
 }
 
 impl ExpertCache {
-    pub fn new(device: &Device, model: &Model, budget_mib: usize) -> Result<Self> {
-        let budget = budget_mib
-            .checked_mul(MIB)
-            .context("expert cache budget is too large")?;
+    /// `budgets_mib` is the slot budget on the engine's device and, when nonzero, on the
+    /// second card (CUDA device 1).
+    pub fn new(device: &Device, model: &Model, budgets_mib: (usize, usize)) -> Result<Self> {
         let mut experts_per_layer = Vec::new();
         let mut sizes = Vec::new();
         let mut scratch = 0;
@@ -240,9 +258,9 @@ impl ExpertCache {
                 scratch.max(model.config.width * layer.experts_used * BATCH * size_of::<f32>());
         }
 
-        // One slot class per expert size. The budget is split in proportion to each
-        // class's total expert bytes, so every cached layer keeps about the same
-        // fraction of its experts resident whatever its format.
+        // One slot class per expert size. Each device's budget is split in proportion
+        // to each class's total expert bytes, so every cached layer keeps about the
+        // same fraction of its experts resident whatever its format.
         let mut formats: Vec<(usize, usize)> = sizes.clone();
         formats.sort_unstable();
         formats.dedup();
@@ -259,23 +277,97 @@ impl ExpertCache {
             .collect();
         let total_demand: usize = demand.iter().sum();
         ensure!(total_demand > 0, "model has no expert weights");
-        let mut ranges = Vec::new();
-        let mut class_formats = Vec::new();
-        let mut class_of_format = vec![None; formats.len()];
-        let mut start = 0;
-        for (index, (&(gate, down), &demand)) in formats.iter().zip(&demand).enumerate() {
-            let share = (budget as u128 * demand as u128 / total_demand as u128) as usize;
-            let count = (share / (gate + down)).min(demand / (gate + down));
-            if count == 0 {
-                continue;
+
+        let second_device = (budgets_mib.1 != 0)
+            .then(|| Device::new(1).context("could not open CUDA device 1 for the expert cache"))
+            .transpose()?;
+        let mut slots = Vec::new();
+        let mut format_slots = vec![Vec::new(); formats.len()];
+        let mut uploaders = Vec::new();
+        for (index, budget_mib) in [budgets_mib.0, budgets_mib.1].into_iter().enumerate() {
+            let target = match index {
+                0 => device,
+                _ => match &second_device {
+                    Some(second) => second,
+                    None => continue,
+                },
+            };
+            let budget = budget_mib
+                .checked_mul(MIB)
+                .context("expert cache budget is too large")?;
+            // Earlier devices already hold some experts, so a later device never gets
+            // more slots of a format than the format has experts left.
+            let mut counts = Vec::new();
+            for ((&(gate, down), &demand), held) in formats.iter().zip(&demand).zip(&format_slots) {
+                let share = (budget as u128 * demand as u128 / total_demand as u128) as usize;
+                counts.push((share / (gate + down)).min(demand / (gate + down) - held.len()));
             }
-            class_of_format[index] = Some(ranges.len());
-            ranges.push(start..start + count);
-            class_formats.push((gate, down));
-            start += count;
+            let bytes: usize = counts
+                .iter()
+                .zip(&formats)
+                .map(|(count, (gate, down))| count * (gate + down))
+                .sum();
+            let (free, _) = target.stream.context().mem_get_info()?;
+            let reserve = 256 * MIB + scratch;
+            ensure!(
+                bytes <= free.saturating_sub(reserve),
+                "expert cache on CUDA device {index} needs {} MiB, with {} MiB available after reserving CUDA scratch and desktop headroom",
+                bytes.div_ceil(MIB),
+                free.saturating_sub(reserve) / MIB
+            );
+            for ((&count, &(gate_bytes, down_bytes)), class) in
+                counts.iter().zip(&formats).zip(&mut format_slots)
+            {
+                for _ in 0..count {
+                    class.push(slots.len());
+                    let matrix = |bytes| -> Result<Matrix> {
+                        Ok(Matrix {
+                            data: target
+                                .buffer(bytes)
+                                .context("could not allocate requested CUDA expert cache")?,
+                            kind: KIND_Q8_REPACKED,
+                            width: 0,
+                            rows: 0,
+                        })
+                    };
+                    slots.push(Slot {
+                        device: index,
+                        gate_up: matrix(gate_bytes)?,
+                        down: matrix(down_bytes)?,
+                        ready: None,
+                        released: None,
+                    });
+                }
+            }
+            let (gate_bytes, down_bytes) = formats
+                .iter()
+                .fold((0, 0), |(gate, down), &(g, d)| (gate.max(g), down.max(d)));
+            let staging = (0..STAGING_BUFFERS)
+                .map(|_| {
+                    Ok(Staging {
+                        gate_up: target.pinned(gate_bytes)?,
+                        down: target.pinned(down_bytes)?,
+                        uploaded: None,
+                    })
+                })
+                .collect::<Result<_>>()?;
+            uploaders.push(Uploader {
+                stream: target.stream.context().new_stream()?,
+                staging,
+                next_staging: 0,
+            });
+        }
+
+        let mut class_slots = Vec::new();
+        let mut class_of_format = vec![None; formats.len()];
+        for (index, slots) in format_slots.into_iter().enumerate() {
+            if !slots.is_empty() {
+                class_of_format[index] = Some(class_slots.len());
+                class_slots.push(slots);
+            }
         }
         ensure!(
-            !ranges.is_empty(),
+            !class_slots.is_empty(),
             "expert cache budget is too small for one expert of each format"
         );
         let classes = sizes
@@ -287,71 +379,43 @@ impl ExpertCache {
                     .and_then(|index| class_of_format.get(index).copied().flatten())
             })
             .collect();
-        let cache_bytes: usize = ranges
-            .iter()
-            .zip(&class_formats)
-            .map(|(range, (gate, down))| range.len() * (gate + down))
-            .sum();
-        let (free, _) = device.stream.context().mem_get_info()?;
-        let reserve = 256 * MIB + scratch;
-        ensure!(
-            cache_bytes <= free.saturating_sub(reserve),
-            "expert cache needs {} MiB for {start} slots, with {} MiB available after reserving CUDA scratch and desktop headroom",
-            cache_bytes.div_ceil(MIB),
-            free.saturating_sub(reserve) / MIB
-        );
-        let mut slots = Vec::with_capacity(start);
-        for (range, &(gate_bytes, down_bytes)) in ranges.iter().zip(&class_formats) {
-            for _ in range.clone() {
-                slots.push(Slot {
-                    gate_up: Matrix {
-                        data: device
-                            .buffer(gate_bytes)
-                            .context("could not allocate requested CUDA expert cache")?,
-                        kind: KIND_Q8_REPACKED,
-                        width: 0,
-                        rows: 0,
-                    },
-                    down: Matrix {
-                        data: device
-                            .buffer(down_bytes)
-                            .context("could not allocate requested CUDA expert cache")?,
-                        kind: KIND_Q8_REPACKED,
-                        width: 0,
-                        rows: 0,
-                    },
-                    ready: None,
-                    released: None,
-                });
-            }
-        }
-        let (gate_bytes, down_bytes) = class_formats
-            .iter()
-            .fold((0, 0), |(gate, down), &(g, d)| (gate.max(g), down.max(d)));
-        let staging = (0..STAGING_BUFFERS)
-            .map(|_| {
-                Ok(Staging {
-                    gate_up: device.pinned(gate_bytes)?,
-                    down: device.pinned(down_bytes)?,
-                    uploaded: None,
+        let routes = BATCH
+            * model
+                .layers
+                .iter()
+                .map(|layer| layer.experts_used)
+                .max()
+                .unwrap_or(0);
+        let second = second_device
+            .map(|device| -> Result<Second> {
+                Ok(Second {
+                    input: device.buffer(BATCH * model.config.width)?,
+                    buffers: HitBuffers::new(&device, model.config.width, routes)?,
+                    device,
+                    hits: false,
                 })
             })
-            .collect::<Result<_>>()?;
+            .transpose()?;
+        if let Some(second) = &second {
+            second.device.stream.synchronize()?;
+        }
         Ok(Self {
-            policy: Policy::new(experts_per_layer, classes, ranges),
+            policy: Policy::new(experts_per_layer, classes, class_slots),
             slots,
-            staging,
-            next_staging: 0,
-            stream: device.stream.context().new_stream()?,
+            uploaders,
+            second,
             stats: CacheStats::default(),
         })
     }
 
+    /// Plans this visit, launches its hits on every device that holds one, and returns
+    /// the uploads to run and whether the engine's own device has hits. `host_input`
+    /// is the visit's MoE input on the host, `input` the same rows on device 0.
     pub fn launch_hits(
         &mut self,
         device: &Device,
         buffers: &mut HitBuffers,
-        input: &Vector,
+        (input, host_input): (&Vector, &[f32]),
         work: &mut ExpertWork,
         config: &Config,
         visit: (usize, usize, usize),
@@ -365,148 +429,66 @@ impl ExpertCache {
             / top;
         let limit = if tokens > 1 { PREFILL_ADMISSIONS } else { 1 };
         let admissions = self.policy.plan(layer, position, &mut work.groups, limit)?;
-        let hits: usize = work
-            .groups
-            .iter()
-            .filter(|group| group.cache_slot.is_some())
-            .map(|group| group.routes.len())
-            .sum();
-        self.stats.hits += hits;
+        let mut hits = [0; 2];
+        for group in &mut work.groups {
+            if let Some(index) = group.cache_slot {
+                let slot = self.slots.get(index).context("GPU expert slot")?;
+                group.cache_device = slot.device;
+                *hits.get_mut(slot.device).context("expert cache device")? += group.routes.len();
+            }
+        }
+        self.stats.hits += hits[0] + hits[1];
+        self.stats.second_hits += hits[1];
         self.stats.routes += work
             .groups
             .iter()
             .map(|group| group.routes.len())
             .sum::<usize>();
-        if hits == 0 {
-            return Ok((admissions, false));
-        }
-
-        // Pack the hit routes expert by expert, so each cached expert owns one run of
-        // gathered rows and the whole visit takes one launch per stage.
-        let ranks = buffers.ranks.as_mut_slice()?;
-        let mut packed = 0;
-        let mut gate_tasks = Vec::new();
-        let mut down_tasks = Vec::new();
-        let mut used = Vec::new();
-        let mut kind = None;
-        let mut widest = 0;
-        for group in &work.groups {
-            let Some(index) = group.cache_slot else {
-                continue;
-            };
-            let slot = self.slots.get(index).context("GPU expert slot")?;
-            if let Some(ready) = &slot.ready {
-                device.stream.wait(ready)?;
+        // Start the second card first: its work also waits on a host-to-device copy.
+        if let Some(second) = &mut self.second {
+            second.hits = hits[1] > 0;
+            if second.hits {
+                second
+                    .device
+                    .stream
+                    .memcpy_htod(host_input, &mut second.input)?;
+                launch_device_hits(
+                    &second.device,
+                    1,
+                    &mut self.slots,
+                    work,
+                    &mut second.buffers,
+                    &second.input,
+                    config,
+                    top,
+                )?;
             }
-            ensure!(
-                kind.is_none_or(|kind| kind == (slot.gate_up.kind, slot.down.kind)),
-                "cached experts of one visit have different formats"
-            );
-            kind = Some((slot.gate_up.kind, slot.down.kind));
-            let count = group.routes.len();
-            let dest = ranks
-                .get_mut(packed..packed + count)
-                .context("GPU expert ranks")?;
-            for (dest, rank) in dest.iter_mut().zip(work.route_positions(group)?) {
-                *dest = rank as u32;
-            }
-            let run = packed as u64 | (count as u64) << 32;
-            let (gate_pointer, _) = slot.gate_up.data.device_ptr(&device.stream);
-            let (down_pointer, _) = slot.down.data.device_ptr(&device.stream);
-            gate_tasks.extend([gate_pointer, run]);
-            down_tasks.extend([down_pointer, run]);
-            used.push(index);
-            packed += count;
-            widest = widest.max(count as u32);
         }
-        let (gate_kind, down_kind) = kind.context("cache hits without a slot")?;
-        let first = self
-            .slots
-            .get(*used.first().context("cache hits without a slot")?)
-            .context("GPU expert slot")?;
-        let (hidden, gate_rows) = (first.down.width, first.gate_up.rows);
-        let experts = used.len() as u32;
-        let packed = packed as u32;
-        let width = config.width as u32;
-        let top = top as u32;
-        let ranks = buffers
-            .ranks
-            .as_slice()?
-            .get(..packed as usize)
-            .context("GPU expert ranks")?;
-        device
-            .stream
-            .memcpy_htod(ranks, &mut buffers.device_ranks)?;
-        gate_tasks.extend(down_tasks);
-        let tasks = device.stream.clone_htod(&gate_tasks)?;
-        let task_words = 2 * experts as usize;
-        let gate_view = tasks.slice(..task_words);
-        let down_view = tasks.slice(task_words..);
+        if hits[0] > 0 {
+            launch_device_hits(
+                device,
+                0,
+                &mut self.slots,
+                work,
+                buffers,
+                input,
+                config,
+                top,
+            )?;
+        }
+        Ok((admissions, hits[0] > 0))
+    }
 
-        let mut gathered = device.buffer(width as usize * packed as usize)?;
-        let offset = 0u32;
-        launch!(
-            device,
-            expert_gather,
-            grid(width.div_ceil(THREADS), packed, 0),
-            input,
-            &buffers.device_ranks,
-            &mut gathered,
-            &offset,
-            &width,
-            &top
-        );
-        let gates = device.experts(
-            gate_kind,
-            &gate_view,
-            &gathered,
-            (width, gate_rows),
-            (widest, experts),
-            packed,
-        )?;
-        let mut active = device.buffer(hidden as usize * packed as usize)?;
-        launch!(
-            device,
-            expert_situ,
-            grid(hidden.div_ceil(THREADS), packed, 0),
-            &gates,
-            &mut active,
-            &hidden,
-            &config.beta,
-            &config.linear_beta
-        );
-        let values = device.experts(
-            down_kind,
-            &down_view,
-            &active,
-            (hidden, width),
-            (widest, experts),
-            packed,
-        )?;
-        launch!(
-            device,
-            expert_scatter,
-            grid(width.div_ceil(THREADS), packed, 0),
-            &values,
-            &buffers.device_ranks,
-            &mut buffers.device_output,
-            &offset,
-            &width
-        );
-        let released = Arc::new(device.stream.record_event(None)?);
-        for index in used {
-            let slot = self.slots.get_mut(index).context("GPU expert slot")?;
-            slot.released = Some(Arc::clone(&released));
+    pub fn has_second(&self) -> bool {
+        self.second.is_some()
+    }
+
+    /// The second card's hit outputs for this visit, once downloaded, if it had hits.
+    pub fn second_output(&self) -> Result<Option<&[f32]>> {
+        match &self.second {
+            Some(second) if second.hits => Ok(Some(second.buffers.output()?)),
+            _ => Ok(None),
         }
-        device
-            .stream
-            .memcpy_dtoh(&buffers.device_output, &mut buffers.output)?;
-        buffers.downloaded = Some(
-            device
-                .stream
-                .record_event(Some(CUevent_flags::CU_EVENT_BLOCKING_SYNC))?,
-        );
-        Ok((admissions, true))
     }
 
     pub fn upload_all(
@@ -534,11 +516,15 @@ impl ExpertCache {
             .slots
             .get_mut(admission.slot)
             .context("CUDA expert upload slot")?;
-        let staging = self
+        let uploader = self
+            .uploaders
+            .get_mut(slot.device)
+            .context("CUDA expert upload device")?;
+        let staging = uploader
             .staging
-            .get_mut(self.next_staging)
+            .get_mut(uploader.next_staging)
             .context("CUDA expert staging slot")?;
-        self.next_staging = (self.next_staging + 1) % STAGING_BUFFERS;
+        uploader.next_staging = (uploader.next_staging + 1) % STAGING_BUFFERS;
         if let Some(uploaded) = &staging.uploaded {
             uploaded.synchronize()?;
         }
@@ -569,8 +555,9 @@ impl ExpertCache {
 
         // Wait for hits still reading the evicted expert, upload, then mark the slot
         // ready for the compute stream. Unrelated projections proceed meanwhile.
+        let stream = &uploader.stream;
         if let Some(released) = &slot.released {
-            self.stream.wait(released)?;
+            stream.wait(released)?;
         }
         // Staging is sized for the largest format, so copy only this expert's bytes.
         // The slices still point into pinned memory, so the copies stay asynchronous;
@@ -589,14 +576,10 @@ impl ExpertCache {
             slot.gate_up.data.len() == gate_up.len() && slot.down.data.len() == down.len(),
             "expert size does not match its cache slot class"
         );
-        self.stream
-            .memcpy_htod(gate_source, &mut slot.gate_up.data)?;
-        self.stream.memcpy_htod(down_source, &mut slot.down.data)?;
-        slot.ready = Some(self.stream.record_event(None)?);
-        staging.uploaded = Some(
-            self.stream
-                .record_event(Some(CUevent_flags::CU_EVENT_BLOCKING_SYNC))?,
-        );
+        stream.memcpy_htod(gate_source, &mut slot.gate_up.data)?;
+        stream.memcpy_htod(down_source, &mut slot.down.data)?;
+        slot.ready = Some(stream.record_event(None)?);
+        staging.uploaded = Some(stream.record_event(Some(CUevent_flags::CU_EVENT_BLOCKING_SYNC))?);
         slot.gate_up.kind = gate_kind;
         slot.down.kind = down_kind;
         slot.gate_up.width = model.config.width as u32;
@@ -609,11 +592,176 @@ impl ExpertCache {
     }
 }
 
+/// Launches one device's hits for this visit: hit routes packed expert by expert, so
+/// each cached expert owns one run of gathered rows and each stage is one launch.
+#[allow(clippy::too_many_arguments)]
+fn launch_device_hits(
+    device: &Device,
+    device_index: usize,
+    slots: &mut [Slot],
+    work: &ExpertWork,
+    buffers: &mut HitBuffers,
+    input: &Vector,
+    config: &Config,
+    top: usize,
+) -> Result<()> {
+    let ranks = buffers.ranks.as_mut_slice()?;
+    let mut packed = 0;
+    let mut gate_tasks = Vec::new();
+    let mut down_tasks = Vec::new();
+    let mut used = Vec::new();
+    let mut kind = None;
+    let mut widest = 0;
+    for group in &work.groups {
+        let Some(index) = group.cache_slot else {
+            continue;
+        };
+        if group.cache_device != device_index {
+            continue;
+        }
+        let slot = slots.get(index).context("GPU expert slot")?;
+        if let Some(ready) = &slot.ready {
+            device.stream.wait(ready)?;
+        }
+        ensure!(
+            kind.is_none_or(|kind| kind == (slot.gate_up.kind, slot.down.kind)),
+            "cached experts of one visit have different formats"
+        );
+        kind = Some((slot.gate_up.kind, slot.down.kind));
+        let count = group.routes.len();
+        let dest = ranks
+            .get_mut(packed..packed + count)
+            .context("GPU expert ranks")?;
+        for (dest, rank) in dest.iter_mut().zip(work.route_positions(group)?) {
+            *dest = rank as u32;
+        }
+        let run = packed as u64 | (count as u64) << 32;
+        let (gate_pointer, _) = slot.gate_up.data.device_ptr(&device.stream);
+        let (down_pointer, _) = slot.down.data.device_ptr(&device.stream);
+        gate_tasks.extend([gate_pointer, run]);
+        down_tasks.extend([down_pointer, run]);
+        used.push(index);
+        packed += count;
+        widest = widest.max(count as u32);
+    }
+    let (gate_kind, down_kind) = kind.context("cache hits without a slot")?;
+    let first = slots
+        .get(*used.first().context("cache hits without a slot")?)
+        .context("GPU expert slot")?;
+    let (hidden, gate_rows) = (first.down.width, first.gate_up.rows);
+    let experts = used.len() as u32;
+    let packed = packed as u32;
+    let width = config.width as u32;
+    let top = top as u32;
+    let ranks = buffers
+        .ranks
+        .as_slice()?
+        .get(..packed as usize)
+        .context("GPU expert ranks")?;
+    device
+        .stream
+        .memcpy_htod(ranks, &mut buffers.device_ranks)?;
+    gate_tasks.extend(down_tasks);
+    let tasks = device.stream.clone_htod(&gate_tasks)?;
+    let task_words = 2 * experts as usize;
+    let gate_view = tasks.slice(..task_words);
+    let down_view = tasks.slice(task_words..);
+
+    let mut gathered = device.buffer(width as usize * packed as usize)?;
+    let offset = 0u32;
+    launch!(
+        device,
+        expert_gather,
+        grid(width.div_ceil(THREADS), packed, 0),
+        input,
+        &buffers.device_ranks,
+        &mut gathered,
+        &offset,
+        &width,
+        &top
+    );
+    let gates = device.experts(
+        gate_kind,
+        &gate_view,
+        &gathered,
+        (width, gate_rows),
+        (widest, experts),
+        packed,
+    )?;
+    let mut active = device.buffer(hidden as usize * packed as usize)?;
+    launch!(
+        device,
+        expert_situ,
+        grid(hidden.div_ceil(THREADS), packed, 0),
+        &gates,
+        &mut active,
+        &hidden,
+        &config.beta,
+        &config.linear_beta
+    );
+    let values = device.experts(
+        down_kind,
+        &down_view,
+        &active,
+        (hidden, width),
+        (widest, experts),
+        packed,
+    )?;
+    launch!(
+        device,
+        expert_scatter,
+        grid(width.div_ceil(THREADS), packed, 0),
+        &values,
+        &buffers.device_ranks,
+        &mut buffers.device_output,
+        &offset,
+        &width
+    );
+    let released = Arc::new(device.stream.record_event(None)?);
+    for index in used {
+        let slot = slots.get_mut(index).context("GPU expert slot")?;
+        slot.released = Some(Arc::clone(&released));
+    }
+    // Download only this visit's rows: the second card's buffers are sized for the
+    // largest prefill chunk, and copying all of them each decode visit cost about
+    // 100 us over PCIe x8.
+    let rows = work
+        .groups
+        .iter()
+        .map(|group| group.routes.len())
+        .sum::<usize>()
+        * width as usize;
+    let source = buffers
+        .device_output
+        .try_slice(..rows)
+        .context("GPU expert output size")?;
+    let destination = buffers
+        .output
+        .as_mut_slice()?
+        .get_mut(..rows)
+        .context("GPU expert output size")?;
+    device.stream.memcpy_dtoh(&source, destination)?;
+    buffers.downloaded = Some(
+        device
+            .stream
+            .record_event(Some(CUevent_flags::CU_EVENT_BLOCKING_SYNC))?,
+    );
+    Ok(())
+}
+
 impl Drop for ExpertCache {
     fn drop(&mut self) {
-        // Slots are untracked, so let in-flight uploads finish before freeing them.
-        if let Err(error) = self.stream.synchronize() {
-            eprintln!("warning: could not synchronize the expert cache stream: {error}");
+        // Slots are untracked, so let in-flight uploads and hits finish before freeing
+        // them.
+        for uploader in &self.uploaders {
+            if let Err(error) = uploader.stream.synchronize() {
+                eprintln!("warning: could not synchronize an expert cache stream: {error}");
+            }
+        }
+        if let Some(second) = &self.second
+            && let Err(error) = second.device.stream.synchronize()
+        {
+            eprintln!("warning: could not synchronize the second CUDA device: {error}");
         }
     }
 }
@@ -650,19 +798,18 @@ impl HitBuffers {
 
 #[cfg(test)]
 mod tests {
+    use std::ops::Range;
+
     use super::*;
 
     #[test]
     fn admission_uses_physical_layer_frequency_and_pins_current_hits() -> Result<()> {
-        let mut policy = Policy::new(
-            [3, 3],
-            vec![Some(0), Some(0)],
-            std::iter::once(0..1).collect(),
-        );
+        let mut policy = Policy::new([3, 3], vec![Some(0), Some(0)], vec![vec![0]]);
         let mut group = [Group {
             expert: 0,
             routes: 0..1,
             cache_slot: None,
+            cache_device: 0,
         }];
         let admission = policy
             .plan(0, 0, &mut group, 1)?
@@ -687,11 +834,12 @@ mod tests {
 
     #[test]
     fn several_admissions_take_distinct_slots_most_frequent_first() -> Result<()> {
-        let mut policy = Policy::new([4], vec![Some(0)], std::iter::once(0..3).collect());
+        let mut policy = Policy::new([4], vec![Some(0)], vec![vec![0, 1, 2]]);
         let group = |expert, routes: Range<usize>| Group {
             expert,
             routes,
             cache_slot: None,
+            cache_device: 0,
         };
         let mut groups = [group(0, 0..1), group(1, 1..4), group(2, 4..6)];
         let admissions = policy.plan(0, 0, &mut groups, 2)?;
@@ -722,12 +870,17 @@ mod tests {
     #[test]
     fn slot_classes_admit_and_evict_only_their_own_slots() -> Result<()> {
         // Layer 0 uses class 0 (slots 0-1), layer 1 class 1 (slot 2), layer 2 is uncached.
-        let mut policy = Policy::new([4, 4, 4], vec![Some(0), Some(1), None], vec![0..2, 2..3]);
+        let mut policy = Policy::new(
+            [4, 4, 4],
+            vec![Some(0), Some(1), None],
+            vec![vec![0, 1], vec![2]],
+        );
         let group = |expert, routes| {
             [Group {
                 expert,
                 routes,
                 cache_slot: None,
+                cache_device: 0,
             }]
         };
         for (layer, expert, slot) in [(0, 0, 0), (1, 0, 2), (0, 1, 1)] {
@@ -814,7 +967,7 @@ mod tests {
         work.group(&chosen);
         work.compute(&config, &weights, &inputs, None)?;
         let mut expected = vec![0.0; batch * width];
-        work.merge(width, top, &scales, None, &mut expected)?;
+        work.merge(width, top, &scales, [None, None], &mut expected)?;
 
         let cached = 0;
         let gate_gpu = Tensor::new(
@@ -828,16 +981,16 @@ mod tests {
             down.range().start + cached * 34 * width * hidden / 32,
         )?;
         let mut cache = ExpertCache {
-            policy: Policy::new([top], vec![Some(0)], std::iter::once(0..1).collect()),
+            policy: Policy::new([top], vec![Some(0)], vec![vec![0]]),
             slots: vec![Slot {
+                device: 0,
                 gate_up: device.matrix(&bytes, gate_gpu)?,
                 down: device.matrix(&bytes, down_gpu)?,
                 ready: None,
                 released: None,
             }],
-            stream: device.stream.context().new_stream()?,
-            staging: Vec::new(),
-            next_staging: 0,
+            uploaders: Vec::new(),
+            second: None,
             stats: CacheStats::default(),
         };
         cache.policy.install(Admission {
@@ -846,14 +999,26 @@ mod tests {
         })?;
         let input = device.stream.clone_htod(&inputs)?;
         let mut hits = HitBuffers::new(&device, width, chosen.len())?;
-        let (_, mixed) =
-            cache.launch_hits(&device, &mut hits, &input, &mut work, &config, (0, 0, top))?;
+        let (_, mixed) = cache.launch_hits(
+            &device,
+            &mut hits,
+            (&input, &inputs),
+            &mut work,
+            &config,
+            (0, 0, top),
+        )?;
         assert!(mixed);
         assert_eq!(cache.stats.hits, batch);
         assert_eq!(cache.stats.routes, batch * top);
         work.compute(&config, &weights, &inputs, None)?;
         let mut actual = vec![0.0; batch * width];
-        work.merge(width, top, &scales, Some(hits.output()?), &mut actual)?;
+        work.merge(
+            width,
+            top,
+            &scales,
+            [Some(hits.output()?), None],
+            &mut actual,
+        )?;
         let error = actual
             .iter()
             .zip(&expected)

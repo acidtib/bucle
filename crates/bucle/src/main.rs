@@ -96,6 +96,11 @@ struct Input {
     #[cfg(feature = "cuda")]
     #[arg(long, default_value_t = 0)]
     expert_cache_mib: usize,
+    /// Expert cache budget in MiB on a second GPU (CUDA device 1), on top of
+    /// `--expert-cache-mib`. Zero leaves the second GPU unused.
+    #[cfg(feature = "cuda")]
+    #[arg(long, default_value_t = 0)]
+    second_gpu_cache_mib: usize,
 }
 
 trait Inference {
@@ -211,14 +216,14 @@ fn main() -> Result<()> {
             &model,
             capacity,
             benchmark,
-            input.expert_cache_mib,
+            (input.expert_cache_mib, input.second_gpu_cache_mib),
         )?;
         return run(&command, input, &mut state);
     }
     #[cfg(feature = "cuda")]
     ensure!(
-        input.expert_cache_mib == 0,
-        "--expert-cache-mib requires --device cuda"
+        input.expert_cache_mib == 0 && input.second_gpu_cache_mib == 0,
+        "--expert-cache-mib and --second-gpu-cache-mib require --device cuda"
     );
     run(&command, input, &mut model.state())
 }
