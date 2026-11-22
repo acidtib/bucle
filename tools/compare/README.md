@@ -87,7 +87,8 @@ or driver. The CLI defaults to CPU even with the feature enabled.
 
 ```sh
 cargo build --release --features cuda
-python3 tools/compare/compare_cuda.py compare-output/Inkling-2-Mini-Q8_0.gguf
+OPENBLAS_NUM_THREADS=1 python3 tools/compare/compare_cuda.py \
+  compare-output/Inkling-2-Mini-Q8_0.gguf
 ```
 
 The script runs both short prompts, a 67-token per-visit trace, a 32-step
@@ -132,12 +133,14 @@ BENCH=/path/to/llama-cuda-build/bin/llama-bench
   -ngl 99 -ot 'exps=CPU'
 ```
 
-For automatic placement, replace `-ngl 99 -ot 'exps=CPU'` on both commands
-with `-fitt 1024 -fitc 160`. This enables the automatic memory fitter used
-by the interactive CLI, which `llama-bench` does not enable by default.
-Keep `-nopo 1` for the runnable Pascal baseline. Without it, llama.cpp
-can schedule batched expert operations on CUDA even when their weights
-are assigned to CPU, and the CUDA compute buffer exceeds the card's VRAM.
+For automatic placement with the interactive CLI's default fitter targets
+and default operation offload, use `-ub 8` instead of `-ub 32`, omit
+`-nopo 1`, and replace `-ngl 99 -ot 'exps=CPU'` with `-fitt 1024 -fitc 4096`
+on both commands. `llama-bench` does not enable the fitter by default.
+At `-ub 32` or higher, the default operation-offload policy can schedule
+expert operations on CUDA even when their weights are assigned to CPU,
+and the CUDA compute buffer exceeds the card's VRAM. To test the fitter
+with the larger microbatch, keep `-nopo 1` and use `-fitt 1024 -fitc 160`.
 
 Bucle reports wall-clock throughput after loading, CUDA event timings for
 dense work, attention and transfers, and host time for CPU experts.
