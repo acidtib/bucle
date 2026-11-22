@@ -1,0 +1,428 @@
+use std::path::Path;
+
+use anyhow::{Context, Result, bail, ensure};
+use memmap2::Mmap;
+
+use crate::{
+    gguf::{self, Gguf, Reader, Value},
+    schedule::Schedule,
+    state::State,
+    tensor::Tensor,
+};
+
+pub struct Model {
+    pub(crate) map: Mmap,
+    pub(crate) config: Config,
+    pub(crate) schedule: Schedule,
+    pub(crate) layers: Vec<Layer>,
+    pub(crate) embedding: Tensor,
+    pub(crate) embedding_norm: Vec<f32>,
+    pub(crate) output: Tensor,
+    pub(crate) output_norm: Vec<f32>,
+    pub(crate) output_query: Vec<f32>,
+}
+
+pub(crate) struct Config {
+    pub width: usize,
+    pub context: usize,
+    pub vocab: usize,
+    pub block: usize,
+    pub window: usize,
+    pub kernel: usize,
+    pub rel_width: usize,
+    pub rel_extent: usize,
+    pub log_floor: f32,
+    pub log_alpha: f32,
+    pub epsilon: f32,
+    pub qk_clip: f32,
+    pub rel_clip: f32,
+    pub expert_scale: f32,
+    pub beta: f32,
+    pub linear_beta: f32,
+    pub softcap: f32,
+}
+
+pub(crate) struct Layer {
+    pub sliding: bool,
+    pub heads: usize,
+    pub kv_heads: usize,
+    pub head_width: usize,
+    pub expert_width: usize,
+    pub experts_used: usize,
+    pub q: Tensor,
+    pub k: Tensor,
+    pub v: Tensor,
+    pub attention_out: Tensor,
+    pub gate: Tensor,
+    pub sink: Tensor,
+    pub relative: Tensor,
+    pub relative_bias: Vec<f32>,
+    pub q_scale: Vec<f32>,
+    pub relative_scale: Vec<f32>,
+    pub conv: [Vec<f32>; 4],
+    pub dynamic: Option<[Tensor; 2]>,
+    pub attention_norm: [Vec<f32>; 3],
+    pub attention_query: Option<Tensor>,
+    pub mlp_query: Vec<f32>,
+    pub mlp_norm: Vec<f32>,
+    pub router: Tensor,
+    pub router_bias: Option<Vec<f32>>,
+    pub gate_up: Tensor,
+    pub down: Tensor,
+    pub loop_weights: Option<LoopWeights>,
+}
+
+impl Layer {
+    pub fn kv_width(&self) -> usize {
+        self.head_width * self.kv_heads
+    }
+}
+
+pub(crate) struct LoopWeights {
+    pub queries: Tensor,
+    pub controllers: [(Tensor, Tensor, Tensor); 4],
+}
+
+struct Metadata<'a>(&'a Gguf<'a>);
+
+impl Metadata<'_> {
+    fn get(&self, key: &str) -> Option<&Value<'_>> {
+        self.0.metadata.get(format!("inkling2_loop.{key}").as_str())
+    }
+
+    fn count(&self, key: &str) -> Result<usize> {
+        self.count_or(key, None)
+    }
+
+    fn count_or(&self, key: &str, default: Option<usize>) -> Result<usize> {
+        match self.get(key) {
+            Some(Value::U32(value)) => Ok(*value as usize),
+            None if default.is_some() => default.context("missing count default"),
+            _ => bail!("expected uint32 metadata: inkling2_loop.{key}"),
+        }
+    }
+
+    fn counts(&self, key: &str, layers: usize, default: Option<usize>) -> Result<Vec<usize>> {
+        match self.get(key) {
+            Some(Value::List(kind @ (4 | 5), count, bytes)) if *count == layers => {
+                let mut reader = Reader(bytes);
+                (0..layers)
+                    .map(|_| {
+                        let value = reader.u32()?;
+                        ensure!(
+                            *kind == 4 || value <= i32::MAX as u32,
+                            "negative dimension: inkling2_loop.{key}"
+                        );
+                        Ok(value as usize)
+                    })
+                    .collect()
+            }
+            _ => Ok(vec![self.count_or(key, default)?; layers]),
+        }
+    }
+
+    fn flag(&self, key: &str) -> Result<bool> {
+        match self.get(key) {
+            None => Ok(false),
+            Some(Value::Bool(value)) => Ok(*value),
+            _ => bail!("expected bool metadata: inkling2_loop.{key}"),
+        }
+    }
+
+    fn float(&self, key: &str, default: Option<f32>, positive: bool) -> Result<f32> {
+        let value = match self.get(key) {
+            Some(Value::F32(value)) => *value,
+            None if default.is_some() => default.context("missing float default")?,
+            _ => bail!("expected float32 metadata: inkling2_loop.{key}"),
+        };
+        ensure!(
+            value.is_finite() && if positive { value > 0.0 } else { value >= 0.0 },
+            "invalid inkling2_loop.{key}: {value}"
+        );
+        Ok(value)
+    }
+}
+
+impl Model {
+    /// Load an immutable GGUF file. Do not modify or truncate it while the model is in use.
+    pub fn load(path: impl AsRef<Path>) -> Result<Self> {
+        let map = gguf::map(path.as_ref())?;
+        let gguf = Gguf::parse(&map)?;
+        let metadata = Metadata(&gguf);
+        let config = Config {
+            width: metadata.count("embedding_length")?,
+            context: metadata.count("context_length")?,
+            vocab: metadata.count("vocab_size_unpadded")?,
+            block: metadata.count("attn_res.block_size")?,
+            window: metadata.count("attention.sliding_window")?,
+            kernel: metadata.count("shortconv.l_cache")?,
+            rel_width: metadata.count("attention.relative_length")?,
+            rel_extent: metadata.count("attention.relative_extent")?,
+            log_floor: metadata.count("attention.log_scale_floor")? as f32,
+            log_alpha: metadata.float("attention.log_scale_alpha", None, false)?,
+            epsilon: metadata.float("attention.layer_norm_rms_epsilon", None, true)?,
+            qk_clip: metadata.float("attention.qk_clip", None, true)?,
+            rel_clip: metadata.float("attention.relative_clip", None, true)?,
+            expert_scale: metadata.float("expert_weights_scale", Some(1.0), false)?,
+            beta: metadata.float("activation.situ_beta", None, true)?,
+            linear_beta: metadata.float("activation.situ_linear_beta", None, true)?,
+            softcap: metadata.float("final_logit_softcapping", Some(0.0), false)?,
+        };
+        let padded = metadata.count("vocab_size")?;
+        ensure!(
+            [
+                config.width,
+                config.context,
+                config.vocab,
+                config.block,
+                config.window,
+                config.rel_width,
+                config.rel_extent
+            ]
+            .into_iter()
+            .all(|value| value > 0)
+                && config.log_floor > 0.0
+                && config.vocab <= padded
+                && (2..=64).contains(&config.kernel)
+                && config.window <= i32::MAX as usize
+                && config.rel_extent <= i32::MAX as usize,
+            "inkling2_loop: invalid dimensions, vocabulary, or convolution size"
+        );
+        ensure!(
+            matches!(gguf.metadata.get("tokenizer.ggml.tokens"), Some(Value::List(8, count, _)) if *count == config.vocab),
+            "tokenizer size must equal the unpadded vocabulary"
+        );
+        let count = metadata.count("block_count")?;
+        let start = metadata.count("loop.start")?;
+        let end = metadata.count("loop.end")?;
+        let passes = metadata.count("loop.count")?;
+        let rank = metadata.count("loop.gate_rank")?;
+        ensure!(
+            start.is_multiple_of(config.block)
+                && end.is_multiple_of(config.block)
+                && rank > 0
+                && passes >= if metadata.flag("loop.varying")? { 1 } else { 2 },
+            "invalid loop core, pass count, or gate rank"
+        );
+        ensure!(
+            metadata.count_or("nextn_predict_layers", Some(0))? == 0,
+            "nextn layers are unsupported"
+        );
+        ensure!(
+            metadata.count_or("expert_shared_count", Some(0))? == 0
+                && metadata.count_or("expert_group_count", Some(1))? <= 1,
+            "shared or grouped experts are unsupported"
+        );
+        let schedule = Schedule::new(start, end, passes, count)?;
+        let sliding = match metadata.get("attention.sliding_window_pattern") {
+            Some(Value::List(7, length, bytes)) if *length == count => {
+                let mut reader = Reader(bytes);
+                (0..count)
+                    .map(|_| reader.boolean())
+                    .collect::<Result<Vec<_>>>()?
+            }
+            _ => bail!("invalid sliding-window pattern"),
+        };
+        let heads = metadata.counts("attention.head_count", count, None)?;
+        let kv_heads = metadata.counts("attention.head_count_kv", count, None)?;
+        let expert_width = metadata.counts("expert_feed_forward_length", count, None)?;
+        let experts = metadata.count("expert_count")?;
+        ensure!(
+            (1..=1024).contains(&experts),
+            "invalid expert count: {experts}"
+        );
+        let experts_used = metadata.counts("expert_used_count", count, None)?;
+        let embedding = gguf.tensor("token_embd.weight", &[config.width, padded])?;
+        let output = gguf.tensor("output.weight", &[config.width, padded])?;
+        let embedding_norm = gguf
+            .tensor("token_embd_norm.weight", &[config.width])?
+            .values(&map)?;
+        let output_norm = gguf
+            .tensor("output_norm.weight", &[config.width])?
+            .values(&map)?;
+        let output_query = gguf
+            .tensor("output_res_query.weight", &[config.width])?
+            .values(&map)?;
+        let mut layers = Vec::with_capacity(count);
+        for (layer, (((sliding, heads), kv_heads), (expert_width, experts_used))) in sliding
+            .into_iter()
+            .zip(heads)
+            .zip(kv_heads)
+            .zip(expert_width.into_iter().zip(experts_used))
+            .enumerate()
+        {
+            ensure!(
+                heads > 0
+                    && kv_heads > 0
+                    && heads.is_multiple_of(kv_heads)
+                    && expert_width > 0
+                    && experts_used > 0
+                    && experts_used <= experts,
+                "layer {layer}: invalid attention or expert dimensions"
+            );
+            let key_width =
+                metadata.count_or("attention.key_length", Some(config.width / heads))?;
+            let value_width =
+                metadata.count_or("attention.value_length", Some(config.width / heads))?;
+            let (head_width, value_width) = if sliding {
+                (
+                    metadata.count_or("attention.key_length_swa", Some(key_width))?,
+                    metadata.count_or("attention.value_length_swa", Some(value_width))?,
+                )
+            } else {
+                (key_width, value_width)
+            };
+            ensure!(
+                head_width > 0 && head_width == value_width,
+                "layer {layer}: invalid head widths"
+            );
+            let query_width = heads
+                .checked_mul(head_width)
+                .context("attention width overflow")?;
+            let kv_width = kv_heads * head_width;
+            let history =
+                (kv_width as u128 + config.width as u128) * 2 * (config.kernel - 1) as u128;
+            ensure!(
+                history <= u32::MAX as u128,
+                "layer {layer}: convolution state is too large"
+            );
+            let weight = |name: &str, shape: &[usize]| {
+                gguf.tensor(&format!("blk.{layer}.{name}.weight"), shape)
+            };
+            let small = |name, shape: &[usize]| weight(name, shape)?.values(&map);
+            let width = config.width;
+            let extent = if sliding {
+                config.window
+            } else {
+                config.rel_extent
+            };
+            let (attention_norm, dynamic) = if sliding {
+                let norm = small("attn_norm", &[width])?;
+                ([norm.clone(), norm.clone(), norm], None)
+            } else {
+                (
+                    [
+                        small("attn_q_inp_norm", &[width])?,
+                        small("attn_k_inp_norm", &[width])?,
+                        small("attn_v_inp_norm", &[width])?,
+                    ],
+                    Some([
+                        weight("attn_k_conv_proj", &[width, config.kernel * kv_heads])?,
+                        weight("attn_v_conv_proj", &[width, config.kernel * kv_heads])?,
+                    ]),
+                )
+            };
+            let loop_weights = if (start..end).contains(&layer) {
+                let controller = |stream| -> Result<_> {
+                    Ok((
+                        weight(&format!("loop_{stream}_ctrl_down"), &[2 * width, rank])?,
+                        weight(&format!("loop_{stream}_ctrl_gain"), &[rank, width])?,
+                        weight(&format!("loop_{stream}_ctrl_forget"), &[rank, width])?,
+                    ))
+                };
+                Some(LoopWeights {
+                    queries: weight("loop_msg_query", &[width, 4])?,
+                    controllers: [
+                        controller("q")?,
+                        controller("k")?,
+                        controller("v")?,
+                        controller("ffn")?,
+                    ],
+                })
+            } else {
+                None
+            };
+            let bias_name = format!("blk.{layer}.exp_probs_b.bias");
+            layers.push(Layer {
+                sliding,
+                heads,
+                kv_heads,
+                head_width,
+                expert_width,
+                experts_used,
+                attention_norm,
+                dynamic,
+                loop_weights,
+                q: weight("attn_q", &[width, query_width])?,
+                k: weight("attn_k", &[width, kv_width])?,
+                v: weight("attn_v", &[width, kv_width])?,
+                attention_out: weight("attn_output", &[query_width, width])?,
+                gate: weight("attn_gate", &[width, query_width])?,
+                sink: weight("attn_sink_proj", &[width, heads])?,
+                relative: weight(
+                    "attn_rel",
+                    &[
+                        width,
+                        config
+                            .rel_width
+                            .checked_mul(heads)
+                            .context("relative width overflow")?,
+                    ],
+                )?,
+                relative_bias: small("attn_rel_bias", &[config.rel_width, extent])?,
+                q_scale: small("attn_q_clip", &[head_width, heads])?,
+                relative_scale: small("attn_rel_clip", &[config.rel_width, heads])?,
+                conv: [
+                    small("attn_k_conv", &[config.kernel, kv_width])?,
+                    small("attn_v_conv", &[config.kernel, kv_width])?,
+                    small("attn_post_conv", &[config.kernel, width])?,
+                    small("ffn_post_conv", &[config.kernel, width])?,
+                ],
+                attention_query: (layer > 0)
+                    .then(|| weight("attn_res_query", &[width, if sliding { 1 } else { 3 }]))
+                    .transpose()?,
+                mlp_query: small("ffn_res_query", &[width])?,
+                mlp_norm: small("ffn_norm", &[width])?,
+                router: weight("ffn_gate_inp", &[width, experts])?,
+                router_bias: gguf
+                    .tensors
+                    .contains_key(bias_name.as_str())
+                    .then(|| gguf.tensor(&bias_name, &[experts])?.values(&map))
+                    .transpose()?,
+                gate_up: weight("ffn_gate_up_exps", &[width, 2 * expert_width, experts])?,
+                down: weight("ffn_down_exps", &[expert_width, width, experts])?,
+            });
+        }
+        Ok(Self {
+            map,
+            config,
+            schedule,
+            layers,
+            embedding,
+            embedding_norm,
+            output,
+            output_norm,
+            output_query,
+        })
+    }
+
+    pub fn schedule(&self) -> &Schedule {
+        &self.schedule
+    }
+
+    pub fn state(&self) -> State<'_> {
+        State::new(self)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn layer_counts_accept_nonnegative_i32_arrays() {
+        let bytes = [24i32, 8, -1].map(i32::to_le_bytes).concat();
+        let gguf = Gguf {
+            metadata: [
+                ("inkling2_loop.heads", Value::List(5, 2, &bytes[..8])),
+                ("inkling2_loop.invalid", Value::List(5, 3, &bytes)),
+            ]
+            .into(),
+            tensors: Default::default(),
+        };
+        let metadata = Metadata(&gguf);
+        assert_eq!(metadata.counts("heads", 2, None).unwrap(), [24, 8]);
+        assert!(metadata.counts("heads", 3, None).is_err());
+        assert!(metadata.counts("invalid", 3, None).is_err());
+    }
+}
