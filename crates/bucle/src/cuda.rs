@@ -29,6 +29,17 @@ const MIX_EPSILON: f32 = 1e-6;
 type Vector = CudaSlice<f32>;
 type Hidden = Arc<Vector>;
 
+/// The sources of one AttnRes mix: `blocks` completed block outputs stored oldest first
+/// in `stack` (read newest first), then the current block's partial sum, if any. The
+/// forward pass keeps one stack and writes each block into it once, instead of
+/// re-packing every earlier block for every mix.
+#[derive(Clone, Copy)]
+struct Sources<'a> {
+    stack: &'a Vector,
+    blocks: usize,
+    partial: Option<&'a Vector>,
+}
+
 fn grid(x: u32, y: u32, shared_mem_bytes: u32) -> LaunchConfig {
     LaunchConfig {
         grid_dim: (x, y, 1),
@@ -728,33 +739,34 @@ impl Device {
         Ok(out)
     }
 
-    fn sources(&self, blocks: &[Hidden], partial: Option<&Vector>, len: usize) -> Result<Vector> {
-        let count = blocks.len() + usize::from(partial.is_some());
-        let mut packed = self.buffer(len * count)?;
-        for (index, source) in blocks
-            .iter()
-            .rev()
-            .map(Arc::as_ref)
-            .chain(partial)
-            .enumerate()
-        {
+    /// Packs `blocks` oldest first, the layout `Sources` reads newest first.
+    fn pack(&self, blocks: &[Hidden], len: usize) -> Result<Vector> {
+        let mut packed = self.buffer(len * blocks.len().max(1))?;
+        for (index, block) in blocks.iter().enumerate() {
             let mut view = packed
                 .try_slice_mut(index * len..(index + 1) * len)
                 .context("invalid mix source")?;
-            self.stream.memcpy_dtod(source, &mut view)?;
+            self.stream.memcpy_dtod(block.as_ref(), &mut view)?;
         }
         Ok(packed)
     }
 
     fn mix(
         &self,
-        packed: &Vector,
+        sources: Sources<'_>,
         query: (&Vector, usize),
         width: u32,
         batch: u32,
     ) -> Result<Vector> {
         let len = width as usize * batch as usize;
-        let count = (packed.len() / len) as u32;
+        let blocks = sources.blocks as u32;
+        let count = blocks + u32::from(sources.partial.is_some());
+        ensure!(
+            sources.stack.len() >= sources.blocks * len,
+            "mix block stack is too small"
+        );
+        // Without a partial sum the kernels never read it; any live buffer will do.
+        let partial = sources.partial.unwrap_or(sources.stack);
         let start = query.1 * width as usize;
         let query = query
             .0
@@ -769,11 +781,13 @@ impl Device {
                 block_dim: (MIX_THREADS, 1, 1),
                 shared_mem_bytes: 0,
             },
-            packed,
+            sources.stack,
+            partial,
             &query,
             &mut scores,
             &width,
             &batch,
+            &blocks,
             &count
         );
         let mut out = self.buffer(len)?;
@@ -785,11 +799,13 @@ impl Device {
                 block_dim: (THREADS, 1, 1),
                 shared_mem_bytes: 2 * count * 4,
             },
-            packed,
+            sources.stack,
+            partial,
             &scores,
             &mut out,
             &width,
             &batch,
+            &blocks,
             &count
         );
         Ok(out)
@@ -1099,8 +1115,10 @@ impl<'a> CudaState<'a> {
         )?);
         timing.dense += Timing::seconds(&initial, &timing.event(device)?)?;
         let mut blocks = Vec::new();
+        let mut stack = device.buffer(len * (model.schedule.visits().len() + 1))?;
         let mut prelude: Option<(Hidden, usize)> = None;
         let mut bank = Vec::new();
+        let mut bank_stack = None;
         let mut trace = trace.then(|| vec![Vec::new(); batch]);
         let mut recorded = self
             .recorded_routes
@@ -1127,6 +1145,8 @@ impl<'a> CudaState<'a> {
                     let (prelude, count) = prelude.as_ref().context("missing prelude")?;
                     bank = blocks.drain(*count..).skip(1).collect();
                     bank.push(std::mem::replace(&mut cur, prelude.clone()));
+                    // The bank is fixed for the whole pass, so pack it once.
+                    bank_stack = Some(device.pack(&bank, len)?);
                 }
             }
             let messages = if visit.pass > 0 {
@@ -1134,11 +1154,13 @@ impl<'a> CudaState<'a> {
                     .messages
                     .as_ref()
                     .map(|(queries, controllers)| {
-                        Ok::<_, anyhow::Error>((
-                            device.sources(&bank, None, len)?,
-                            queries,
-                            controllers,
-                        ))
+                        let stack = bank_stack.as_ref().context("missing message bank")?;
+                        let sources = Sources {
+                            stack,
+                            blocks: bank.len(),
+                            partial: None,
+                        };
+                        Ok::<_, anyhow::Error>((sources, queries, controllers))
                     })
                     .transpose()?
             } else {
@@ -1148,7 +1170,7 @@ impl<'a> CudaState<'a> {
                 let Some((sources, queries, controllers)) = &messages else {
                     return Ok(None);
                 };
-                let message = device.mix(sources, (queries, stream), width, chunk.batch)?;
+                let message = device.mix(*sources, (queries, stream), width, chunk.batch)?;
                 let controller = controllers.get(stream).context("missing controller")?;
                 Ok(Some(device.control(
                     input,
@@ -1157,21 +1179,21 @@ impl<'a> CudaState<'a> {
                     chunk.batch,
                 )?))
             };
-            let attn_sources = weights
-                .attention_query
-                .as_ref()
-                .map(|_| device.sources(&blocks, Some(&cur), len))
-                .transpose()?;
+            let attn_sources = weights.attention_query.as_ref().map(|_| Sources {
+                stack: &stack,
+                blocks: blocks.len(),
+                partial: Some(&cur),
+            });
             let shared = match (&weights.attention_query, &attn_sources) {
                 (Some(query), Some(sources)) if layer.sliding => {
-                    Arc::new(device.mix(sources, (query, 0), width, chunk.batch)?)
+                    Arc::new(device.mix(*sources, (query, 0), width, chunk.batch)?)
                 }
                 _ => cur.clone(),
             };
             let input = |stream: usize, norm: &Vector| -> Result<Vector> {
                 let base = match (&weights.attention_query, &attn_sources) {
                     (Some(query), Some(sources)) if !layer.sliding => {
-                        Arc::new(device.mix(sources, (query, stream), width, chunk.batch)?)
+                        Arc::new(device.mix(*sources, (query, stream), width, chunk.batch)?)
                     }
                     _ => shared.clone(),
                 };
@@ -1316,12 +1338,21 @@ impl<'a> CudaState<'a> {
                 kernel,
             )?;
             if visit.layer.is_multiple_of(config.block) {
+                let index = blocks.len();
+                let mut view = stack
+                    .try_slice_mut(index * len..(index + 1) * len)
+                    .context("mix block stack is too small")?;
+                device.stream.memcpy_dtod(cur.as_ref(), &mut view)?;
                 blocks.push(std::mem::replace(&mut cur, Arc::new(attention)));
             } else {
                 cur = Arc::new(device.pointwise(&cur, &attention, false)?);
             }
-            let packed = device.sources(&blocks, Some(&cur), len)?;
-            let mlp = device.mix(&packed, (&weights.mlp_query, 0), width, chunk.batch)?;
+            let sources = Sources {
+                stack: &stack,
+                blocks: blocks.len(),
+                partial: Some(&cur),
+            };
+            let mlp = device.mix(sources, (&weights.mlp_query, 0), width, chunk.batch)?;
             let controlled = control(&mlp, 3)?;
             let mlp = device.norm(
                 controlled.as_ref().unwrap_or(&mlp),
@@ -1515,8 +1546,12 @@ impl<'a> CudaState<'a> {
             output.trace.extend(trace);
         } else {
             let start = timing.event(device)?;
-            let sources = device.sources(&blocks, Some(&cur), len)?;
-            let hidden = device.mix(&sources, (&self.output_query, 0), width, chunk.batch)?;
+            let sources = Sources {
+                stack: &stack,
+                blocks: blocks.len(),
+                partial: Some(&cur),
+            };
+            let hidden = device.mix(sources, (&self.output_query, 0), width, chunk.batch)?;
             let hidden = device.norm(
                 &hidden,
                 Some(&self.output_norm),
@@ -1974,12 +2009,13 @@ mod tests {
             })
             .collect();
         near(&device.stream.clone_dtoh(&clipped)?, &expected);
-        let packed = device.sources(
-            std::slice::from_ref(&message_gpu),
-            Some(&dest_gpu),
-            dest.len(),
-        )?;
-        let mix = device.mix(&packed, (&weight_gpu, 0), shape.0, shape.1)?;
+        let packed = device.pack(std::slice::from_ref(&message_gpu), dest.len())?;
+        let sources = Sources {
+            stack: &packed,
+            blocks: 1,
+            partial: Some(&dest_gpu),
+        };
+        let mix = device.mix(sources, (&weight_gpu, 0), shape.0, shape.1)?;
         let expected: Vec<_> = dest
             .chunks_exact(width)
             .zip(message.chunks_exact(width))

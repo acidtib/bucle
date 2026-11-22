@@ -356,12 +356,21 @@ extern "C" __global__ void normalize(const float *input, const float *weight, fl
 // source's RMS factor and its score against the query. mix_blend: column blocks take
 // the softmax over sources and the weighted sum. Each value is computed exactly as in
 // the former single-block kernel, in the same order, so results are unchanged.
-extern "C" __global__ void mix_scores(const float *sources, const float *query, float *scores,
-                                      uint width, uint batch, uint count) {
+// Mix source `source` of `token`: completed blocks are stored oldest first in `stack` and
+// read newest first; the last source is the current block's partial sum.
+__device__ const float *mix_source(const float *stack, const float *partial, uint blocks,
+                                   uint source, uint batch, uint token, uint width) {
+    return source < blocks ? stack + (size_t(blocks - 1 - source) * batch + token) * width
+                           : partial + size_t(token) * width;
+}
+
+extern "C" __global__ void mix_scores(const float *stack, const float *partial,
+                                      const float *query, float *scores, uint width,
+                                      uint batch, uint blocks, uint count) {
     __shared__ float reduce[32];
     const uint token = blockIdx.x;
     const uint source = blockIdx.y;
-    const float *values = sources + (size_t(source) * batch + token) * width;
+    const float *values = mix_source(stack, partial, blocks, source, batch, token, width);
     float squares = 0;
     for (uint i = threadIdx.x; i < width; i += blockDim.x)
         squares += values[i] * values[i];
@@ -376,8 +385,9 @@ extern "C" __global__ void mix_scores(const float *sources, const float *query, 
     }
 }
 
-extern "C" __global__ void mix_blend(const float *sources, const float *scores, float *out,
-                                     uint width, uint batch, uint count) {
+extern "C" __global__ void mix_blend(const float *stack, const float *partial,
+                                     const float *scores, float *out, uint width, uint batch,
+                                     uint blocks, uint count) {
     extern __shared__ float storage[];
     float *factors = storage;
     float *weights = factors + count;
@@ -402,7 +412,7 @@ extern "C" __global__ void mix_blend(const float *sources, const float *scores, 
     if (i < width) {
         float result = 0;
         for (uint source = 0; source < count; ++source) {
-            const float x = sources[(size_t(source) * batch + token) * width + i];
+            const float x = mix_source(stack, partial, blocks, source, batch, token, width)[i];
             result += weights[source] * (x * factors[source]);
         }
         out[size_t(token) * width + i] = result;
