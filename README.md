@@ -38,8 +38,9 @@ on GPU 1, tokens per second (`docs/milestone-4-report.md`):
 
 | Workload | Bucle, native experts | Bucle, Q8_0 | llama.cpp best, Q8_0 |
 |---|---:|---:|---:|
-| Chat decode | 17.99 | 13.91 | 8.63 |
-| Prose prefill (2,000 tokens) | 61.77 | 50.40 | 41.14 |
+| Chat decode | 19.12 | 13.91 | 8.63 |
+| Prose prefill (2,000 tokens) | 61.33 | 50.40 | 41.14 |
+| Decode after 2,000 tokens | 17.01 | 11.94 | 7.46 |
 
 On one card, native decode is 14.25 tokens/s.
 
