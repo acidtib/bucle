@@ -1,4 +1,4 @@
-use std::{collections::HashMap, sync::Arc};
+use std::{collections::HashMap, ops::Range, sync::Arc};
 
 use anyhow::{Context, Result, ensure};
 use cudarc::driver::{
@@ -33,9 +33,11 @@ pub(super) struct Admission {
 }
 
 struct Policy {
-    /// Layers whose experts fit the uniform slot size. With native experts, slots match
-    /// the NVFP4 layers and the larger MXFP8 layers stay on the CPU.
-    cacheable: Vec<bool>,
+    /// Slot class of each physical layer, or `None` when the layer is not cached. Each
+    /// class owns a contiguous range of slots sized for one expert format (native
+    /// checkpoints mix NVFP4 and MXFP8 layers), and evicts only within that range.
+    classes: Vec<Option<usize>>,
+    ranges: Vec<Range<usize>>,
     resident: Vec<Option<Resident>>,
     lookup: HashMap<Key, usize>,
     frequency: Vec<Vec<usize>>,
@@ -54,11 +56,13 @@ pub(super) struct CacheStats {
 impl Policy {
     fn new(
         experts_per_layer: impl IntoIterator<Item = usize>,
-        cacheable: Vec<bool>,
-        slots: usize,
+        classes: Vec<Option<usize>>,
+        ranges: Vec<Range<usize>>,
     ) -> Self {
+        let slots = ranges.iter().map(|range| range.end).max().unwrap_or(0);
         Self {
-            cacheable,
+            classes,
+            ranges,
             resident: (0..slots).map(|_| None).collect(),
             lookup: HashMap::with_capacity(slots),
             frequency: experts_per_layer
@@ -77,12 +81,13 @@ impl Policy {
         groups: &mut [Group],
     ) -> Result<Option<Admission>> {
         self.visit += 1;
-        if !self.cacheable.get(layer).copied().unwrap_or(false) {
+        let Some(class) = self.classes.get(layer).copied().flatten() else {
             for group in groups {
                 group.cache_slot = None;
             }
             return Ok(None);
-        }
+        };
+        let range = self.ranges.get(class).context("cache slot class")?.clone();
         let epoch = position / AGE_INTERVAL;
         if epoch != self.epoch {
             let shift = epoch - self.epoch;
@@ -113,14 +118,18 @@ impl Policy {
             return Ok(None);
         };
         let key = (layer, expert);
-        if self.lookup.len() < self.resident.len() {
+        let residents = self
+            .resident
+            .get(range.clone())
+            .context("cache slot range")?;
+        if let Some(empty) = residents.iter().position(Option::is_none) {
             return Ok(Some(Admission {
-                slot: self.lookup.len(),
+                slot: range.start + empty,
                 key,
             }));
         }
         let mut victim = None::<((usize, usize), usize)>;
-        for (slot, resident) in self.resident.iter().enumerate() {
+        for (slot, resident) in range.zip(residents) {
             let resident = resident.as_ref().context("empty cache slot")?;
             if resident.last_visit == self.visit {
                 continue;
@@ -212,54 +221,95 @@ impl ExpertCache {
             scratch =
                 scratch.max(model.config.width * layer.experts_used * BATCH * size_of::<f32>());
         }
-        // Uniform slots sized for the smallest expert format; layers with larger experts
-        // are not cached.
-        let (gate_bytes, down_bytes) =
-            sizes.iter().copied().min().context("model has no layers")?;
-        let cacheable: Vec<bool> = sizes
+
+        // One slot class per expert size. The budget is split in proportion to each
+        // class's total expert bytes, so every cached layer keeps about the same
+        // fraction of its experts resident whatever its format.
+        let mut formats: Vec<(usize, usize)> = sizes.clone();
+        formats.sort_unstable();
+        formats.dedup();
+        let demand: Vec<usize> = formats
             .iter()
-            .map(|&size| size == (gate_bytes, down_bytes))
+            .map(|format| {
+                sizes
+                    .iter()
+                    .zip(&experts_per_layer)
+                    .filter(|(size, _)| *size == format)
+                    .map(|(&(gate, down), &count)| (gate + down) * count)
+                    .sum()
+            })
             .collect();
-        let slot_bytes = gate_bytes + down_bytes;
-        let cacheable_experts: usize = experts_per_layer
-            .iter()
-            .zip(&cacheable)
-            .filter_map(|(&count, &cacheable)| cacheable.then_some(count))
-            .sum();
-        let count = (budget / slot_bytes).min(cacheable_experts);
+        let total_demand: usize = demand.iter().sum();
+        ensure!(total_demand > 0, "model has no expert weights");
+        let mut ranges = Vec::new();
+        let mut class_formats = Vec::new();
+        let mut class_of_format = vec![None; formats.len()];
+        let mut start = 0;
+        for (index, (&(gate, down), &demand)) in formats.iter().zip(&demand).enumerate() {
+            let share = (budget as u128 * demand as u128 / total_demand as u128) as usize;
+            let count = (share / (gate + down)).min(demand / (gate + down));
+            if count == 0 {
+                continue;
+            }
+            class_of_format[index] = Some(ranges.len());
+            ranges.push(start..start + count);
+            class_formats.push((gate, down));
+            start += count;
+        }
         ensure!(
-            count > 0,
-            "expert cache budget is too small for one expert ({slot_bytes} bytes)"
+            !ranges.is_empty(),
+            "expert cache budget is too small for one expert of each format"
         );
+        let classes = sizes
+            .iter()
+            .map(|size| {
+                formats
+                    .iter()
+                    .position(|format| format == size)
+                    .and_then(|index| class_of_format.get(index).copied().flatten())
+            })
+            .collect();
+        let cache_bytes: usize = ranges
+            .iter()
+            .zip(&class_formats)
+            .map(|(range, (gate, down))| range.len() * (gate + down))
+            .sum();
         let (free, _) = device.stream.context().mem_get_info()?;
         let reserve = 256 * MIB + scratch;
         ensure!(
-            count * slot_bytes <= free.saturating_sub(reserve),
-            "expert cache needs {} MiB for {count} slots, with {} MiB available after reserving CUDA scratch and desktop headroom",
-            (count * slot_bytes).div_ceil(MIB),
+            cache_bytes <= free.saturating_sub(reserve),
+            "expert cache needs {} MiB for {start} slots, with {} MiB available after reserving CUDA scratch and desktop headroom",
+            cache_bytes.div_ceil(MIB),
             free.saturating_sub(reserve) / MIB
         );
-        let slots = (0..count)
-            .map(|_| {
-                Ok(Slot {
+        let mut slots = Vec::with_capacity(start);
+        for (range, &(gate_bytes, down_bytes)) in ranges.iter().zip(&class_formats) {
+            for _ in range.clone() {
+                slots.push(Slot {
                     gate_up: Matrix {
-                        data: device.buffer(gate_bytes)?,
+                        data: device
+                            .buffer(gate_bytes)
+                            .context("could not allocate requested CUDA expert cache")?,
                         kind: KIND_Q8_REPACKED,
                         width: 0,
                         rows: 0,
                     },
                     down: Matrix {
-                        data: device.buffer(down_bytes)?,
+                        data: device
+                            .buffer(down_bytes)
+                            .context("could not allocate requested CUDA expert cache")?,
                         kind: KIND_Q8_REPACKED,
                         width: 0,
                         rows: 0,
                     },
                     ready: None,
                     released: None,
-                })
-            })
-            .collect::<Result<Vec<_>>>()
-            .context("could not allocate requested CUDA expert cache")?;
+                });
+            }
+        }
+        let (gate_bytes, down_bytes) = class_formats
+            .iter()
+            .fold((0, 0), |(gate, down), &(g, d)| (gate.max(g), down.max(d)));
         let staging = (0..STAGING_BUFFERS)
             .map(|_| {
                 Ok(Staging {
@@ -270,7 +320,7 @@ impl ExpertCache {
             })
             .collect::<Result<_>>()?;
         Ok(Self {
-            policy: Policy::new(experts_per_layer, cacheable, count),
+            policy: Policy::new(experts_per_layer, classes, ranges),
             slots,
             staging,
             next_staging: 0,
@@ -440,10 +490,26 @@ impl ExpertCache {
         if let Some(released) = &slot.released {
             self.stream.wait(released)?;
         }
+        // Staging is sized for the largest format, so copy only this expert's bytes.
+        // The slices still point into pinned memory, so the copies stay asynchronous;
+        // `staging.uploaded` orders the next rewrite after them.
+        let gate_source = staging
+            .gate_up
+            .as_slice()?
+            .get(..gate_up.len())
+            .context("gate/up staging size")?;
+        let down_source = staging
+            .down
+            .as_slice()?
+            .get(..down.len())
+            .context("down staging size")?;
+        ensure!(
+            slot.gate_up.data.len() == gate_up.len() && slot.down.data.len() == down.len(),
+            "expert size does not match its cache slot class"
+        );
         self.stream
-            .memcpy_htod(&staging.gate_up, &mut slot.gate_up.data)?;
-        self.stream
-            .memcpy_htod(&staging.down, &mut slot.down.data)?;
+            .memcpy_htod(gate_source, &mut slot.gate_up.data)?;
+        self.stream.memcpy_htod(down_source, &mut slot.down.data)?;
         slot.ready = Some(self.stream.record_event(None)?);
         staging.uploaded = Some(
             self.stream
@@ -456,7 +522,7 @@ impl ExpertCache {
         slot.down.width = layer.expert_width as u32;
         slot.down.rows = model.config.width as u32;
         self.stats.uploads += 1;
-        self.stats.upload_bytes += staging.gate_up.len() + staging.down.len();
+        self.stats.upload_bytes += gate_up.len() + down.len();
         self.policy.install(admission)
     }
 }
@@ -506,7 +572,11 @@ mod tests {
 
     #[test]
     fn admission_uses_physical_layer_frequency_and_pins_current_hits() -> Result<()> {
-        let mut policy = Policy::new([3, 3], vec![true, true], 1);
+        let mut policy = Policy::new(
+            [3, 3],
+            vec![Some(0), Some(0)],
+            std::iter::once(0..1).collect(),
+        );
         let mut group = [Group {
             expert: 0,
             routes: 0..1,
@@ -526,6 +596,37 @@ mod tests {
         group[0].routes = 0..1;
         assert!(policy.plan(0, 1, &mut group)?.is_none());
         assert_eq!(group[0].cache_slot, None);
+        Ok(())
+    }
+
+    #[test]
+    fn slot_classes_admit_and_evict_only_their_own_slots() -> Result<()> {
+        // Layer 0 uses class 0 (slots 0-1), layer 1 class 1 (slot 2), layer 2 is uncached.
+        let mut policy = Policy::new([4, 4, 4], vec![Some(0), Some(1), None], vec![0..2, 2..3]);
+        let group = |expert, routes| {
+            [Group {
+                expert,
+                routes,
+                cache_slot: None,
+            }]
+        };
+        for (layer, expert, slot) in [(0, 0, 0), (1, 0, 2), (0, 1, 1)] {
+            let mut groups = group(expert, 0..1);
+            let admission = policy.plan(layer, 0, &mut groups)?.context("fill")?;
+            assert_eq!(admission.slot, slot);
+            policy.install(admission)?;
+        }
+        // Class 1 is full: a hotter layer 1 expert evicts slot 2, never a class 0 slot.
+        let mut groups = group(1, 0..3);
+        let admission = policy.plan(1, 0, &mut groups)?.context("eviction")?;
+        assert_eq!(admission.slot, 2);
+        policy.install(admission)?;
+        let mut groups = group(0, 0..1);
+        policy.plan(0, 0, &mut groups)?;
+        assert_eq!(groups[0].cache_slot, Some(0));
+        let mut groups = group(0, 0..4);
+        assert!(policy.plan(2, 0, &mut groups)?.is_none());
+        assert_eq!(groups[0].cache_slot, None);
         Ok(())
     }
 
@@ -595,7 +696,7 @@ mod tests {
             down.range().start + cached * 34 * width,
         )?;
         let mut cache = ExpertCache {
-            policy: Policy::new([top], vec![true], 1),
+            policy: Policy::new([top], vec![Some(0)], std::iter::once(0..1).collect()),
             slots: vec![Slot {
                 gate_up: device.matrix(&bytes, gate_gpu)?,
                 down: device.matrix(&bytes, down_gpu)?,

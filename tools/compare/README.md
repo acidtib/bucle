@@ -261,5 +261,5 @@ The CPU oracle decodes each native weight exactly as the reference converter doe
 and then takes the same sequential FP32 dot as for F32 rows. The AVX2 and CUDA
 paths apply block scales after each block dot and the NVFP4 expert factor once
 per row, which rounds differently but within the usual tolerance. The GPU expert
-cache sizes its slots for NVFP4 experts and keeps the larger MXFP8 layers on the
-CPU.
+cache keeps one slot class per expert format (NVFP4 and MXFP8) and splits its
+budget between them by each format's share of expert bytes.
