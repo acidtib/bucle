@@ -335,33 +335,38 @@ impl<'a> ExpertRows<'a> {
     pub fn dot(&self, row: &[u8], inputs: &[&[f32]], output: &mut [f32]) {
         #[cfg(target_arch = "x86_64")]
         if self.avx2 {
-            macro_rules! tile {
-                ($width:literal) => {
-                    if let Ok(inputs) = <&[&[f32]; $width]>::try_from(inputs) {
-                        // SAFETY: The CPU features were detected and the expert's
-                        // activations and rows have matching block-aligned widths.
-                        let result = unsafe {
-                            match self.tensor.kind {
-                                Kind::Nv4 => nv4_tile(row, inputs),
-                                Kind::Mx8 => mx8_tile(row, inputs),
-                                _ => q8_tile(row, inputs),
+            // Tiles hold at most eight tokens (registers); wider groups run in tiles of
+            // eight. Each token's sum does not depend on the tile width.
+            for (inputs, output) in inputs.chunks(8).zip(output.chunks_mut(8)) {
+                macro_rules! tile {
+                    ($width:literal) => {
+                        if let Ok(inputs) = <&[&[f32]; $width]>::try_from(inputs) {
+                            // SAFETY: The CPU features were detected and the expert's
+                            // activations and rows have matching block-aligned widths.
+                            let result = unsafe {
+                                match self.tensor.kind {
+                                    Kind::Nv4 => nv4_tile(row, inputs),
+                                    Kind::Mx8 => mx8_tile(row, inputs),
+                                    _ => q8_tile(row, inputs),
+                                }
+                            };
+                            for (dest, value) in output.iter_mut().zip(result) {
+                                *dest = value;
                             }
-                        };
-                        for (dest, value) in output.iter_mut().zip(result) {
-                            *dest = value;
+                            continue;
                         }
-                        return;
-                    }
-                };
+                    };
+                }
+                tile!(1);
+                tile!(2);
+                tile!(3);
+                tile!(4);
+                tile!(5);
+                tile!(6);
+                tile!(7);
+                tile!(8);
             }
-            tile!(1);
-            tile!(2);
-            tile!(3);
-            tile!(4);
-            tile!(5);
-            tile!(6);
-            tile!(7);
-            tile!(8);
+            return;
         }
         for (dest, input) in output.iter_mut().zip(inputs) {
             *dest = self.tensor.dot_row(row, input);

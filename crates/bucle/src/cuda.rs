@@ -24,7 +24,10 @@ const THREADS: u32 = 128;
 const MIX_THREADS: u32 = 1024;
 /// Unquantized matrices with at most this many rows use one block per row.
 const WIDE_ROWS: u32 = 512;
-const BATCH: usize = 8;
+/// Prefill chunk. Each visit reads every routed expert once per chunk, so wider chunks
+/// cut CPU miss reads; 64 was fastest on two cards (8: 40.0, 32: 46.7, 64: 48.3,
+/// 128: 47.7 Q8_0 prose tokens/s).
+const BATCH: usize = 64;
 const MIX_EPSILON: f32 = 1e-6;
 type Vector = CudaSlice<f32>;
 type Hidden = Arc<Vector>;

@@ -8,7 +8,6 @@ use crate::{forward::situ_value, model::Config, tensor::ExpertRows};
 use super::{BATCH, ExpertTiming};
 
 const ROW_BLOCK: usize = 32;
-type Tile = [f32; BATCH];
 
 pub(super) struct ExpertWeights<'a> {
     pub gate_up: ExpertRows<'a>,
@@ -23,9 +22,13 @@ pub(super) struct ExpertWork {
     pub groups: Vec<Group>,
     ranks: Vec<RouteOutput>,
     cpu_groups: Vec<usize>,
-    activated: Vec<Tile>,
+    /// Values per row in `activated` and `cpu_output`: the widest CPU group of the
+    /// visit. Sizing lanes to the chunk instead made decode (one lane) move 64 times
+    /// the data it uses.
+    lanes: usize,
+    activated: Vec<f32>,
     projected_inputs: Vec<f32>,
-    cpu_output: Vec<Tile>,
+    cpu_output: Vec<f32>,
 }
 
 #[derive(Clone, Copy)]
@@ -112,9 +115,14 @@ impl ExpertWork {
         let hidden_stride = hidden.next_multiple_of(ROW_BLOCK);
         let width_stride = width.next_multiple_of(ROW_BLOCK);
         let count = self.cpu_groups.len();
-        self.activated.resize(count * hidden_stride, [0.0; BATCH]);
-        self.projected_inputs.resize(count * BATCH * hidden, 0.0);
-        self.cpu_output.resize(count * width_stride, [0.0; BATCH]);
+        let mut lanes = 1;
+        for &index in &self.cpu_groups {
+            lanes = lanes.max(self.groups.get(index).context("CPU group")?.routes.len());
+        }
+        self.lanes = lanes;
+        self.activated.resize(count * hidden_stride * lanes, 0.0);
+        self.projected_inputs.resize(count * lanes * hidden, 0.0);
+        self.cpu_output.resize(count * width_stride * lanes, 0.0);
         if count == 0 {
             return Ok(());
         }
@@ -126,7 +134,7 @@ impl ExpertWork {
         let routes = &self.routes;
         let cpu_groups = &self.cpu_groups;
         self.activated
-            .par_chunks_exact_mut(ROW_BLOCK)
+            .par_chunks_exact_mut(ROW_BLOCK * lanes)
             .enumerate()
             .try_for_each(|(job, output)| -> Result<()> {
                 if profile {
@@ -149,7 +157,7 @@ impl ExpertWork {
                 let start = group.expert * 2 * hidden + row;
                 let gates = gate_up.rows(start..start + rows)?;
                 let ups = gate_up.rows(start + hidden..start + hidden + rows)?;
-                for (output, (gate, up)) in output.iter_mut().zip(gates.zip(ups)) {
+                for (output, (gate, up)) in output.chunks_exact_mut(lanes).zip(gates.zip(ups)) {
                     let mut up_values = [0.0; BATCH];
                     gate_up.dot(gate, inputs, output);
                     gate_up.dot(up, inputs, &mut up_values);
@@ -161,12 +169,11 @@ impl ExpertWork {
             })?;
 
         self.projected_inputs
-            .par_chunks_exact_mut(BATCH * hidden)
-            .zip(self.activated.par_chunks_exact(hidden_stride))
+            .par_chunks_exact_mut(lanes * hidden)
+            .zip(self.activated.par_chunks_exact(hidden_stride * lanes))
             .for_each(|(inputs, output)| {
                 for (lane, inputs) in inputs.chunks_exact_mut(hidden).enumerate() {
-                    for (dest, row) in inputs.iter_mut().zip(output) {
-                        // BATCH is also the tile width.
+                    for (dest, row) in inputs.iter_mut().zip(output.chunks_exact(lanes)) {
                         if let Some(&value) = row.get(lane) {
                             *dest = value;
                         }
@@ -176,14 +183,14 @@ impl ExpertWork {
 
         let projected_inputs = &self.projected_inputs;
         self.cpu_output
-            .par_chunks_exact_mut(ROW_BLOCK)
+            .par_chunks_exact_mut(ROW_BLOCK * lanes)
             .enumerate()
             .try_for_each(|(job, output)| -> Result<()> {
                 let row = job * ROW_BLOCK % width_stride;
                 let cpu_index = job * ROW_BLOCK / width_stride;
                 let group_index = cpu_groups.get(cpu_index).context("down job")?;
                 let group = groups.get(*group_index).context("down expert group")?;
-                let input_begin = cpu_index * BATCH * hidden;
+                let input_begin = cpu_index * lanes * hidden;
                 let inputs = projected_inputs
                     .get(input_begin..input_begin + group.routes.len() * hidden)
                     .context("down input rows")?;
@@ -196,7 +203,10 @@ impl ExpertWork {
                     .context("down input tile")?;
                 let rows = ROW_BLOCK.min(width - row);
                 let start = group.expert * width + row;
-                for (output, row) in output.iter_mut().zip(down.rows(start..start + rows)?) {
+                for (output, row) in output
+                    .chunks_exact_mut(lanes)
+                    .zip(down.rows(start..start + rows)?)
+                {
                     down.dot(row, inputs, output);
                 }
                 Ok(())
@@ -227,12 +237,13 @@ impl ExpertWork {
             for (rank, (&source, &scale)) in ranks.iter().zip(scales).enumerate() {
                 match source {
                     RouteOutput::Cpu(group, lane) => {
-                        let start = group * stride;
+                        let lanes = self.lanes;
+                        let start = group * stride * lanes;
                         let values = self
                             .cpu_output
-                            .get(start..start + width)
+                            .get(start..start + width * lanes)
                             .context("expert output")?;
-                        for (dest, value) in dest.iter_mut().zip(values) {
+                        for (dest, value) in dest.iter_mut().zip(values.chunks_exact(lanes)) {
                             *dest += value.get(lane).context("expert output lane")? * scale;
                         }
                     }

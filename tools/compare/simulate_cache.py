@@ -16,7 +16,7 @@ from collections import defaultdict
 
 import numpy as np
 
-BATCH = 8
+BATCH = 64
 AGE_INTERVAL = 128
 TOP = 8
 EXPERTS = 128
@@ -153,7 +153,7 @@ def main():
     parser.add_argument("--prefill", type=int, required=True, help="Prompt tokens in the dump.")
     parser.add_argument("--format", choices=FORMATS, default="native")
     parser.add_argument("--budgets", type=int, nargs="+", default=[4096])
-    parser.add_argument("--admissions", type=int, default=4,
+    parser.add_argument("--admissions", type=int, default=32,
                         help="Experts admitted per multi-token visit (engine: PREFILL_ADMISSIONS).")
     parser.add_argument("--decode-admissions", type=int, default=1,
                         help="Experts admitted per single-token visit (engine: 1).")

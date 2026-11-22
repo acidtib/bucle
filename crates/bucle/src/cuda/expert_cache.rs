@@ -20,11 +20,11 @@ use super::{
 const MIB: usize = 1024 * 1024;
 const AGE_INTERVAL: usize = 128;
 const STAGING_BUFFERS: usize = 2;
-/// Experts admitted per prefill visit. One per visit left a cold cache at 48.7% hits
-/// over a 110-token prompt with 4 GiB; four reach 71.9% (prefill 25.1 to 28.2 tokens/s),
-/// and eight add little. Decode keeps one: more only churns the cache there
+/// Experts admitted per prefill visit, scaled with the 64-token chunk (four per visit
+/// was best at 8-token chunks; at 64, 16 left prose prefill about 10% slower than 32).
+/// Decode keeps one: more only churns the cache there
 /// (`tools/compare/simulate_cache.py` reproduces these counts exactly).
-const PREFILL_ADMISSIONS: usize = 4;
+const PREFILL_ADMISSIONS: usize = 32;
 type Key = (usize, usize);
 
 struct Resident {
