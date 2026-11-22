@@ -332,3 +332,39 @@ extern "C" __global__ void route(const float *logits, const float *bias, const u
         for (uint rank = 0; rank < top; ++rank) weights[base + rank] = weights[base + rank] / sum * scale;
     }
 }
+
+extern "C" __global__ void expert_gather(
+    const float *input, const uint *ranks, float *out,
+    uint offset, uint width, uint top
+) {
+    const uint column = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint lane = blockIdx.y;
+    if (column < width) {
+        const uint token = ranks[offset + lane] / top;
+        out[lane * width + column] = input[size_t(token) * width + column];
+    }
+}
+
+extern "C" __global__ void expert_situ(
+    const float *gate_up, float *out, uint hidden, float beta, float linear_beta
+) {
+    const uint column = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint lane = blockIdx.y;
+    if (column < hidden) {
+        const float gate = gate_up[lane * 2 * hidden + column];
+        const float up = gate_up[lane * 2 * hidden + hidden + column];
+        const float gate_tanh = beta * tanhf(gate / beta);
+        const float up_tanh = linear_beta * tanhf(up / linear_beta);
+        out[lane * hidden + column] = gate_tanh * (1.0f / (1.0f + expf(-gate))) * up_tanh;
+    }
+}
+
+extern "C" __global__ void expert_scatter(
+    const float *input, const uint *ranks, float *out, uint offset, uint width
+) {
+    const uint column = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint lane = blockIdx.y;
+    if (column < width) {
+        out[size_t(ranks[offset + lane]) * width + column] = input[lane * width + column];
+    }
+}

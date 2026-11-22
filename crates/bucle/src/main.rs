@@ -33,6 +33,12 @@ enum Command {
         input: Input,
         #[arg(long, default_value_t = 32)]
         steps: usize,
+        /// Write the IDs supplied to the decode steps, one per line.
+        #[arg(long)]
+        dump_decode_tokens: Option<PathBuf>,
+        /// Replay whitespace-separated token IDs for the decode steps.
+        #[arg(long)]
+        replay_decode_tokens: Option<PathBuf>,
     },
 }
 
@@ -61,6 +67,10 @@ struct Input {
     #[cfg(feature = "cuda")]
     #[arg(long, value_enum, default_value = "cpu")]
     device: Device,
+    /// GPU expert weight budget in MiB. Zero disables the cache.
+    #[cfg(feature = "cuda")]
+    #[arg(long, default_value_t = 0)]
+    expert_cache_mib: usize,
 }
 
 trait Inference {
@@ -70,10 +80,11 @@ trait Inference {
     fn trace(&mut self, ids: &[usize]) -> Result<Vec<Vec<Vec<f32>>>>;
     fn prefill(&mut self, ids: &[usize]) -> Result<Vec<Vec<f32>>>;
     fn decode(&mut self, id: usize) -> Result<Vec<f32>>;
+    fn report_phase(&mut self, phase: &str) -> Result<()>;
 }
 
 macro_rules! inference {
-    ($state:ty) => {
+    ($state:ty, $profile:expr) => {
         impl Inference for $state {
             fn force_routes(&mut self, ids: &[i32]) -> Result<()> {
                 self.force_routes(ids)
@@ -93,13 +104,19 @@ macro_rules! inference {
             fn decode(&mut self, id: usize) -> Result<Vec<f32>> {
                 self.decode(id)
             }
+            fn report_phase(&mut self, phase: &str) -> Result<()> {
+                ($profile)(self, phase)
+            }
         }
     };
 }
 
-inference!(State<'_>);
+inference!(State<'_>, |_: &mut State<'_>, _| Ok(()));
 #[cfg(feature = "cuda")]
-inference!(bucle::cuda::CudaState<'_>);
+inference!(
+    bucle::cuda::CudaState<'_>,
+    bucle::cuda::CudaState::report_phase
+);
 
 fn write_row(output: &mut impl Write, row: &[f32], binary: bool) -> Result<()> {
     if binary {
@@ -138,13 +155,19 @@ fn main() -> Result<()> {
             .checked_add(steps)
             .context("too many tokens")?;
         let benchmark = matches!(command, Command::Bench { .. });
-        let mut state = bucle::cuda::CudaState::new(&model, capacity, benchmark)?;
-        run(&command, input, &mut state)?;
-        if benchmark {
-            state.report()?;
-        }
-        return Ok(());
+        let mut state = bucle::cuda::CudaState::with_expert_cache(
+            &model,
+            capacity,
+            benchmark,
+            input.expert_cache_mib,
+        )?;
+        return run(&command, input, &mut state);
     }
+    #[cfg(feature = "cuda")]
+    ensure!(
+        input.expert_cache_mib == 0,
+        "--expert-cache-mib requires --device cuda"
+    );
     run(&command, input, &mut model.state())
 }
 
@@ -167,7 +190,7 @@ fn run(command: &Command, input: &Input, state: &mut impl Inference) -> Result<(
     if input.dump_routes.is_some() {
         state.record_routes();
     }
-    let mut output = BufWriter::new(io::stdout().lock());
+    let mut output = BufWriter::new(io::stdout());
     if matches!(command, Command::Trace(_)) {
         for token in state.trace(&input.tokens)? {
             for visit in token {
@@ -186,39 +209,82 @@ fn run(command: &Command, input: &Input, state: &mut impl Inference) -> Result<(
         }
         if let Command::Decode { steps, .. } | Command::Bench { steps, .. } = command {
             let mut logits = rows.pop().context("empty prefill")?;
-            let start = std::time::Instant::now();
-            for _ in 0..*steps {
-                ensure!(
-                    logits.iter().all(|value| value.is_finite()),
-                    "non-finite logits"
-                );
-                let (id, _) = logits
-                    .iter()
-                    .enumerate()
-                    .max_by(|(left_id, left), (right_id, right)| {
-                        left.total_cmp(right).then(right_id.cmp(left_id))
-                    })
-                    .context("empty logits")?;
-                logits = state.decode(id)?;
-                if !bench {
-                    write_row(&mut output, &logits, input.binary)?;
-                }
-            }
             if bench {
-                let decode = start.elapsed().as_secs_f64();
                 writeln!(
                     output,
                     "prefill: {:.3} tokens/s ({prefill:.3} s, {} tokens)",
                     input.tokens.len() as f64 / prefill,
                     input.tokens.len()
                 )?;
-                if *steps > 0 {
-                    writeln!(
-                        output,
-                        "decode: {:.3} tokens/s ({decode:.3} s, {steps} tokens)",
-                        *steps as f64 / decode
-                    )?;
+                output.flush()?;
+                state.report_phase("prefill")?;
+            }
+            let replay = if let Command::Bench {
+                replay_decode_tokens: Some(path),
+                ..
+            } = command
+            {
+                let text = std::fs::read_to_string(path).with_context(|| {
+                    format!("could not read decode tokens from {}", path.display())
+                })?;
+                let tokens: Vec<usize> = text
+                    .split_whitespace()
+                    .map(str::parse)
+                    .collect::<std::result::Result<_, _>>()?;
+                ensure!(
+                    tokens.len() == *steps,
+                    "decode token file must have {steps} IDs"
+                );
+                tokens
+            } else {
+                Vec::new()
+            };
+            let mut decoded_ids = Vec::new();
+            let start = std::time::Instant::now();
+            for step in 0..*steps {
+                ensure!(
+                    logits.iter().all(|value| value.is_finite()),
+                    "non-finite logits"
+                );
+                let id = if let Some(&id) = replay.get(step) {
+                    id
+                } else {
+                    logits
+                        .iter()
+                        .enumerate()
+                        .max_by(|(left_id, left), (right_id, right)| {
+                            left.total_cmp(right).then(right_id.cmp(left_id))
+                        })
+                        .context("empty logits")?
+                        .0
+                };
+                decoded_ids.push(id);
+                logits = state.decode(id)?;
+                if !bench {
+                    write_row(&mut output, &logits, input.binary)?;
                 }
+            }
+            if bench && *steps > 0 {
+                let decode = start.elapsed().as_secs_f64();
+                writeln!(
+                    output,
+                    "decode: {:.3} tokens/s ({decode:.3} s, {steps} tokens)",
+                    *steps as f64 / decode
+                )?;
+                output.flush()?;
+                state.report_phase("decode")?;
+            }
+            if let Command::Bench {
+                dump_decode_tokens: Some(path),
+                ..
+            } = command
+            {
+                let ids = decoded_ids
+                    .iter()
+                    .map(usize::to_string)
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                std::fs::write(path, ids + "\n")?;
             }
         }
     }

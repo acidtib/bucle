@@ -1,4 +1,4 @@
-//! Single-stream Pascal backend. Only the routed experts run on the host.
+//! Pascal backend with host experts and an optional device expert cache.
 
 use std::{sync::Arc, time::Instant};
 
@@ -10,11 +10,10 @@ use cudarc::{
     },
     nvrtc::Ptx,
 };
-use rayon::prelude::*;
 
 use crate::{
     Model,
-    forward::{check_route_coverage, situ},
+    forward::check_route_coverage,
     model::Layer,
     state::Routes,
     tensor::{Kind, Tensor},
@@ -39,10 +38,15 @@ macro_rules! launch {
         let mut args = $device.stream.launch_builder(&$device.$kernel);
         $(args.arg($arg);)+
         // SAFETY: Each call matches the CUDA signature and supplies live,
-        // correctly sized buffers on this device's only stream.
+        // correctly sized buffers. Cudarc tracks reads and writes across streams.
         unsafe { args.launch($grid) }.context(stringify!($kernel))?;
     }};
 }
+
+mod expert_cache;
+mod experts;
+use expert_cache::{ExpertCache, HitBuffers};
+use experts::{ExpertWeights, ExpertWork};
 
 macro_rules! kernels {
     ($($name:ident),+ $(,)?) => {
@@ -83,6 +87,9 @@ kernels!(
     gate,
     add,
     route,
+    expert_gather,
+    expert_situ,
+    expert_scatter,
 );
 
 struct Matrix {
@@ -145,18 +152,35 @@ struct ExpertBuffers {
     weights: PinnedHostSlice<f32>,
     output: PinnedHostSlice<f32>,
     device_output: Vector,
+    hits: Option<HitBuffers>,
 }
 
 impl ExpertBuffers {
-    fn new(device: &Device, width: usize, top: usize, batch: usize) -> Result<Self> {
+    fn new(device: &Device, width: usize, top: usize, batch: usize, cache: bool) -> Result<Self> {
         Ok(Self {
             input: device.pinned(width * batch)?,
             chosen: device.pinned(top * batch)?,
             weights: device.pinned(top * batch)?,
             output: device.pinned(width * batch)?,
             device_output: device.buffer(width * batch)?,
+            hits: cache
+                .then(|| HitBuffers::new(device, width, top * batch))
+                .transpose()?,
         })
     }
+}
+
+#[derive(Default)]
+struct ExpertTiming {
+    download: f64,
+    download_wait: f64,
+    dispatch: f64,
+    projection_span: f64,
+    merge_workers: f64,
+    upload: f64,
+    idle: f64,
+    gpu_hits: f64,
+    hit_wait: f64,
 }
 
 #[derive(Default)]
@@ -166,6 +190,8 @@ struct Timing {
     attention: f64,
     transfers: f64,
     expert: f64,
+    expert_phases: ExpertTiming,
+    tokens: usize,
     initial_free: usize,
     lowest_free: usize,
 }
@@ -213,6 +239,9 @@ pub struct CudaState<'a> {
     forced_routes: Option<Routes>,
     recorded_routes: Option<Vec<usize>>,
     timing: Timing,
+    expert_buffers: Option<ExpertBuffers>,
+    expert_work: ExpertWork,
+    expert_cache: Option<ExpertCache>,
 }
 
 impl Device {
@@ -607,6 +636,15 @@ impl Device {
 
 impl<'a> CudaState<'a> {
     pub fn new(model: &'a Model, capacity: usize, benchmark: bool) -> Result<Self> {
+        Self::with_expert_cache(model, capacity, benchmark, 0)
+    }
+
+    pub fn with_expert_cache(
+        model: &'a Model,
+        capacity: usize,
+        benchmark: bool,
+        expert_cache_mib: usize,
+    ) -> Result<Self> {
         let config = &model.config;
         ensure!(
             (1..=config.context.min(i32::MAX as usize)).contains(&capacity),
@@ -627,7 +665,10 @@ impl<'a> CudaState<'a> {
                 && model.layers.iter().all(|layer| [
                     layer.q.rows(),
                     layer.k.rows(),
-                    layer.relative.rows()
+                    layer.relative.rows(),
+                    layer.gate_up.shape().1,
+                    layer.down.shape().1,
+                    2 * layer.expert_width
                 ]
                 .into_iter()
                 .all(|width| width <= max_batch_width)),
@@ -681,6 +722,10 @@ impl<'a> CudaState<'a> {
             })
             .collect::<Result<_>>()?;
         device.stream.synchronize()?;
+        let expert_cache = (expert_cache_mib != 0)
+            .then(|| ExpertCache::new(&device, model, expert_cache_mib))
+            .transpose()?;
+        device.stream.synchronize()?;
         let mut timing = Timing {
             enabled: benchmark,
             initial_free,
@@ -703,6 +748,9 @@ impl<'a> CudaState<'a> {
             forced_routes: None,
             recorded_routes: None,
             timing,
+            expert_buffers: None,
+            expert_work: ExpertWork::default(),
+            expert_cache,
         })
     }
 
@@ -763,6 +811,7 @@ impl<'a> CudaState<'a> {
         let width = config.width as u32;
         let kernel = config.kernel as u32;
         let len = config.width * batch;
+        timing.tokens += batch;
         let initial = timing.event(device)?;
         let raw = device.gather(&self.embedding, ids)?;
         let mut cur = Arc::new(device.norm(
@@ -780,7 +829,6 @@ impl<'a> CudaState<'a> {
             .recorded_routes
             .as_ref()
             .map(|_| vec![Vec::new(); batch]);
-        let mut experts = None::<ExpertBuffers>;
         for (visit_index, visit) in model.schedule.visits().iter().enumerate() {
             let layer = model
                 .layers
@@ -1040,24 +1088,86 @@ impl<'a> CudaState<'a> {
             )?;
             let transfer_begin = timing.event(device)?;
 
-            if !experts
-                .as_ref()
-                .is_some_and(|buffers| buffers.chosen.len() == chosen.len())
-            {
-                experts = Some(ExpertBuffers::new(device, config.width, top, batch)?);
+            if !self.expert_buffers.as_ref().is_some_and(|buffers| {
+                buffers.chosen.len() == chosen.len() && buffers.input.len() == mlp.len()
+            }) {
+                self.expert_buffers = Some(ExpertBuffers::new(
+                    device,
+                    config.width,
+                    top,
+                    batch,
+                    self.expert_cache.is_some(),
+                )?);
             }
-            let buffers = experts.as_mut().context("missing CUDA expert buffers")?;
+            let buffers = self
+                .expert_buffers
+                .as_mut()
+                .context("missing CUDA expert buffers")?;
             device.stream.memcpy_dtoh(&mlp, &mut buffers.input)?;
             device.stream.memcpy_dtoh(&chosen, &mut buffers.chosen)?;
             device.stream.memcpy_dtoh(&mixing, &mut buffers.weights)?;
             let transfer_end = timing.event(device)?;
+            let wait_begin = Instant::now();
             let inputs = buffers.input.as_slice()?;
             let choices = buffers.chosen.as_slice()?;
             let scales = buffers.weights.as_slice()?;
             let destination = buffers.output.as_mut_slice()?;
             let expert_begin = Instant::now();
-            expert_cpu(model, layer, inputs, choices, scales, destination)?;
-            timing.expert += expert_begin.elapsed().as_secs_f64();
+            let work = &mut self.expert_work;
+            work.group(choices);
+            let hit_begin = timing.event(device)?;
+            let (admission, hits) = match (&mut self.expert_cache, &mut buffers.hits) {
+                (Some(cache), Some(buffers)) => cache.launch_hits(
+                    device,
+                    buffers,
+                    &mlp,
+                    work,
+                    config,
+                    (visit.layer, position, top),
+                )?,
+                _ => (None, false),
+            };
+            let hit_end = if hits { timing.event(device)? } else { None };
+            let weights = ExpertWeights {
+                gate_up: layer.gate_up.expert_rows(&model.map)?,
+                down: layer.down.expert_rows(&model.map)?,
+                hidden: layer.expert_width,
+                top,
+            };
+            let mut compute = || {
+                work.compute(
+                    config,
+                    &weights,
+                    inputs,
+                    timing.enabled.then_some(&mut timing.expert_phases),
+                )
+            };
+            if let (Some(cache), Some(admission)) = (&mut self.expert_cache, admission) {
+                let (cpu, upload) = rayon::join(compute, || cache.upload(model, layer, admission));
+                cpu?;
+                upload?;
+            } else {
+                compute()?;
+            }
+
+            let hit_wait = Instant::now();
+            let gpu_output = buffers
+                .hits
+                .as_ref()
+                .filter(|_| hits)
+                .map(|buffers| buffers.output.as_slice())
+                .transpose()?;
+            let merge_begin = Instant::now();
+            work.merge(config.width, top, scales, gpu_output, destination)?;
+            let merge_end = Instant::now();
+            if timing.enabled {
+                timing.expert_phases.download_wait +=
+                    expert_begin.duration_since(wait_begin).as_secs_f64();
+                timing.expert_phases.merge_workers +=
+                    merge_end.duration_since(merge_begin).as_secs_f64();
+                timing.expert_phases.hit_wait += merge_begin.duration_since(hit_wait).as_secs_f64();
+                timing.expert += merge_end.duration_since(expert_begin).as_secs_f64();
+            }
             if let Some(recorded) = &mut recorded {
                 for (dest, row) in recorded.iter_mut().zip(choices.chunks_exact(top)) {
                     dest.extend(row.iter().map(|&id| id as usize));
@@ -1083,8 +1193,15 @@ impl<'a> CudaState<'a> {
                 + Timing::seconds(&attention_end, &transfer_begin)?
                 + Timing::seconds(&upload_end, &dense_end)?;
             timing.attention += Timing::seconds(&attention_begin, &attention_end)?;
-            timing.transfers += Timing::seconds(&transfer_begin, &transfer_end)?
-                + Timing::seconds(&upload_begin, &upload_end)?;
+            let download = Timing::seconds(&transfer_begin, &transfer_end)?;
+            let upload = Timing::seconds(&upload_begin, &upload_end)?;
+            timing.transfers += download + upload;
+            timing.expert_phases.download += download;
+            timing.expert_phases.upload += upload;
+            let hit_seconds = Timing::seconds(&hit_begin, &hit_end)?;
+            timing.expert_phases.gpu_hits += hit_seconds;
+            timing.expert_phases.idle +=
+                (Timing::seconds(&transfer_end, &upload_begin)? - hit_seconds).max(0.0);
             if let Some(trace) = &mut trace {
                 let rows = device.stream.clone_dtoh(&*cur)?;
                 for (dest, row) in trace.iter_mut().zip(rows.chunks_exact(config.width)) {
@@ -1129,6 +1246,10 @@ impl<'a> CudaState<'a> {
     }
 
     pub fn report(&self) -> Result<()> {
+        self.write_report("inference")
+    }
+
+    fn write_report(&self, phase: &str) -> Result<()> {
         use std::io::Write;
 
         let mut output = std::io::stdout().lock();
@@ -1140,60 +1261,77 @@ impl<'a> CudaState<'a> {
                 .saturating_sub(self.timing.lowest_free) as f64
                 / (1024.0 * 1024.0)
         )?;
+        writeln!(output, "{phase} profile ({} tokens):", self.timing.tokens)?;
+        let phases = &self.timing.expert_phases;
+        writeln!(
+            output,
+            "expert download GPU interval: {:.3} s",
+            phases.download
+        )?;
+        writeln!(
+            output,
+            "expert download host wait: {:.3} s",
+            phases.download_wait
+        )?;
+        writeln!(
+            output,
+            "expert dispatch to first worker: {:.3} s",
+            phases.dispatch
+        )?;
+        writeln!(
+            output,
+            "expert dequantization and projection span: {:.3} s",
+            phases.projection_span
+        )?;
+        writeln!(
+            output,
+            "expert merge worker time: {:.3} s",
+            phases.merge_workers
+        )?;
+        writeln!(output, "expert upload GPU interval: {:.3} s", phases.upload)?;
+        writeln!(
+            output,
+            "GPU expert idle interval: {:.3} s ({:.3} ms/token)",
+            phases.idle,
+            phases.idle * 1000.0 / self.timing.tokens.max(1) as f64
+        )?;
         writeln!(output, "dense GPU: {:.3} s", self.timing.dense)?;
         writeln!(output, "attention GPU: {:.3} s", self.timing.attention)?;
-        writeln!(output, "expert CPU: {:.3} s", self.timing.expert)?;
+        writeln!(output, "expert wall: {:.3} s", self.timing.expert)?;
+        if let Some(cache) = &self.expert_cache {
+            let stats = &cache.stats;
+            writeln!(
+                output,
+                "expert cache: {:.2}% hits ({}/{}), {} uploads ({:.2} GiB)",
+                100.0 * stats.hits as f64 / stats.routes.max(1) as f64,
+                stats.hits,
+                stats.routes,
+                stats.uploads,
+                stats.upload_bytes as f64 / (1u64 << 30) as f64
+            )?;
+            writeln!(
+                output,
+                "GPU expert hit window: {:.3} s, host wait: {:.3} s",
+                phases.gpu_hits, phases.hit_wait
+            )?;
+        }
         writeln!(output, "transfers: {:.3} s", self.timing.transfers)?;
         Ok(())
     }
-}
 
-fn expert_cpu(
-    model: &Model,
-    layer: &Layer,
-    inputs: &[f32],
-    choices: &[u32],
-    scales: &[f32],
-    output: &mut [f32],
-) -> Result<()> {
-    let width = model.config.width;
-    let hidden = layer.expert_width;
-    let top = layer.experts_used;
-    let map = &model.map;
-    output
-        .par_chunks_exact_mut(width)
-        .zip(inputs.par_chunks_exact(width))
-        .zip(
-            choices
-                .par_chunks_exact(top)
-                .zip(scales.par_chunks_exact(top)),
-        )
-        .try_for_each(|((output, input), (choices, scales))| {
-            let contributions = choices
-                .par_iter()
-                .map(|&id| {
-                    let id = id as usize;
-                    let start = id * 2 * hidden;
-                    let gate_up =
-                        layer
-                            .gate_up
-                            .expert_project(map, input, start..start + 2 * hidden)?;
-                    let active = situ(&model.config, &gate_up, hidden);
-                    let start = id * width;
-                    layer
-                        .down
-                        .expert_project(map, &active, start..start + width)
-                })
-                .collect::<Result<Vec<_>>>()?;
-            output.fill(0.0);
-            // Execute experts in parallel but merge in route rank order.
-            for (values, &scale) in contributions.iter().zip(scales) {
-                for (output, value) in output.iter_mut().zip(values) {
-                    *output += value * scale;
-                }
-            }
-            Ok(())
-        })
+    pub fn report_phase(&mut self, phase: &str) -> Result<()> {
+        self.write_report(phase)?;
+        if let Some(cache) = &mut self.expert_cache {
+            cache.stats = Default::default();
+        }
+        self.timing = Timing {
+            enabled: self.timing.enabled,
+            initial_free: self.timing.initial_free,
+            lowest_free: self.timing.lowest_free,
+            ..Timing::default()
+        };
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -1201,7 +1339,7 @@ mod tests {
     use super::*;
     use half::{bf16, f16};
 
-    fn device() -> Result<Option<Device>> {
+    pub(super) fn device() -> Result<Option<Device>> {
         // SAFETY: This only probes for a loadable system CUDA driver.
         let count = if unsafe { cudarc::driver::sys::is_culib_present() } {
             match CudaContext::device_count() {
@@ -1278,7 +1416,16 @@ mod tests {
             .map(|token| tensor.matvec(&bytes, token))
             .collect::<Result<Vec<_>>>()?;
         for (token, expected) in input.chunks_exact(width).zip(&expected) {
-            near(&tensor.expert_project(&bytes, token, 0..rows)?, expected);
+            let projector = tensor.expert_rows(&bytes)?;
+            let actual = projector
+                .rows(0..rows)?
+                .map(|row| {
+                    let mut value = [0.0];
+                    projector.dot(row, &[token], &mut value);
+                    value[0]
+                })
+                .collect::<Vec<_>>();
+            near(&actual, expected);
         }
         let Some(device) = device()? else {
             return Ok(());

@@ -1,0 +1,536 @@
+use std::{collections::HashMap, sync::Arc};
+
+use anyhow::{Context, Result, ensure};
+use cudarc::driver::{CudaSlice, CudaStream, PinnedHostSlice, PushKernelArg};
+
+use crate::{
+    Model,
+    model::{Config, Layer},
+    tensor::Kind,
+};
+
+use super::{
+    BATCH, Device, Matrix, THREADS, Vector,
+    experts::{ExpertWork, Group},
+    grid,
+};
+
+const MIB: usize = 1024 * 1024;
+const AGE_INTERVAL: usize = 128;
+const STAGING_BUFFERS: usize = 2;
+type Key = (usize, usize);
+
+struct Resident {
+    key: Key,
+    last_visit: usize,
+}
+
+pub(super) struct Admission {
+    slot: usize,
+    key: Key,
+}
+
+struct Policy {
+    resident: Vec<Option<Resident>>,
+    lookup: HashMap<Key, usize>,
+    frequency: Vec<Vec<usize>>,
+    visit: usize,
+    epoch: usize,
+}
+
+#[derive(Default)]
+pub(super) struct CacheStats {
+    pub hits: usize,
+    pub routes: usize,
+    pub uploads: usize,
+    pub upload_bytes: usize,
+}
+
+impl Policy {
+    fn new(experts_per_layer: impl IntoIterator<Item = usize>, slots: usize) -> Self {
+        Self {
+            resident: (0..slots).map(|_| None).collect(),
+            lookup: HashMap::with_capacity(slots),
+            frequency: experts_per_layer
+                .into_iter()
+                .map(|count| vec![0; count])
+                .collect(),
+            visit: 0,
+            epoch: 0,
+        }
+    }
+
+    fn plan(
+        &mut self,
+        layer: usize,
+        position: usize,
+        groups: &mut [Group],
+    ) -> Result<Option<Admission>> {
+        self.visit += 1;
+        let epoch = position / AGE_INTERVAL;
+        if epoch != self.epoch {
+            let shift = epoch - self.epoch;
+            for count in self.frequency.iter_mut().flatten() {
+                *count = count.checked_shr(shift as u32).unwrap_or_default();
+            }
+            self.epoch = epoch;
+        }
+        let counts = self.frequency.get_mut(layer).context("cache layer")?;
+        let mut candidate = None::<(usize, usize)>;
+        for group in groups {
+            let count = counts.get_mut(group.expert).context("cache expert")?;
+            *count += group.routes.len();
+            let slot = self.lookup.get(&(layer, group.expert)).copied();
+            group.cache_slot = slot;
+            if let Some(slot) = slot {
+                self.resident
+                    .get_mut(slot)
+                    .and_then(Option::as_mut)
+                    .context("cache residency")?
+                    .last_visit = self.visit;
+            } else if candidate.is_none_or(|(best_count, _)| *count > best_count) {
+                candidate = Some((*count, group.expert));
+            }
+        }
+
+        let Some((count, expert)) = candidate else {
+            return Ok(None);
+        };
+        let key = (layer, expert);
+        if self.lookup.len() < self.resident.len() {
+            return Ok(Some(Admission {
+                slot: self.lookup.len(),
+                key,
+            }));
+        }
+        let mut victim = None::<((usize, usize), usize)>;
+        for (slot, resident) in self.resident.iter().enumerate() {
+            let resident = resident.as_ref().context("empty cache slot")?;
+            if resident.last_visit == self.visit {
+                continue;
+            }
+            let frequency = self
+                .frequency
+                .get(resident.key.0)
+                .and_then(|row| row.get(resident.key.1))
+                .context("resident expert frequency")?;
+            let priority = (*frequency, resident.last_visit);
+            if victim.is_none_or(|(best, _)| priority < best) {
+                victim = Some((priority, slot));
+            }
+        }
+        // A strict frequency improvement avoids uploading one-off misses to
+        // evict an equally useful resident. Recent residents break eviction ties.
+        Ok(victim.and_then(|((frequency, _), slot)| {
+            (count > frequency).then_some(Admission { slot, key })
+        }))
+    }
+
+    fn install(&mut self, admission: Admission) -> Result<()> {
+        let slot = self
+            .resident
+            .get_mut(admission.slot)
+            .context("cache admission slot")?;
+        if let Some(previous) = slot.replace(Resident {
+            key: admission.key,
+            last_visit: self.visit,
+        }) {
+            self.lookup.remove(&previous.key);
+        }
+        self.lookup.insert(admission.key, admission.slot);
+        Ok(())
+    }
+}
+
+struct Slot {
+    gate_up: Matrix,
+    down: Matrix,
+}
+
+struct Staging {
+    gate_up: PinnedHostSlice<u8>,
+    down: PinnedHostSlice<u8>,
+}
+
+pub(super) struct ExpertCache {
+    policy: Policy,
+    slots: Vec<Slot>,
+    staging: Vec<Staging>,
+    next_staging: usize,
+    stream: Arc<CudaStream>,
+    pub stats: CacheStats,
+}
+
+impl ExpertCache {
+    pub fn new(device: &Device, model: &Model, budget_mib: usize) -> Result<Self> {
+        let budget = budget_mib
+            .checked_mul(MIB)
+            .context("expert cache budget is too large")?;
+        let mut experts_per_layer = Vec::new();
+        let mut gate_bytes = 0;
+        let mut down_bytes = 0;
+        let mut scratch = 0;
+        for layer in &model.layers {
+            let count = layer.router.rows();
+            experts_per_layer.push(count);
+            ensure!(
+                matches!(layer.gate_up.shape().0, Kind::Q8)
+                    && matches!(layer.down.shape().0, Kind::Q8),
+                "the CUDA expert cache requires Q8_0 expert weights"
+            );
+            gate_bytes = gate_bytes.max(layer.gate_up.range().len() / count);
+            down_bytes = down_bytes.max(layer.down.range().len() / count);
+            scratch =
+                scratch.max(model.config.width * layer.experts_used * BATCH * size_of::<f32>());
+        }
+        let slot_bytes = gate_bytes + down_bytes;
+        let count = (budget / slot_bytes).min(experts_per_layer.iter().sum());
+        ensure!(
+            count > 0,
+            "expert cache budget is too small for one expert ({slot_bytes} bytes)"
+        );
+        let (free, _) = device.stream.context().mem_get_info()?;
+        let reserve = 256 * MIB + scratch;
+        ensure!(
+            count * slot_bytes <= free.saturating_sub(reserve),
+            "expert cache needs {} MiB for {count} slots, with {} MiB available after reserving CUDA scratch and desktop headroom",
+            (count * slot_bytes).div_ceil(MIB),
+            free.saturating_sub(reserve) / MIB
+        );
+        let slots = (0..count)
+            .map(|_| {
+                Ok(Slot {
+                    gate_up: Matrix {
+                        data: device.buffer(gate_bytes)?,
+                        kind: 3,
+                        width: 0,
+                        rows: 0,
+                    },
+                    down: Matrix {
+                        data: device.buffer(down_bytes)?,
+                        kind: 3,
+                        width: 0,
+                        rows: 0,
+                    },
+                })
+            })
+            .collect::<Result<Vec<_>>>()
+            .context("could not allocate requested CUDA expert cache")?;
+        let staging = (0..STAGING_BUFFERS)
+            .map(|_| {
+                Ok(Staging {
+                    gate_up: device.pinned(gate_bytes)?,
+                    down: device.pinned(down_bytes)?,
+                })
+            })
+            .collect::<Result<_>>()?;
+        Ok(Self {
+            policy: Policy::new(experts_per_layer, count),
+            slots,
+            staging,
+            next_staging: 0,
+            stream: device.stream.context().new_stream()?,
+            stats: CacheStats::default(),
+        })
+    }
+
+    pub fn launch_hits(
+        &mut self,
+        device: &Device,
+        buffers: &mut HitBuffers,
+        input: &Vector,
+        work: &mut ExpertWork,
+        config: &Config,
+        visit: (usize, usize, usize),
+    ) -> Result<(Option<Admission>, bool)> {
+        let (layer, position, top) = visit;
+        let admission = self.policy.plan(layer, position, &mut work.groups)?;
+        let hits: usize = work
+            .groups
+            .iter()
+            .filter(|group| group.cache_slot.is_some())
+            .map(|group| group.routes.len())
+            .sum();
+        self.stats.hits += hits;
+        self.stats.routes += work
+            .groups
+            .iter()
+            .map(|group| group.routes.len())
+            .sum::<usize>();
+        if hits == 0 {
+            return Ok((admission, false));
+        }
+
+        let ranks = buffers.ranks.as_mut_slice()?;
+        for group in work
+            .groups
+            .iter()
+            .filter(|group| group.cache_slot.is_some())
+        {
+            let dest = ranks
+                .get_mut(group.routes.clone())
+                .context("GPU expert ranks")?;
+            for (dest, rank) in dest.iter_mut().zip(work.route_positions(group)?) {
+                *dest = rank as u32;
+            }
+        }
+        device
+            .stream
+            .memcpy_htod(&buffers.ranks, &mut buffers.device_ranks)?;
+        let width = config.width as u32;
+        let top = top as u32;
+        for group in &work.groups {
+            let Some(slot) = group.cache_slot else {
+                continue;
+            };
+            let slot = self.slots.get(slot).context("GPU expert slot")?;
+            let batch = group.routes.len() as u32;
+            let offset = group.routes.start as u32;
+            let mut gathered = device.buffer(width as usize * batch as usize)?;
+            launch!(
+                device,
+                expert_gather,
+                grid(width.div_ceil(THREADS), batch, 0),
+                input,
+                &buffers.device_ranks,
+                &mut gathered,
+                &offset,
+                &width,
+                &top
+            );
+            let gates = device.mat(&slot.gate_up, &gathered, batch)?;
+            let hidden = slot.down.width;
+            let mut active = device.buffer(hidden as usize * batch as usize)?;
+            launch!(
+                device,
+                expert_situ,
+                grid(hidden.div_ceil(THREADS), batch, 0),
+                &gates,
+                &mut active,
+                &hidden,
+                &config.beta,
+                &config.linear_beta
+            );
+            let values = device.mat(&slot.down, &active, batch)?;
+            launch!(
+                device,
+                expert_scatter,
+                grid(width.div_ceil(THREADS), batch, 0),
+                &values,
+                &buffers.device_ranks,
+                &mut buffers.device_output,
+                &offset,
+                &width
+            );
+        }
+        device
+            .stream
+            .memcpy_dtoh(&buffers.device_output, &mut buffers.output)?;
+        Ok((admission, true))
+    }
+
+    pub fn upload(&mut self, model: &Model, layer: &Layer, admission: Admission) -> Result<()> {
+        let expert = admission.key.1;
+        let gate_up = layer
+            .gate_up
+            .expert_bytes(&model.map, expert, 2 * layer.expert_width)?;
+        let down = layer
+            .down
+            .expert_bytes(&model.map, expert, model.config.width)?;
+        let slot = self
+            .slots
+            .get_mut(admission.slot)
+            .context("CUDA expert upload slot")?;
+        let staging = self
+            .staging
+            .get_mut(self.next_staging)
+            .context("CUDA expert staging slot")?;
+        self.next_staging = (self.next_staging + 1) % STAGING_BUFFERS;
+        staging
+            .gate_up
+            .as_mut_slice()?
+            .get_mut(..gate_up.len())
+            .context("gate/up staging size")?
+            .copy_from_slice(gate_up);
+        staging
+            .down
+            .as_mut_slice()?
+            .get_mut(..down.len())
+            .context("down staging size")?
+            .copy_from_slice(down);
+
+        // Cudarc tracks cross-stream writes to each matrix independently. The
+        // next hit waits for this DMA, while unrelated projections can proceed.
+        self.stream
+            .memcpy_htod(&staging.gate_up, &mut slot.gate_up.data)?;
+        self.stream
+            .memcpy_htod(&staging.down, &mut slot.down.data)?;
+        slot.gate_up.width = model.config.width as u32;
+        slot.gate_up.rows = (2 * layer.expert_width) as u32;
+        slot.down.width = layer.expert_width as u32;
+        slot.down.rows = model.config.width as u32;
+        self.stats.uploads += 1;
+        self.stats.upload_bytes += staging.gate_up.len() + staging.down.len();
+        self.policy.install(admission)
+    }
+}
+
+pub(super) struct HitBuffers {
+    ranks: PinnedHostSlice<u32>,
+    device_ranks: CudaSlice<u32>,
+    device_output: Vector,
+    pub output: PinnedHostSlice<f32>,
+}
+
+impl HitBuffers {
+    pub fn new(device: &Device, width: usize, routes: usize) -> Result<Self> {
+        Ok(Self {
+            ranks: device.pinned(routes)?,
+            device_ranks: device.buffer(routes)?,
+            // Scatter skips CPU ranks, so initialize the holes before DMA reads them.
+            device_output: device.stream.alloc_zeros::<f32>(width * routes)?,
+            output: device.pinned(width * routes)?,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn admission_uses_physical_layer_frequency_and_pins_current_hits() -> Result<()> {
+        let mut policy = Policy::new([3, 3], 1);
+        let mut group = [Group {
+            expert: 0,
+            routes: 0..1,
+            cache_slot: None,
+        }];
+        let admission = policy
+            .plan(0, 0, &mut group)?
+            .context("initial admission")?;
+        policy.install(admission)?;
+        assert!(policy.plan(0, 0, &mut group)?.is_none());
+        assert_eq!(group[0].cache_slot, Some(0));
+        assert!(policy.plan(1, 0, &mut group)?.is_none());
+        assert_eq!(group[0].cache_slot, None);
+        group[0].routes = 0..3;
+        let admission = policy.plan(1, 1, &mut group)?.context("eviction")?;
+        policy.install(admission)?;
+        group[0].routes = 0..1;
+        assert!(policy.plan(0, 1, &mut group)?.is_none());
+        assert_eq!(group[0].cache_slot, None);
+        Ok(())
+    }
+
+    #[test]
+    fn mixed_experts_match_all_cpu_in_route_order() -> Result<()> {
+        use crate::{cuda::experts::ExpertWeights, tensor::Tensor};
+        use half::f16;
+
+        let Some(device) = super::super::tests::device()? else {
+            return Ok(());
+        };
+        let width = 32;
+        let hidden = 32;
+        let top = 3;
+        let batch = 2;
+        let config = Config {
+            width,
+            context: batch,
+            vocab: 1,
+            block: 1,
+            window: 1,
+            kernel: 1,
+            rel_width: 1,
+            rel_extent: 1,
+            log_floor: 1.0,
+            log_alpha: 0.0,
+            epsilon: 1e-6,
+            qk_clip: 1.0,
+            rel_clip: 1.0,
+            expert_scale: 1.0,
+            beta: 4.0,
+            linear_beta: 25.0,
+            softcap: 0.0,
+        };
+        let gate = Tensor::new(Kind::Q8, &[width, hidden * 2, top], 0)?;
+        let down = Tensor::new(Kind::Q8, &[hidden, width, top], gate.range().end)?;
+        let bytes: Vec<_> = (0..gate.rows() + down.rows())
+            .flat_map(|row| {
+                f16::from_f32(0.03125)
+                    .to_le_bytes()
+                    .into_iter()
+                    .chain((0..32).map(move |col| (((row * 23 + col * 13) % 64) as i8 - 32) as u8))
+            })
+            .collect();
+        let chosen = [1, 0, 2, 2, 0, 1];
+        let scales = [0.3, 0.6, 0.1, 0.15, 0.35, 0.5];
+        let inputs: Vec<_> = (0..width * batch)
+            .map(|column| (column as f32 / 7.0).sin())
+            .collect();
+        let weights = ExpertWeights {
+            gate_up: gate.expert_rows(&bytes)?,
+            down: down.expert_rows(&bytes)?,
+            hidden,
+            top,
+        };
+        let mut work = ExpertWork::default();
+        work.group(&chosen);
+        work.compute(&config, &weights, &inputs, None)?;
+        let mut expected = vec![0.0; batch * width];
+        work.merge(width, top, &scales, None, &mut expected)?;
+
+        let cached = 0;
+        let gate_gpu = Tensor::new(Kind::Q8, &[width, hidden * 2], cached * 34 * hidden * 2)?;
+        let down_gpu = Tensor::new(
+            Kind::Q8,
+            &[hidden, width],
+            down.range().start + cached * 34 * width,
+        )?;
+        let mut cache = ExpertCache {
+            policy: Policy::new([top], 1),
+            slots: vec![Slot {
+                gate_up: device.matrix(&bytes, gate_gpu)?,
+                down: device.matrix(&bytes, down_gpu)?,
+            }],
+            stream: device.stream.context().new_stream()?,
+            staging: Vec::new(),
+            next_staging: 0,
+            stats: CacheStats::default(),
+        };
+        cache.policy.install(Admission {
+            slot: 0,
+            key: (0, cached),
+        })?;
+        let input = device.stream.clone_htod(&inputs)?;
+        let mut hits = HitBuffers::new(&device, width, chosen.len())?;
+        let (_, mixed) =
+            cache.launch_hits(&device, &mut hits, &input, &mut work, &config, (0, 0, top))?;
+        assert!(mixed);
+        assert_eq!(cache.stats.hits, batch);
+        assert_eq!(cache.stats.routes, batch * top);
+        work.compute(&config, &weights, &inputs, None)?;
+        let mut actual = vec![0.0; batch * width];
+        work.merge(
+            width,
+            top,
+            &scales,
+            Some(hits.output.as_slice()?),
+            &mut actual,
+        )?;
+        let error = actual
+            .iter()
+            .zip(&expected)
+            .map(|(a, b)| (a - b).powi(2))
+            .sum::<f32>()
+            .sqrt();
+        let norm = expected
+            .iter()
+            .map(|value| value.powi(2))
+            .sum::<f32>()
+            .sqrt();
+        assert!(error / norm < 1e-4, "relative L2 {}", error / norm);
+        Ok(())
+    }
+}

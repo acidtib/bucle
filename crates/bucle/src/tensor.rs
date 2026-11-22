@@ -160,21 +160,20 @@ impl Tensor {
     }
 
     #[cfg(feature = "cuda")]
-    pub fn expert_project(self, map: &[u8], input: &[f32], rows: Range<usize>) -> Result<Vec<f32>> {
-        #[cfg(target_arch = "x86_64")]
-        if matches!(self.kind, Kind::Q8)
-            && std::is_x86_feature_detected!("avx2")
-            && std::is_x86_feature_detected!("f16c")
-        {
-            let bytes = self.row_bytes(map, rows)?;
-            return Ok(bytes
-                .par_chunks_exact(self.row_bytes)
-                .with_min_len(32)
-                // SAFETY: AVX2 and F16C were detected and the tensor is block aligned.
-                .map(|row| unsafe { q8_avx2(row, input) })
-                .collect());
-        }
-        self.project(map, input, rows)
+    pub fn expert_bytes(self, map: &[u8], expert: usize, rows: usize) -> Result<&[u8]> {
+        self.row_bytes(map, expert * rows..(expert + 1) * rows)
+    }
+
+    #[cfg(feature = "cuda")]
+    pub fn expert_rows(self, map: &[u8]) -> Result<ExpertRows<'_>> {
+        Ok(ExpertRows {
+            tensor: self,
+            bytes: self.row_bytes(map, 0..self.rows)?,
+            #[cfg(target_arch = "x86_64")]
+            avx2: matches!(self.kind, Kind::Q8)
+                && std::is_x86_feature_detected!("avx2")
+                && std::is_x86_feature_detected!("f16c"),
+        })
     }
 
     fn dot_row(self, row: &[u8], input: &[f32]) -> f32 {
@@ -220,38 +219,95 @@ impl Tensor {
     }
 }
 
+#[cfg(feature = "cuda")]
+pub(crate) struct ExpertRows<'a> {
+    tensor: Tensor,
+    bytes: &'a [u8],
+    #[cfg(target_arch = "x86_64")]
+    avx2: bool,
+}
+
+#[cfg(feature = "cuda")]
+impl<'a> ExpertRows<'a> {
+    pub fn rows(&self, range: Range<usize>) -> Result<impl Iterator<Item = &'a [u8]> + use<'a>> {
+        let size = self.tensor.row_bytes;
+        Ok(self
+            .bytes
+            .get(range.start * size..range.end * size)
+            .context("expert row range")?
+            .chunks_exact(size))
+    }
+
+    pub fn dot(&self, row: &[u8], inputs: &[&[f32]], output: &mut [f32]) {
+        #[cfg(target_arch = "x86_64")]
+        if self.avx2 {
+            macro_rules! tile {
+                ($width:literal) => {
+                    if let Ok(inputs) = <&[&[f32]; $width]>::try_from(inputs) {
+                        // SAFETY: The CPU features were detected and the expert's
+                        // activations and Q8 rows have matching block-aligned widths.
+                        let result = unsafe { q8_tile(row, inputs) };
+                        for (dest, value) in output.iter_mut().zip(result) {
+                            *dest = value;
+                        }
+                        return;
+                    }
+                };
+            }
+            tile!(1);
+            tile!(2);
+            tile!(3);
+            tile!(4);
+            tile!(5);
+            tile!(6);
+            tile!(7);
+            tile!(8);
+        }
+        for (dest, input) in output.iter_mut().zip(inputs) {
+            *dest = self.tensor.dot_row(row, input);
+        }
+    }
+}
+
 #[cfg(all(feature = "cuda", target_arch = "x86_64"))]
 #[target_feature(enable = "avx2,f16c")]
-fn q8_avx2(row: &[u8], input: &[f32]) -> f32 {
+unsafe fn q8_tile<const TOKENS: usize>(row: &[u8], inputs: &[&[f32]; TOKENS]) -> [f32; TOKENS] {
     use std::arch::x86_64::*;
 
-    let mut sum = 0.0;
-    for (block, x) in row
-        .as_chunks::<34>()
-        .0
-        .iter()
-        .zip(input.as_chunks::<32>().0)
-    {
+    // Keep scaled partial sums by lane until the end of the row. This changes
+    // the reduction tree from the oracle, but keeps it independent of tile size.
+    let mut sums = [_mm256_setzero_ps(); TOKENS];
+    let mut inputs = inputs.map(|input| input.as_chunks::<32>().0.iter());
+    for block in row.as_chunks::<34>().0 {
         let [low, high, quants @ ..] = block;
         let bits = _mm_cvtsi32_si128(i32::from(u16::from_le_bytes([*low, *high])));
-        let scale = _mm_cvtss_f32(_mm_cvtph_ps(bits));
-        let mut lanes = _mm256_setzero_ps();
-        for (quants, values) in quants.as_chunks::<8>().0.iter().zip(x.as_chunks::<8>().0) {
-            // SAFETY: Both unaligned loads read exactly one eight-element chunk.
-            unsafe {
-                let q = _mm_loadl_epi64(quants.as_ptr().cast());
-                let q = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(q));
-                lanes = _mm256_add_ps(lanes, _mm256_mul_ps(q, _mm256_loadu_ps(values.as_ptr())));
+        let scale = _mm256_broadcastss_ps(_mm_cvtph_ps(bits));
+        // SAFETY: Each load stays inside this block's 32 quantized weights.
+        let quant = |offset| unsafe {
+            _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(
+                quants.as_ptr().add(offset).cast(),
+            )))
+        };
+        let w0 = quant(0);
+        let w1 = quant(8);
+        let w2 = quant(16);
+        let w3 = quant(24);
+        for (input, sum) in inputs.iter_mut().zip(&mut sums) {
+            if let Some(input) = input.next() {
+                // SAFETY: Each load stays inside the 32 FP32 activations.
+                let load = |offset| unsafe { _mm256_loadu_ps(input.as_ptr().add(offset)) };
+                let first = _mm256_add_ps(_mm256_mul_ps(w0, load(0)), _mm256_mul_ps(w1, load(8)));
+                let last = _mm256_add_ps(_mm256_mul_ps(w2, load(16)), _mm256_mul_ps(w3, load(24)));
+                *sum = _mm256_add_ps(*sum, _mm256_mul_ps(scale, _mm256_add_ps(first, last)));
             }
         }
-        let mut products = [0.0; 8];
-        // SAFETY: The unaligned store writes exactly eight floats.
-        unsafe { _mm256_storeu_ps(products.as_mut_ptr(), lanes) };
-        // Keep the oracle's block scaling and accumulation order. Only the
-        // 32 products within each block are regrouped into SIMD lanes.
-        sum += scale * products.into_iter().sum::<f32>();
     }
-    sum
+    sums.map(|sum| {
+        let mut lanes = [0.0; 8];
+        // SAFETY: The unaligned store writes exactly eight floats.
+        unsafe { _mm256_storeu_ps(lanes.as_mut_ptr(), sum) };
+        lanes.into_iter().sum()
+    })
 }
 
 #[cfg(test)]

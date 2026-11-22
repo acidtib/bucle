@@ -590,12 +590,14 @@ pub(crate) fn situ(config: &Config, gate_up: &[f32], width: usize) -> Vec<f32> {
     let (gate, up) = gate_up.split_at(width);
     gate.iter()
         .zip(up)
-        .map(|(&gate, &up)| {
-            let gate_tanh = config.beta * (gate / config.beta).tanh();
-            let up_tanh = config.linear_beta * (up / config.linear_beta).tanh();
-            gate_tanh * sigmoid(gate) * up_tanh
-        })
+        .map(|(&gate, &up)| situ_value(config, gate, up))
         .collect()
+}
+
+pub(crate) fn situ_value(config: &Config, gate: f32, up: f32) -> f32 {
+    let gate_tanh = config.beta * (gate / config.beta).tanh();
+    let up_tanh = config.linear_beta * (up / config.linear_beta).tanh();
+    gate_tanh * sigmoid(gate) * up_tanh
 }
 
 #[cfg(test)]
