@@ -58,6 +58,8 @@ unsafe impl DeviceRepr for Projections {}
 /// Key distances per attention block. One block per head walked the whole context, so
 /// decode used 24 blocks on 20 SMs and grew about 4 ms per token at 240 tokens.
 const ATTEND_SPLIT: u32 = 32;
+/// `tiled_queries` in the kernel: queries per prefill attention block.
+const TILED_QUERIES: u32 = 12;
 type Vector = CudaSlice<f32>;
 type Hidden = Arc<Vector>;
 
@@ -161,6 +163,7 @@ kernels!(
     convolve,
     append_kv,
     attend,
+    attend_tiled,
     attend_combine,
     gate,
     add,
@@ -1152,6 +1155,36 @@ impl Device {
     ) -> Result<Vector> {
         let [q, relative, sinks, table, keys, values] = inputs;
         let [width, heads, kv_heads, rel_width, extent, capacity, window] = shape;
+        let group = heads / kv_heads;
+        if batch > 1 && width == THREADS && group <= TILED_QUERIES {
+            // A prefill chunk: tile queries so each key and value row is read once per
+            // block instead of once per (token, head).
+            let tokens = TILED_QUERIES / group;
+            let mut out = self.buffer(q.len())?;
+            launch!(
+                self,
+                attend_tiled,
+                grid(kv_heads, batch.div_ceil(tokens), 0),
+                q,
+                relative,
+                sinks,
+                table,
+                keys,
+                values,
+                &mut out,
+                &width,
+                &heads,
+                &kv_heads,
+                &rel_width,
+                &extent,
+                &capacity,
+                &window,
+                &position,
+                &batch,
+                &tokens
+            );
+            return Ok(out);
+        }
         let splits = (position + batch).min(window).div_ceil(split);
         let mut partial =
             self.buffer::<f32>((batch * heads * splits) as usize * (width as usize + 2))?;
@@ -2552,10 +2585,27 @@ mod tests {
         let Some(device) = device()? else {
             return Ok(());
         };
-        let (width, heads, kv_heads, rel_width, extent, capacity, window) =
-            (12, 6, 2, 9, 13, 39, 37);
-        let batch = 3;
-        let position = 42;
+        // Narrow heads take the split kernel; 128-wide heads with several tokens take
+        // the tiled prefill kernel (two tiles of four tokens, the second partial).
+        check_attention(&device, (12, 6, 2, 9, 13, 39, 37), 3, 42)?;
+        check_attention(&device, (128, 6, 2, 9, 13, 43, 37), 7, 42)?;
+        check_attention(&device, (128, 6, 2, 9, 13, 64, 64), 5, 3)
+    }
+
+    fn check_attention(
+        device: &Device,
+        (width, heads, kv_heads, rel_width, extent, capacity, window): (
+            usize,
+            usize,
+            usize,
+            usize,
+            usize,
+            usize,
+            usize,
+        ),
+        batch: usize,
+        position: usize,
+    ) -> Result<()> {
         let width_kv = width * kv_heads;
         let query = samples(40, width * heads * batch);
         let relative = samples(41, rel_width * heads * batch);
@@ -2566,7 +2616,12 @@ mod tests {
         let stream = &device.stream;
         let mut keys_gpu = device.buffer::<f32>(width_kv * capacity)?;
         let mut values_gpu = device.buffer::<f32>(width_kv * capacity)?;
-        for (offset, batch) in [(0, capacity), (capacity, position + batch - capacity)] {
+        let total = position + batch;
+        let chunks = [
+            (0, total.min(capacity)),
+            (capacity, total.saturating_sub(capacity)),
+        ];
+        for (offset, batch) in chunks.into_iter().filter(|&(_, batch)| batch > 0) {
             let range = offset * width_kv..(offset + batch) * width_kv;
             let k = stream.clone_htod(&keys[range.clone()])?;
             let v = stream.clone_htod(&values[range])?;
@@ -2576,7 +2631,7 @@ mod tests {
             launch!(
                 device,
                 append_kv,
-                grid(1, batch as u32, 0),
+                grid(width.div_ceil(THREADS), batch as u32, 0),
                 &k,
                 &v,
                 &mut keys_gpu,
@@ -2634,7 +2689,7 @@ mod tests {
                 let kv_at = |distance| {
                     (position + token - distance) * width_kv + (head / (heads / kv_heads)) * width
                 };
-                let scores: Vec<_> = (0..window)
+                let scores: Vec<_> = (0..window.min(position + token + 1))
                     .map(|distance| {
                         let kv = kv_at(distance);
                         let bias = if distance < extent {
