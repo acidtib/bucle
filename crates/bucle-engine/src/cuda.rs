@@ -2908,26 +2908,40 @@ mod tests {
             return Ok(());
         }
         let model = Model::load(path)?;
+        // This test always runs both layouts; BUCLE_TEST_STAGES affects the other GPU tests.
+        let draft = std::env::var_os("BUCLE_TEST_DRAFT");
         let tokens = (0..308)
             .map(|index| (13225 + index * 7919) % model.config.vocab)
             .collect::<Vec<_>>();
         let (prompt, decode) = tokens.split_at(300);
+        // Room for the prompt, the decode run, four verified tokens and the next decode.
+        let capacity = tokens.len() + 5;
         let run = |mut state: CudaState<'_>| -> Result<_> {
+            if let Some(path) = &draft {
+                state.attach_drafter(path.as_ref())?;
+            }
             state.record_routes();
             let mut logits = state.prefill(prompt)?;
             assert_eq!(logits.len(), prompt.len());
+            let mut drafts = Vec::new();
+            if draft.is_some() {
+                drafts.push(state.draft(198, 3)?);
+            }
             for &token in decode {
                 logits.push(state.decode(token)?);
+                if draft.is_some() {
+                    drafts.push(state.draft(198, 3)?);
+                }
             }
-            Ok((logits, state.take_routes()))
+            let verify = state.verify(&[198, 47, 13225, 11])?;
+            state.commit(4)?;
+            let next = state.decode(0)?;
+            Ok((logits, state.take_routes(), drafts, verify, next))
         };
         // Release the reference's allocations before loading the split on the same GPU.
-        let (expected, expected_routes) = run(CudaState::with_expert_cache(
-            &model,
-            tokens.len(),
-            false,
-            (0, 0),
-        )?)?;
+        let (expected, expected_routes, expected_drafts, expected_verify, expected_next) = run(
+            CudaState::with_expert_cache(&model, capacity, false, (0, 0))?,
+        )?;
         let stages = [
             StagePlan {
                 ordinal: 0,
@@ -2938,13 +2952,14 @@ mod tests {
                 expert_cache_mib: 0,
             },
         ];
-        let (actual, actual_routes) = run(CudaState::with_stages(
-            &model,
-            tokens.len(),
-            false,
-            &stages,
-        )?)?;
+        let (actual, actual_routes, actual_drafts, actual_verify, actual_next) =
+            run(CudaState::with_stages(&model, capacity, false, &stages)?)?;
         assert_eq!(actual_routes, expected_routes);
+        assert_eq!(actual_drafts, expected_drafts);
+        if draft.is_some() {
+            assert_eq!(expected_drafts.len(), decode.len() + 1);
+        }
+        assert_eq!(expected_verify.len(), 4);
         assert_eq!(actual.len(), expected.len());
         for (position, (expected, actual)) in expected.iter().zip(&actual).enumerate() {
             assert_eq!(expected.len(), actual.len());
@@ -2956,6 +2971,26 @@ mod tests {
                 "logits differ at token position {position}"
             );
         }
+        assert_eq!(actual_verify.len(), expected_verify.len());
+        for (position, (expected, actual)) in expected_verify.iter().zip(&actual_verify).enumerate()
+        {
+            assert_eq!(expected.len(), actual.len());
+            assert!(
+                expected
+                    .iter()
+                    .zip(actual)
+                    .all(|(left, right)| left.to_bits() == right.to_bits()),
+                "verify logits differ at token position {position}"
+            );
+        }
+        assert_eq!(actual_next.len(), expected_next.len());
+        assert!(
+            expected_next
+                .iter()
+                .zip(&actual_next)
+                .all(|(left, right)| left.to_bits() == right.to_bits()),
+            "logits differ after commit"
+        );
         Ok(())
     }
 

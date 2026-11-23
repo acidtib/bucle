@@ -1,7 +1,42 @@
 #![cfg(feature = "cuda")]
 
-use anyhow::{Context, Result};
-use bucle_engine::{Model, cuda::CudaState};
+use anyhow::{Context, Result, bail};
+use bucle_engine::{
+    Model,
+    cuda::{CudaState, StagePlan},
+};
+
+/// BUCLE_TEST_STAGES: unset or 1 runs on one device, 2 splits prelude/coda and core across two devices.
+fn cuda_state(model: &Model, capacity: usize, expert_cache_mib: usize) -> Result<CudaState<'_>> {
+    let two_stages = match std::env::var("BUCLE_TEST_STAGES") {
+        Ok(value) if value == "1" => false,
+        Ok(value) if value == "2" => true,
+        Ok(value) => bail!("BUCLE_TEST_STAGES must be unset, 1 or 2, got {value:?}"),
+        Err(std::env::VarError::NotPresent) => false,
+        Err(error) => return Err(error.into()),
+    };
+    if two_stages {
+        CudaState::with_stages(
+            model,
+            capacity,
+            false,
+            &[
+                StagePlan {
+                    ordinal: 0,
+                    expert_cache_mib,
+                },
+                StagePlan {
+                    ordinal: 1,
+                    expert_cache_mib,
+                },
+            ],
+        )
+    } else if expert_cache_mib == 0 {
+        CudaState::new(model, capacity, false)
+    } else {
+        CudaState::with_expert_cache(model, capacity, false, (expert_cache_mib, 0))
+    }
+}
 
 #[test]
 #[ignore = "requires the Inkling 2 Mini GGUF and a CUDA device"]
@@ -10,7 +45,7 @@ fn reset_restores_byte_identical_logits() -> Result<()> {
     let model = Model::load(path)?;
     // Keep expert placement fixed. Moving a route from CPU to GPU changes its
     // reduction order, independently of the sequence reset.
-    let mut state = CudaState::new(&model, 32, false)?;
+    let mut state = cuda_state(&model, 32, 0)?;
     let has_drafter = if let Some(path) = std::env::var_os("BUCLE_TEST_DRAFT") {
         state.attach_drafter(path.as_ref())?;
         true
@@ -55,7 +90,7 @@ fn reset_restores_byte_identical_logits() -> Result<()> {
 fn reset_with_a_warm_expert_cache() -> Result<()> {
     let path = std::env::var_os("BUCLE_TEST_MODEL").context("set BUCLE_TEST_MODEL to the GGUF")?;
     let model = Model::load(path)?;
-    let mut state = CudaState::with_expert_cache(&model, 132, false, (512, 0))?;
+    let mut state = cuda_state(&model, 132, 512)?;
     state.prefill(&[13225; 129])?;
     state.reset()?;
     assert!(state.decode(13225)?.iter().all(|logit| logit.is_finite()));
@@ -71,7 +106,7 @@ fn rewind_restores_byte_identical_logits() -> Result<()> {
     // after the checkpoint overwrite ring rows that the rewound sequence still attends to.
     let window = 1024;
     let capacity = window + 200;
-    let mut state = CudaState::new(&model, capacity, false)?;
+    let mut state = cuda_state(&model, capacity, 0)?;
     let has_drafter = if let Some(path) = std::env::var_os("BUCLE_TEST_DRAFT") {
         state.attach_drafter(path.as_ref())?;
         true
@@ -132,7 +167,7 @@ fn rewind_restores_byte_identical_logits() -> Result<()> {
 fn prefill_last_matches_the_last_prefill_row() -> Result<()> {
     let path = std::env::var_os("BUCLE_TEST_MODEL").context("set BUCLE_TEST_MODEL to the GGUF")?;
     let model = Model::load(path)?;
-    let mut state = CudaState::new(&model, 256, false)?;
+    let mut state = cuda_state(&model, 256, 0)?;
     let has_drafter = if let Some(path) = std::env::var_os("BUCLE_TEST_DRAFT") {
         state.attach_drafter(path.as_ref())?;
         true

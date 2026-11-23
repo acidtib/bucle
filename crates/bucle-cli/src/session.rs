@@ -496,7 +496,8 @@ impl Output<'_> {
 mod tests {
     use std::time::Instant;
 
-    use bucle_engine::Model;
+    use anyhow::bail;
+    use bucle_engine::{Model, cuda::StagePlan};
 
     use super::*;
 
@@ -610,6 +611,42 @@ mod tests {
         Ok(())
     }
 
+    /// BUCLE_TEST_STAGES: unset or 1 runs on one device, 2 splits prelude/coda and core across two devices.
+    fn cuda_state(
+        model: &Model,
+        capacity: usize,
+        expert_cache_mib: usize,
+    ) -> Result<CudaState<'_>> {
+        let two_stages = match std::env::var("BUCLE_TEST_STAGES") {
+            Ok(value) if value == "1" => false,
+            Ok(value) if value == "2" => true,
+            Ok(value) => bail!("BUCLE_TEST_STAGES must be unset, 1 or 2, got {value:?}"),
+            Err(std::env::VarError::NotPresent) => false,
+            Err(error) => return Err(error.into()),
+        };
+        if two_stages {
+            CudaState::with_stages(
+                model,
+                capacity,
+                false,
+                &[
+                    StagePlan {
+                        ordinal: 0,
+                        expert_cache_mib,
+                    },
+                    StagePlan {
+                        ordinal: 1,
+                        expert_cache_mib,
+                    },
+                ],
+            )
+        } else if expert_cache_mib == 0 {
+            CudaState::new(model, capacity, false)
+        } else {
+            CudaState::with_expert_cache(model, capacity, false, (expert_cache_mib, 0))
+        }
+    }
+
     #[test]
     #[ignore = "requires the Inkling 2 Mini GGUF and a CUDA device"]
     fn greedy_matches_decode_and_reuses_three_turns() -> Result<()> {
@@ -617,7 +654,7 @@ mod tests {
         let model = Model::load(&path)?;
         let tokenizer = Tokenizer::load(&path)?;
         let template = ChatTemplate::new(tokenizer.chat_template())?;
-        let mut state = CudaState::with_expert_cache(&model, 768, false, (2048, 0))?;
+        let mut state = cuda_state(&model, 768, 2048)?;
         let draft = std::env::var_os("BUCLE_TEST_DRAFT");
         if let Some(path) = &draft {
             state.attach_drafter(path.as_ref())?;
@@ -692,7 +729,7 @@ mod tests {
         // Longer than the sliding ring, so checkpoints include the rings. The engine's
         // rewind test covers rows overwritten after the checkpoint.
         let capacity = 2048;
-        let mut state = CudaState::with_expert_cache(&model, capacity, false, (2048, 0))?;
+        let mut state = cuda_state(&model, capacity, 2048)?;
         let draft = std::env::var_os("BUCLE_TEST_DRAFT");
         if let Some(path) = &draft {
             state.attach_drafter(path.as_ref())?;
