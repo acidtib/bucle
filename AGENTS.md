@@ -78,7 +78,7 @@ These apply to everything you write: code, comments, docs, commit messages, PR d
 ## Working with this project
 
 - **Tickets and state.** GitHub issues on `acidtib/bucle` are the ticket system, grouped by milestone.
-  File new work as an issue and close it when the change lands. The current milestone report in `docs/`
+  Write them as `docs/tickets.md` describes, file new work as an issue and close it when the change lands. The current milestone report in `docs/`
   (for example `docs/milestone-4-report.md`) records what was measured and why; read it before starting.
 - **Decide technical next steps yourself.** Pick the next step toward the goal in `README.md` and proceed.
   Ask the human only about pushing, quality trade-offs (for example a lower dense precision), dependencies,
