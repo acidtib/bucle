@@ -15,9 +15,6 @@ const MIX_THREADS: u32 = 1024;
 const WIDE_ROWS: u32 = 512;
 /// Threads per block for those rows.
 const WIDE_THREADS: u32 = 512;
-/// Prefill chunk. Each visit reads every routed expert once per chunk, so wider chunks
-/// cut CPU miss reads; 64 was fastest on two cards (8: 40.0, 32: 46.7, 64: 48.3,
-/// 128: 47.7 Q8_0 prose tokens/s).
 /// Most tokens one `verify` call takes.
 const VERIFY_TOKENS: usize = 64;
 /// Tokens per prefill chunk. Larger chunks fill the tiled kernels and spread per-visit
@@ -26,15 +23,6 @@ const VERIFY_TOKENS: usize = 64;
 /// 82.8 s at 256 and 89.8 s at 512; 1,024 ran out of VRAM at a 16k context.
 const PREFILL_CHUNK: usize = 256;
 const _: () = assert!(PREFILL_CHUNK >= VERIFY_TOKENS);
-pub static PROBE: [std::sync::atomic::AtomicU64; 8] =
-    [const { std::sync::atomic::AtomicU64::new(0) }; 8];
-fn probe(i: usize, since: Instant) {
-    PROBE[i].fetch_add(
-        since.elapsed().as_nanos() as u64,
-        std::sync::atomic::Ordering::Relaxed,
-    );
-}
-thread_local! { static LAST: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) }; }
 const MIX_EPSILON: f32 = 1e-6;
 /// `max_projections` in the kernel.
 const MAX_PROJECTIONS: usize = 8;
@@ -80,7 +68,7 @@ mod experts;
 mod weights;
 
 use device::{Device, THREADS, grid, launch};
-use expert_cache::{ExpertCache, HitBuffers};
+use expert_cache::{Admission, ExpertCache, HitBuffers};
 use experts::{ExpertWeights, ExpertWork};
 use weights::{
     Controller, KIND_F32_COLUMNS, KIND_MX8_REPACKED, KIND_NV4_REPACKED, KIND_Q8_REPACKED,
@@ -161,6 +149,86 @@ impl ExpertBuffers {
                 .then(|| HitBuffers::new(device, width, top * batch))
                 .transpose()?,
         })
+    }
+}
+
+/// One prefill chunk's residual stream and block state while its visits run.
+struct ChunkRun {
+    chunk: Chunk,
+    position: usize,
+    rows: Logits,
+    /// Index into `CudaState::expert_buffers`; `buffers` returns there when it ends.
+    buffer_set: usize,
+    cur: Hidden,
+    blocks: Vec<Hidden>,
+    stack: Vector,
+    prelude: Option<(Hidden, usize)>,
+    bank: Vec<Hidden>,
+    bank_stack: Option<Vector>,
+    trace: Option<Vec<Vec<Vec<f32>>>>,
+    recorded: Option<Vec<Vec<usize>>>,
+    taps: Vec<usize>,
+    features: Option<Vector>,
+    buffers: ExpertBuffers,
+    handoff: Option<Handoff>,
+}
+
+/// A visit between its dense phase and its post phase.
+struct Handoff {
+    /// The MoE input on the device, for cache hits.
+    mlp: Vector,
+    downloaded: CudaEvent,
+    events: VisitEvents,
+    admissions: Vec<Admission>,
+    hits: bool,
+    expert_begin: Instant,
+}
+
+/// Copies `rows` into the drafter's buffer if the drafter taps visit `tap`.
+fn capture(
+    device: &Device,
+    taps: &[usize],
+    tap: usize,
+    rows: &Vector,
+    features: &mut Option<Vector>,
+    len: usize,
+) -> Result<()> {
+    if let (Some(features), Some(slot)) = (
+        features.as_mut(),
+        taps.iter().position(|&visit| visit == tap),
+    ) {
+        let mut view = features
+            .try_slice_mut(slot * len..(slot + 1) * len)
+            .context("drafter tap buffer")?;
+        device.stream.memcpy_dtod(rows, &mut view)?;
+    }
+    Ok(())
+}
+
+/// A visit's host experts, alongside the uploads of its cache admissions.
+fn compute_experts(
+    model: &Model,
+    layer: &Layer,
+    work: &mut ExpertWork,
+    cache: Option<&mut ExpertCache>,
+    admissions: Vec<Admission>,
+    inputs: &[f32],
+    timing: Option<&mut ExpertTiming>,
+) -> Result<()> {
+    let weights = ExpertWeights {
+        gate_up: layer.gate_up.expert_rows(model.expert_map())?,
+        down: layer.down.expert_rows(model.expert_map())?,
+        hidden: layer.expert_width,
+        top: layer.experts_used,
+    };
+    let compute = || work.compute(&model.config, &weights, inputs, timing);
+    match cache {
+        Some(cache) if !admissions.is_empty() => {
+            let (cpu, upload) = rayon::join(compute, || cache.upload_all(model, layer, admissions));
+            cpu?;
+            upload
+        }
+        _ => compute(),
     }
 }
 
@@ -270,7 +338,8 @@ pub struct CudaState<'a> {
     forced_routes: Option<Routes>,
     recorded_routes: Option<Vec<usize>>,
     timing: Timing,
-    expert_buffers: Option<ExpertBuffers>,
+    /// One set per prefill chunk in flight.
+    expert_buffers: [Option<ExpertBuffers>; 2],
     expert_work: ExpertWork,
     expert_cache: Option<ExpertCache>,
     /// While verifying: the chunk's start position and its convolution inputs.
@@ -1092,7 +1161,7 @@ impl<'a> CudaState<'a> {
             forced_routes: None,
             recorded_routes: None,
             timing,
-            expert_buffers: None,
+            expert_buffers: [None, None],
             expert_work: ExpertWork::default(),
             expert_cache,
             pending: None,
@@ -1372,33 +1441,73 @@ impl<'a> CudaState<'a> {
         );
         check_route_coverage(self.forced_routes.as_ref(), self.position + ids.len())?;
         let mut output = Output::default();
-        let chunks = ids.len().div_ceil(PREFILL_CHUNK);
-        for (index, ids) in ids.chunks(PREFILL_CHUNK).enumerate() {
-            let rows = match logits {
-                Logits::Last if index + 1 < chunks => Logits::Skip,
-                rows => rows,
-            };
-            self.run_chunk(ids, trace, rows, &mut output)?;
-            if self.pending.is_none() {
-                self.extend_drafter(ids.len())?;
+        let chunks: Vec<&[usize]> = ids.chunks(PREFILL_CHUNK).collect();
+        let rows = |index: usize| match logits {
+            Logits::Last if index + 1 < chunks.len() => Logits::Skip,
+            rows => rows,
+        };
+        let visits = self.model.schedule.visits().len();
+        let mut index = 0;
+        while let Some(&first) = chunks.get(index) {
+            let second = chunks.get(index + 1).filter(|_| self.pending.is_none());
+            let mut runs = vec![self.begin_chunk(first, self.position, trace, rows(index), 0)?];
+            if let Some(&second) = second {
+                let position = self.position + first.len();
+                runs.push(self.begin_chunk(second, position, trace, rows(index + 1), 1)?);
             }
-            self.position += ids.len();
+            match runs.as_mut_slice() {
+                [run] => {
+                    for visit in 0..visits {
+                        self.visit_dense(run, visit)?;
+                        self.visit_launch(run, visit)?;
+                        self.visit_experts(run, visit, None)?;
+                        self.visit_post(run, visit)?;
+                    }
+                }
+                // Two chunks in flight: one chunk's host experts run while the GPU
+                // works on the other's dense phase. Each slot still sees the earlier
+                // chunk first at every K/V append and convolution, since `a` finishes
+                // a visit's dense phase before `b` starts it and its post phase before
+                // `b`'s, so only the order of independent work changes.
+                [a, b] => {
+                    self.visit_dense(a, 0)?;
+                    for visit in 0..visits {
+                        self.visit_launch(a, visit)?;
+                        self.visit_experts(a, visit, Some((b, visit)))?;
+                        self.visit_post(a, visit)?;
+                        self.visit_launch(b, visit)?;
+                        let next = (visit + 1 < visits).then_some((&mut *a, visit + 1));
+                        self.visit_experts(b, visit, next)?;
+                        self.visit_post(b, visit)?;
+                    }
+                }
+                _ => bail!("too many prefill chunks in flight"),
+            }
+            for run in runs {
+                let rows = run.chunk.batch as usize;
+                self.finish_chunk(run, &mut output)?;
+                if self.pending.is_none() {
+                    self.extend_drafter(rows)?;
+                }
+                self.position += rows;
+                index += 1;
+            }
         }
         Ok(output)
     }
 
-    fn run_chunk(
+    /// Embeds one chunk and sets up its residual stream.
+    fn begin_chunk(
         &mut self,
         ids: &[usize],
+        position: usize,
         trace: bool,
         rows: Logits,
-        output: &mut Output,
-    ) -> Result<()> {
+        buffer_set: usize,
+    ) -> Result<ChunkRun> {
         let model = self.model;
         let config = &model.config;
         let device = &self.device;
-        let timing = &mut self.timing;
-        let position = self.position;
         let batch = ids.len();
         let chunk = Chunk {
             position: position as u32,
@@ -1406,533 +1515,713 @@ impl<'a> CudaState<'a> {
             keep_history: self.pending.is_none(),
         };
         let width = config.width as u32;
-        let kernel = config.kernel as u32;
         let len = config.width * batch;
-        timing.tokens += batch;
-        let initial = timing.event(device)?;
+        self.timing.tokens += batch;
+        let initial = self.timing.event(device)?;
         let raw = device.gather(&self.embedding, ids)?;
-        let mut cur = Arc::new(device.norm(
+        let cur = Arc::new(device.norm(
             &raw,
             Some(&self.embedding_norm),
             (width, chunk.batch),
             config.epsilon,
         )?);
-        timing.dense += Timing::seconds(&initial, &timing.event(device)?)?;
-        let mut blocks = Vec::new();
-        let mut stack = device.buffer(len * (model.schedule.visits().len() + 1))?;
-        let mut prelude: Option<(Hidden, usize)> = None;
-        let mut bank = Vec::new();
-        let mut bank_stack = None;
-        let mut trace = trace.then(|| vec![Vec::new(); batch]);
-        let mut recorded = self
-            .recorded_routes
-            .as_ref()
-            .map(|_| vec![Vec::new(); batch]);
+        self.timing.dense += Timing::seconds(&initial, &self.timing.event(device)?)?;
+        let stack = device.buffer(len * (model.schedule.visits().len() + 1))?;
         let taps = self
             .drafter
             .as_ref()
             .map(|drafter| drafter.taps.clone())
             .unwrap_or_default();
-        let mut features = (!taps.is_empty())
+        let features = (!taps.is_empty())
             .then(|| device.buffer::<f32>(taps.len() * len))
             .transpose()?;
-        let capture = |tap: usize, rows: &Vector, features: &mut Option<Vector>| -> Result<()> {
-            if let (Some(features), Some(slot)) = (
-                features.as_mut(),
-                taps.iter().position(|&visit| visit == tap),
-            ) {
-                let mut view = features
-                    .try_slice_mut(slot * len..(slot + 1) * len)
-                    .context("drafter tap buffer")?;
-                device.stream.memcpy_dtod(rows, &mut view)?;
+        let top = model
+            .layers
+            .iter()
+            .map(|layer| layer.experts_used)
+            .max()
+            .context("model has no layers")?;
+        let slot = self
+            .expert_buffers
+            .get_mut(buffer_set)
+            .context("expert buffer set")?;
+        let buffers = match slot.take() {
+            Some(buffers) if buffers.chosen.len() == top * batch && buffers.input.len() == len => {
+                buffers
             }
-            Ok(())
-        };
-        for (visit_index, visit) in model.schedule.visits().iter().enumerate() {
-            let layer = model
-                .layers
-                .get(visit.layer)
-                .context("invalid physical layer")?;
-            let weights = self
-                .layers
-                .get(visit.layer)
-                .context("missing CUDA weights")?;
-            let slot = self
-                .slots
-                .get_mut(visit.slot)
-                .context("invalid cache slot")?;
-            let dense_begin = timing.event(device)?;
-            if visit.layer == model.schedule.start {
-                if visit.pass == 0 {
-                    prelude = Some((cur.clone(), blocks.len()));
-                } else {
-                    let (prelude, count) = prelude.as_ref().context("missing prelude")?;
-                    bank = blocks.drain(*count..).skip(1).collect();
-                    bank.push(std::mem::replace(&mut cur, prelude.clone()));
-                    // The bank is fixed for the whole pass, so pack it once.
-                    bank_stack = Some(device.pack(&bank, len)?);
-                }
-            }
-            // Taps read the residual stream entering the visit (after the loop reset).
-            capture(visit_index, &cur, &mut features)?;
-            let messages = if visit.pass > 0 {
-                weights
-                    .messages
-                    .as_ref()
-                    .map(|(queries, controllers)| {
-                        let stack = bank_stack.as_ref().context("missing message bank")?;
-                        let sources = Sources {
-                            stack,
-                            blocks: bank.len(),
-                            partial: None,
-                        };
-                        Ok::<_, anyhow::Error>((sources, queries, controllers))
-                    })
-                    .transpose()?
-            } else {
-                None
-            };
-            let control = |input: &Vector, stream: usize| -> Result<Option<Vector>> {
-                let Some((sources, queries, controllers)) = &messages else {
-                    return Ok(None);
-                };
-                let message = device.mix(*sources, (queries, stream), width, chunk.batch)?;
-                let controller = controllers.get(stream).context("missing controller")?;
-                Ok(Some(device.control(
-                    input,
-                    &message,
-                    controller,
-                    chunk.batch,
-                )?))
-            };
-            let attn_sources = weights.attention_query.as_ref().map(|_| Sources {
-                stack: &stack,
-                blocks: blocks.len(),
-                partial: Some(&cur),
-            });
-            let shared = match (&weights.attention_query, &attn_sources) {
-                (Some(query), Some(sources)) if layer.sliding => {
-                    Arc::new(device.mix(*sources, (query, 0), width, chunk.batch)?)
-                }
-                _ => cur.clone(),
-            };
-            let input = |stream: usize, norm: &Vector| -> Result<Vector> {
-                let base = match (&weights.attention_query, &attn_sources) {
-                    (Some(query), Some(sources)) if !layer.sliding => {
-                        Arc::new(device.mix(*sources, (query, stream), width, chunk.batch)?)
-                    }
-                    _ => shared.clone(),
-                };
-                let controlled = control(&base, stream)?;
-                device.norm(
-                    controlled.as_ref().unwrap_or(&base),
-                    Some(norm),
-                    (width, chunk.batch),
-                    config.epsilon,
-                )
-            };
-            let [norm_q, norm_k, norm_v] = &weights.attention_norm;
-            let in_q = input(0, norm_q)?;
-            let distinct = !layer.sliding || messages.is_some();
-            let in_k = distinct.then(|| input(1, norm_k)).transpose()?;
-            let in_v = distinct.then(|| input(2, norm_v)).transpose()?;
-            let in_k = in_k.as_ref().unwrap_or(&in_q);
-            let in_v = in_v.as_ref().unwrap_or(&in_q);
-            let head_width = layer.head_width as u32;
-            let rel_width = config.rel_width as u32;
-            let tau = (
-                config.log_floor,
-                if layer.sliding { 0.0 } else { config.log_alpha },
-                chunk.position,
-            );
-            // Group the projections by input; without distinct inputs all share in_q.
-            let mut groups: Vec<(&Vector, Vec<&Matrix>)> = vec![(
-                &in_q,
-                vec![&weights.q, &weights.relative, &weights.sink, &weights.gate],
-            )];
-            let k_group = if distinct {
-                groups.push((in_k, Vec::new()));
-                groups.len() - 1
-            } else {
-                0
-            };
-            let v_group = if distinct {
-                groups.push((in_v, Vec::new()));
-                groups.len() - 1
-            } else {
-                0
-            };
-            for (group, matrix) in [(k_group, &weights.k), (v_group, &weights.v)]
-                .into_iter()
-                .chain(
-                    weights
-                        .dynamic
-                        .iter()
-                        .flat_map(|[k, v]| [(k_group, k), (v_group, v)]),
-                )
-            {
-                groups
-                    .get_mut(group)
-                    .context("projection group")?
-                    .1
-                    .push(matrix);
-            }
-            let mut outputs = Vec::new();
-            for (input, matrices) in &groups {
-                outputs.push(
-                    device
-                        .mats(matrices, input, (chunk.batch, chunk.tiled()))?
-                        .into_iter(),
-                );
-            }
-            let mut take = |group: usize| -> Result<Vector> {
-                outputs
-                    .get_mut(group)
-                    .and_then(Iterator::next)
-                    .context("missing projection output")
-            };
-            let q = take(0)?;
-            let relative = take(0)?;
-            let sinks = take(0)?;
-            let gating = take(0)?;
-            let k = take(k_group)?;
-            let v = take(v_group)?;
-            let dynamic = match weights.dynamic {
-                Some(_) => Some((take(k_group)?, take(v_group)?)),
-                None => None,
-            };
-            let [conv_k, conv_v, conv_attention, conv_mlp] = &weights.conv;
-            let [history_k, history_v, history_attention, history_mlp] = &mut slot.conv;
-            if let Some((_, rows)) = &mut self.pending {
-                rows.push((visit.slot, 0, device.copy(&k)?));
-            }
-            let k = device.conv(
-                &k,
-                conv_k,
-                history_k,
-                dynamic.as_ref().map(|(k, _)| (k, head_width)),
-                chunk,
-                kernel,
-            )?;
-            if let Some((_, rows)) = &mut self.pending {
-                rows.push((visit.slot, 1, device.copy(&v)?));
-            }
-            let v = device.conv(
-                &v,
-                conv_v,
-                history_v,
-                dynamic.as_ref().map(|(_, v)| (v, head_width)),
-                chunk,
-                kernel,
-            )?;
-            let shape = (head_width, chunk.batch);
-            let q = device.normalize(
-                &q,
-                Some(&weights.q_scale),
-                shape,
-                (MIX_EPSILON, config.qk_clip),
-                tau,
-            )?;
-            let k = device.normalize(
-                &k,
-                None,
-                shape,
-                (MIX_EPSILON, config.qk_clip),
-                (1.0, 0.0, 0),
-            )?;
-            let v = device.norm(&v, None, shape, config.epsilon)?;
-            let relative = device.normalize(
-                &relative,
-                Some(&weights.relative_scale),
-                (rel_width, chunk.batch),
-                (MIX_EPSILON, config.rel_clip),
-                tau,
-            )?;
-
-            let attention_begin = timing.event(device)?;
-            let heads = layer.heads as u32;
-            let kv_heads = layer.kv_heads as u32;
-            let window = if layer.sliding {
-                config.window as u32
-            } else {
-                self.capacity as u32
-            };
-            let extent = if layer.sliding {
-                config.window as u32
-            } else {
-                config.rel_extent as u32
-            };
-            let kv_width = head_width * kv_heads;
-            let capacity = slot.capacity as u32;
-            launch!(
+            _ => ExpertBuffers::new(
                 device,
-                append_kv,
-                grid(kv_width.div_ceil(THREADS), chunk.batch, 0),
-                &k,
-                &v,
-                &mut slot.keys,
-                &mut slot.values,
-                &kv_width,
-                &capacity,
-                &chunk.position
-            );
-            let attention = device.attend(
-                [
-                    &q,
-                    &relative,
-                    &sinks,
-                    &weights.relative_bias,
-                    &slot.keys,
-                    &slot.values,
-                ],
-                [
-                    head_width, heads, kv_heads, rel_width, extent, capacity, window,
-                ],
-                // A long prefill chunk already fills the GPU with heads x tokens blocks.
-                (
-                    chunk.position,
-                    chunk.batch,
-                    if chunk.batch <= SPLIT_BATCH {
-                        ATTEND_SPLIT
-                    } else {
-                        window
-                    },
-                ),
-            )?;
-            let attention_end = timing.event(device)?;
-
-            let gated = device.pointwise(&attention, &gating, true)?;
-            let projected =
-                device.mat(&weights.attention_out, &gated, (chunk.batch, chunk.tiled()))?;
-            let attention = device.conv(
-                &projected,
-                conv_attention,
-                history_attention,
-                None,
-                chunk,
-                kernel,
-            )?;
-            if let Some((_, rows)) = &mut self.pending {
-                rows.push((visit.slot, 2, device.copy(&projected)?));
-            }
-            if visit.layer.is_multiple_of(config.block) {
-                let index = blocks.len();
-                let mut view = stack
-                    .try_slice_mut(index * len..(index + 1) * len)
-                    .context("mix block stack is too small")?;
-                device.stream.memcpy_dtod(cur.as_ref(), &mut view)?;
-                blocks.push(std::mem::replace(&mut cur, Arc::new(attention)));
-            } else {
-                cur = Arc::new(device.pointwise(&cur, &attention, false)?);
-            }
-            let sources = Sources {
-                stack: &stack,
-                blocks: blocks.len(),
-                partial: Some(&cur),
-            };
-            let mlp = device.mix(sources, (&weights.mlp_query, 0), width, chunk.batch)?;
-            let controlled = control(&mlp, 3)?;
-            let mlp = device.norm(
-                controlled.as_ref().unwrap_or(&mlp),
-                Some(&weights.mlp_norm),
-                (width, chunk.batch),
-                config.epsilon,
-            )?;
-            let logits = device.mat(&weights.router, &mlp, (chunk.batch, chunk.tiled()))?;
-            let top = layer.experts_used;
-            let forced = self
-                .forced_routes
-                .as_ref()
-                .map(|routes| {
-                    let mut ids = Vec::with_capacity(batch * top);
-                    for route in routes
-                        .get(position..position + batch)
-                        .context("missing forced route positions")?
-                    {
-                        ids.extend(
-                            route
-                                .get(visit_index)
-                                .context("missing forced route visit")?
-                                .iter()
-                                .map(|&id| id as u32),
-                        );
-                    }
-                    Ok::<_, anyhow::Error>(device.stream.clone_htod(&ids)?)
-                })
-                .transpose()?;
-            let scale = if config.expert_scale == 0.0 {
-                1.0
-            } else {
-                config.expert_scale
-            };
-            let (chosen, mixing) = device.routes(
-                &logits,
-                weights.router_bias.as_ref(),
-                forced.as_ref(),
-                (weights.router.rows, top as u32, chunk.batch),
-                scale,
-            )?;
-            let transfer_begin = timing.event(device)?;
-
-            if !self.expert_buffers.as_ref().is_some_and(|buffers| {
-                buffers.chosen.len() == chosen.len() && buffers.input.len() == mlp.len()
-            }) {
-                self.expert_buffers = Some(ExpertBuffers::new(
-                    device,
-                    config.width,
-                    top,
-                    batch,
-                    self.expert_cache.is_some(),
-                )?);
-            }
-            let buffers = self
-                .expert_buffers
-                .as_mut()
-                .context("missing CUDA expert buffers")?;
-            device.stream.memcpy_dtoh(&mlp, &mut buffers.input)?;
-            device.stream.memcpy_dtoh(&chosen, &mut buffers.chosen)?;
-            device.stream.memcpy_dtoh(&mixing, &mut buffers.weights)?;
-            // Without event tracking cudarc no longer records the pinned buffers'
-            // events, so `as_slice` would not wait for these copies. This also
-            // orders the previous visit's uploads from the pinned buffers before
-            // the host rewrites them.
-            let downloaded = device
-                .stream
-                .record_event(Some(CUevent_flags::CU_EVENT_BLOCKING_SYNC))?;
-            let transfer_end = timing.event(device)?;
-            let wait_begin = Instant::now();
-            if let Some(last) = LAST.with(|c| c.get()) {
-                probe(0, last);
-            }
-            downloaded.synchronize()?;
-            let inputs = buffers.input.as_slice()?;
-            let choices = buffers.chosen.as_slice()?;
-            let scales = buffers.weights.as_slice()?;
-            let destination = buffers.output.as_mut_slice()?;
-            let expert_begin = Instant::now();
-            let work = &mut self.expert_work;
-            work.group(choices);
-            let hit_begin = timing.event(device)?;
-            let (admissions, hits) = match (&mut self.expert_cache, &mut buffers.hits) {
-                (Some(cache), Some(buffers)) => cache.launch_hits(
-                    device,
-                    buffers,
-                    (&mlp, inputs),
-                    work,
-                    (config, Some((model, layer))),
-                    (visit.layer, position, top, chunk.tiled()),
-                )?,
-                _ => (Vec::new(), false),
-            };
-            let hit_end = if hits { timing.event(device)? } else { None };
-            probe(1, expert_begin);
-            let compute_begin = Instant::now();
-            let weights = ExpertWeights {
-                gate_up: layer.gate_up.expert_rows(model.expert_map())?,
-                down: layer.down.expert_rows(model.expert_map())?,
-                hidden: layer.expert_width,
-                top,
-            };
-            let mut compute = || {
-                work.compute(
-                    config,
-                    &weights,
-                    inputs,
-                    timing.enabled.then_some(&mut timing.expert_phases),
-                )
-            };
-            if let (Some(cache), false) = (&mut self.expert_cache, admissions.is_empty()) {
-                let (cpu, upload) =
-                    rayon::join(compute, || cache.upload_all(model, layer, admissions));
-                cpu?;
-                upload?;
-            } else {
-                compute()?;
-            }
-
-            let hit_wait = Instant::now();
-            probe(2, compute_begin);
-            let gpu_output = buffers
-                .hits
-                .as_ref()
-                .filter(|_| hits)
-                .map(|buffers| buffers.output())
-                .transpose()?;
-            let merge_begin = Instant::now();
-            let second_output = self
-                .expert_cache
-                .as_ref()
-                .map(ExpertCache::second_output)
-                .transpose()?
-                .flatten();
-            work.merge(
                 config.width,
                 top,
-                scales,
-                [gpu_output, second_output],
-                destination,
-            )?;
-            let merge_end = Instant::now();
-            probe(3, hit_wait);
-            probe(4, wait_begin);
-            if timing.enabled {
-                timing.expert_phases.download_wait +=
-                    expert_begin.duration_since(wait_begin).as_secs_f64();
-                timing.expert_phases.merge_workers +=
-                    merge_end.duration_since(merge_begin).as_secs_f64();
-                timing.expert_phases.hit_wait += merge_begin.duration_since(hit_wait).as_secs_f64();
-                timing.expert += merge_end.duration_since(expert_begin).as_secs_f64();
-            }
-            if let Some(recorded) = &mut recorded {
-                for (dest, row) in recorded.iter_mut().zip(choices.chunks_exact(top)) {
-                    dest.extend(row.iter().map(|&id| id as usize));
-                }
-            }
+                batch,
+                self.expert_cache.is_some(),
+            )?,
+        };
+        Ok(ChunkRun {
+            chunk,
+            position,
+            rows,
+            buffer_set,
+            cur,
+            blocks: Vec::new(),
+            stack,
+            prelude: None,
+            bank: Vec::new(),
+            bank_stack: None,
+            trace: trace.then(|| vec![Vec::new(); batch]),
+            recorded: self
+                .recorded_routes
+                .as_ref()
+                .map(|_| vec![Vec::new(); batch]),
+            taps,
+            features,
+            buffers,
+            handoff: None,
+        })
+    }
 
-            let upload_begin = timing.event(device)?;
-            let tail = Instant::now();
-            device
-                .stream
-                .memcpy_htod(&buffers.output, &mut buffers.device_output)?;
-            let upload_end = timing.event(device)?;
-            let mlp_out = device.conv(
-                &buffers.device_output,
-                conv_mlp,
-                history_mlp,
-                None,
-                chunk,
-                kernel,
-            )?;
-            if let Some((_, rows)) = &mut self.pending {
-                rows.push((visit.slot, 3, device.copy(&buffers.device_output)?));
+    /// One visit up to its experts: the loop reset, the attention path, the MLP mix and
+    /// the router, ending with the queued download of the expert inputs and routes.
+    fn visit_dense(&mut self, run: &mut ChunkRun, visit_index: usize) -> Result<()> {
+        let model = self.model;
+        let config = &model.config;
+        let device = &self.device;
+        let timing = &mut self.timing;
+        let chunk = run.chunk;
+        let position = run.position;
+        let batch = chunk.batch as usize;
+        let width = config.width as u32;
+        let kernel = config.kernel as u32;
+        let len = config.width * batch;
+        let visit = model
+            .schedule
+            .visits()
+            .get(visit_index)
+            .context("invalid visit")?;
+        let layer = model
+            .layers
+            .get(visit.layer)
+            .context("invalid physical layer")?;
+        let weights = self
+            .layers
+            .get(visit.layer)
+            .context("missing CUDA weights")?;
+        let slot = self
+            .slots
+            .get_mut(visit.slot)
+            .context("invalid cache slot")?;
+        let dense_begin = timing.event(device)?;
+        if visit.layer == model.schedule.start {
+            if visit.pass == 0 {
+                run.prelude = Some((run.cur.clone(), run.blocks.len()));
+            } else {
+                let (prelude, count) = run.prelude.as_ref().context("missing prelude")?;
+                run.bank = run.blocks.drain(*count..).skip(1).collect();
+                run.bank
+                    .push(std::mem::replace(&mut run.cur, prelude.clone()));
+                // The bank is fixed for the whole pass, so pack it once.
+                run.bank_stack = Some(device.pack(&run.bank, len)?);
             }
-            cur = Arc::new(device.pointwise(&cur, &mlp_out, false)?);
-            let dense_end = timing.event(device)?;
-            if timing.enabled {
-                timing.pending.push(VisitEvents {
-                    dense_begin,
-                    attention_begin,
-                    attention_end,
-                    transfer_begin,
-                    transfer_end,
-                    hit_begin,
-                    hit_end,
-                    upload_begin,
-                    upload_end,
-                    dense_end,
-                });
-            }
-            if let Some(trace) = &mut trace {
-                let rows = device.stream.clone_dtoh(&*cur)?;
-                for (dest, row) in trace.iter_mut().zip(rows.chunks_exact(config.width)) {
-                    dest.push(row.to_vec());
-                }
-            }
-            timing.sample(device)?;
-            probe(5, tail);
-            LAST.with(|c| c.set(Some(Instant::now())));
         }
-        LAST.with(|c| c.set(None));
+        // Taps read the residual stream entering the visit (after the loop reset).
+        capture(
+            device,
+            &run.taps,
+            visit_index,
+            &run.cur,
+            &mut run.features,
+            len,
+        )?;
+        let messages = if visit.pass > 0 {
+            weights
+                .messages
+                .as_ref()
+                .map(|(queries, controllers)| {
+                    let stack = run.bank_stack.as_ref().context("missing message bank")?;
+                    let sources = Sources {
+                        stack,
+                        blocks: run.bank.len(),
+                        partial: None,
+                    };
+                    Ok::<_, anyhow::Error>((sources, queries, controllers))
+                })
+                .transpose()?
+        } else {
+            None
+        };
+        let control = |input: &Vector, stream: usize| -> Result<Option<Vector>> {
+            let Some((sources, queries, controllers)) = &messages else {
+                return Ok(None);
+            };
+            let message = device.mix(*sources, (queries, stream), width, chunk.batch)?;
+            let controller = controllers.get(stream).context("missing controller")?;
+            Ok(Some(device.control(
+                input,
+                &message,
+                controller,
+                chunk.batch,
+            )?))
+        };
+        let attn_sources = weights.attention_query.as_ref().map(|_| Sources {
+            stack: &run.stack,
+            blocks: run.blocks.len(),
+            partial: Some(&run.cur),
+        });
+        let shared = match (&weights.attention_query, &attn_sources) {
+            (Some(query), Some(sources)) if layer.sliding => {
+                Arc::new(device.mix(*sources, (query, 0), width, chunk.batch)?)
+            }
+            _ => run.cur.clone(),
+        };
+        let input = |stream: usize, norm: &Vector| -> Result<Vector> {
+            let base = match (&weights.attention_query, &attn_sources) {
+                (Some(query), Some(sources)) if !layer.sliding => {
+                    Arc::new(device.mix(*sources, (query, stream), width, chunk.batch)?)
+                }
+                _ => shared.clone(),
+            };
+            let controlled = control(&base, stream)?;
+            device.norm(
+                controlled.as_ref().unwrap_or(&base),
+                Some(norm),
+                (width, chunk.batch),
+                config.epsilon,
+            )
+        };
+        let [norm_q, norm_k, norm_v] = &weights.attention_norm;
+        let in_q = input(0, norm_q)?;
+        let distinct = !layer.sliding || messages.is_some();
+        let in_k = distinct.then(|| input(1, norm_k)).transpose()?;
+        let in_v = distinct.then(|| input(2, norm_v)).transpose()?;
+        let in_k = in_k.as_ref().unwrap_or(&in_q);
+        let in_v = in_v.as_ref().unwrap_or(&in_q);
+        let head_width = layer.head_width as u32;
+        let rel_width = config.rel_width as u32;
+        let tau = (
+            config.log_floor,
+            if layer.sliding { 0.0 } else { config.log_alpha },
+            chunk.position,
+        );
+        // Group the projections by input; without distinct inputs all share in_q.
+        let mut groups: Vec<(&Vector, Vec<&Matrix>)> = vec![(
+            &in_q,
+            vec![&weights.q, &weights.relative, &weights.sink, &weights.gate],
+        )];
+        let k_group = if distinct {
+            groups.push((in_k, Vec::new()));
+            groups.len() - 1
+        } else {
+            0
+        };
+        let v_group = if distinct {
+            groups.push((in_v, Vec::new()));
+            groups.len() - 1
+        } else {
+            0
+        };
+        for (group, matrix) in [(k_group, &weights.k), (v_group, &weights.v)]
+            .into_iter()
+            .chain(
+                weights
+                    .dynamic
+                    .iter()
+                    .flat_map(|[k, v]| [(k_group, k), (v_group, v)]),
+            )
+        {
+            groups
+                .get_mut(group)
+                .context("projection group")?
+                .1
+                .push(matrix);
+        }
+        let mut outputs = Vec::new();
+        for (input, matrices) in &groups {
+            outputs.push(
+                device
+                    .mats(matrices, input, (chunk.batch, chunk.tiled()))?
+                    .into_iter(),
+            );
+        }
+        let mut take = |group: usize| -> Result<Vector> {
+            outputs
+                .get_mut(group)
+                .and_then(Iterator::next)
+                .context("missing projection output")
+        };
+        let q = take(0)?;
+        let relative = take(0)?;
+        let sinks = take(0)?;
+        let gating = take(0)?;
+        let k = take(k_group)?;
+        let v = take(v_group)?;
+        let dynamic = match weights.dynamic {
+            Some(_) => Some((take(k_group)?, take(v_group)?)),
+            None => None,
+        };
+        let [conv_k, conv_v, conv_attention, _] = &weights.conv;
+        let [history_k, history_v, history_attention, _] = &mut slot.conv;
+        if let Some((_, rows)) = &mut self.pending {
+            rows.push((visit.slot, 0, device.copy(&k)?));
+        }
+        let k = device.conv(
+            &k,
+            conv_k,
+            history_k,
+            dynamic.as_ref().map(|(k, _)| (k, head_width)),
+            chunk,
+            kernel,
+        )?;
+        if let Some((_, rows)) = &mut self.pending {
+            rows.push((visit.slot, 1, device.copy(&v)?));
+        }
+        let v = device.conv(
+            &v,
+            conv_v,
+            history_v,
+            dynamic.as_ref().map(|(_, v)| (v, head_width)),
+            chunk,
+            kernel,
+        )?;
+        let shape = (head_width, chunk.batch);
+        let q = device.normalize(
+            &q,
+            Some(&weights.q_scale),
+            shape,
+            (MIX_EPSILON, config.qk_clip),
+            tau,
+        )?;
+        let k = device.normalize(
+            &k,
+            None,
+            shape,
+            (MIX_EPSILON, config.qk_clip),
+            (1.0, 0.0, 0),
+        )?;
+        let v = device.norm(&v, None, shape, config.epsilon)?;
+        let relative = device.normalize(
+            &relative,
+            Some(&weights.relative_scale),
+            (rel_width, chunk.batch),
+            (MIX_EPSILON, config.rel_clip),
+            tau,
+        )?;
+
+        let attention_begin = timing.event(device)?;
+        let heads = layer.heads as u32;
+        let kv_heads = layer.kv_heads as u32;
+        let window = if layer.sliding {
+            config.window as u32
+        } else {
+            self.capacity as u32
+        };
+        let extent = if layer.sliding {
+            config.window as u32
+        } else {
+            config.rel_extent as u32
+        };
+        let kv_width = head_width * kv_heads;
+        let capacity = slot.capacity as u32;
+        launch!(
+            device,
+            append_kv,
+            grid(kv_width.div_ceil(THREADS), chunk.batch, 0),
+            &k,
+            &v,
+            &mut slot.keys,
+            &mut slot.values,
+            &kv_width,
+            &capacity,
+            &chunk.position
+        );
+        let attention = device.attend(
+            [
+                &q,
+                &relative,
+                &sinks,
+                &weights.relative_bias,
+                &slot.keys,
+                &slot.values,
+            ],
+            [
+                head_width, heads, kv_heads, rel_width, extent, capacity, window,
+            ],
+            // A long prefill chunk already fills the GPU with heads x tokens blocks.
+            (
+                chunk.position,
+                chunk.batch,
+                if chunk.batch <= SPLIT_BATCH {
+                    ATTEND_SPLIT
+                } else {
+                    window
+                },
+            ),
+        )?;
+        let attention_end = timing.event(device)?;
+
+        let gated = device.pointwise(&attention, &gating, true)?;
+        let projected = device.mat(&weights.attention_out, &gated, (chunk.batch, chunk.tiled()))?;
+        let attention = device.conv(
+            &projected,
+            conv_attention,
+            history_attention,
+            None,
+            chunk,
+            kernel,
+        )?;
+        if let Some((_, rows)) = &mut self.pending {
+            rows.push((visit.slot, 2, device.copy(&projected)?));
+        }
+        if visit.layer.is_multiple_of(config.block) {
+            let index = run.blocks.len();
+            let mut view = run
+                .stack
+                .try_slice_mut(index * len..(index + 1) * len)
+                .context("mix block stack is too small")?;
+            device.stream.memcpy_dtod(run.cur.as_ref(), &mut view)?;
+            run.blocks
+                .push(std::mem::replace(&mut run.cur, Arc::new(attention)));
+        } else {
+            run.cur = Arc::new(device.pointwise(&run.cur, &attention, false)?);
+        }
+        let sources = Sources {
+            stack: &run.stack,
+            blocks: run.blocks.len(),
+            partial: Some(&run.cur),
+        };
+        let mlp = device.mix(sources, (&weights.mlp_query, 0), width, chunk.batch)?;
+        let controlled = control(&mlp, 3)?;
+        let mlp = device.norm(
+            controlled.as_ref().unwrap_or(&mlp),
+            Some(&weights.mlp_norm),
+            (width, chunk.batch),
+            config.epsilon,
+        )?;
+        let logits = device.mat(&weights.router, &mlp, (chunk.batch, chunk.tiled()))?;
+        let top = layer.experts_used;
+        let forced = self
+            .forced_routes
+            .as_ref()
+            .map(|routes| {
+                let mut ids = Vec::with_capacity(batch * top);
+                for route in routes
+                    .get(position..position + batch)
+                    .context("missing forced route positions")?
+                {
+                    ids.extend(
+                        route
+                            .get(visit_index)
+                            .context("missing forced route visit")?
+                            .iter()
+                            .map(|&id| id as u32),
+                    );
+                }
+                Ok::<_, anyhow::Error>(device.stream.clone_htod(&ids)?)
+            })
+            .transpose()?;
+        let scale = if config.expert_scale == 0.0 {
+            1.0
+        } else {
+            config.expert_scale
+        };
+        let (chosen, mixing) = device.routes(
+            &logits,
+            weights.router_bias.as_ref(),
+            forced.as_ref(),
+            (weights.router.rows, top as u32, chunk.batch),
+            scale,
+        )?;
+        let transfer_begin = timing.event(device)?;
+        let buffers = &mut run.buffers;
+        let routes = top * batch;
+        let chosen_rows = buffers
+            .chosen
+            .as_mut_slice()?
+            .get_mut(..routes)
+            .context("expert route buffer")?;
+        device.stream.memcpy_dtoh(&mlp, &mut buffers.input)?;
+        device.stream.memcpy_dtoh(&chosen, chosen_rows)?;
+        let weight_rows = buffers
+            .weights
+            .as_mut_slice()?
+            .get_mut(..routes)
+            .context("expert weight buffer")?;
+        device.stream.memcpy_dtoh(&mixing, weight_rows)?;
+        // Without event tracking cudarc no longer records the pinned buffers'
+        // events, so `as_slice` would not wait for these copies. This also
+        // orders the previous visit's uploads from the pinned buffers before
+        // the host rewrites them.
+        let downloaded = device
+            .stream
+            .record_event(Some(CUevent_flags::CU_EVENT_BLOCKING_SYNC))?;
+        let transfer_end = timing.event(device)?;
+        run.handoff = Some(Handoff {
+            mlp,
+            downloaded,
+            events: VisitEvents {
+                dense_begin,
+                attention_begin,
+                attention_end,
+                transfer_begin,
+                transfer_end,
+                hit_begin: None,
+                hit_end: None,
+                upload_begin: None,
+                upload_end: None,
+                dense_end: None,
+            },
+            admissions: Vec::new(),
+            hits: false,
+            expert_begin: Instant::now(),
+        });
+        Ok(())
+    }
+
+    /// Waits for a visit's expert inputs, groups its routes and launches its cache
+    /// hits.
+    fn visit_launch(&mut self, run: &mut ChunkRun, visit_index: usize) -> Result<()> {
+        let model = self.model;
+        let config = &model.config;
+        let device = &self.device;
+        let timing = &mut self.timing;
+        let visit = model
+            .schedule
+            .visits()
+            .get(visit_index)
+            .context("invalid visit")?;
+        let layer = model
+            .layers
+            .get(visit.layer)
+            .context("invalid physical layer")?;
+        let top = layer.experts_used;
+        let routes = top * run.chunk.batch as usize;
+        let handoff = run.handoff.as_mut().context("visit without dense phase")?;
+        let buffers = &mut run.buffers;
+        let wait_begin = Instant::now();
+        handoff.downloaded.synchronize()?;
+        handoff.expert_begin = Instant::now();
+        let inputs = buffers.input.as_slice()?;
+        let choices = buffers
+            .chosen
+            .as_slice()?
+            .get(..routes)
+            .context("expert route buffer")?;
+        let work = &mut self.expert_work;
+        work.group(choices);
+        handoff.events.hit_begin = timing.event(device)?;
+        (handoff.admissions, handoff.hits) = match (&mut self.expert_cache, &mut buffers.hits) {
+            (Some(cache), Some(buffers)) => cache.launch_hits(
+                device,
+                buffers,
+                (&handoff.mlp, inputs),
+                work,
+                (config, Some((model, layer))),
+                (visit.layer, run.position, top, run.chunk.tiled()),
+            )?,
+            _ => (Vec::new(), false),
+        };
+        if handoff.hits {
+            handoff.events.hit_end = timing.event(device)?;
+        }
+        if timing.enabled {
+            timing.expert_phases.download_wait += handoff
+                .expert_begin
+                .duration_since(wait_begin)
+                .as_secs_f64();
+        }
+        Ok(())
+    }
+
+    /// Runs a visit's missed experts on the host and its cache admissions. With `next`,
+    /// this thread queues that chunk's dense phase on the GPU meanwhile.
+    fn visit_experts(
+        &mut self,
+        run: &mut ChunkRun,
+        visit_index: usize,
+        next: Option<(&mut ChunkRun, usize)>,
+    ) -> Result<()> {
+        let model = self.model;
+        let visit = model
+            .schedule
+            .visits()
+            .get(visit_index)
+            .context("invalid visit")?;
+        let layer = model
+            .layers
+            .get(visit.layer)
+            .context("invalid physical layer")?;
+        let handoff = run.handoff.as_mut().context("visit without dense phase")?;
+        let admissions = std::mem::take(&mut handoff.admissions);
+        let inputs = run.buffers.input.as_slice()?;
+        let profile = self.timing.enabled;
+        let Some((other, other_visit)) = next else {
+            return compute_experts(
+                model,
+                layer,
+                &mut self.expert_work,
+                self.expert_cache.as_mut(),
+                admissions,
+                inputs,
+                profile.then_some(&mut self.timing.expert_phases),
+            );
+        };
+        // The dense phase uses none of these, so lend them to the expert thread.
+        let mut work = std::mem::take(&mut self.expert_work);
+        let mut cache = self.expert_cache.take();
+        let mut phases = std::mem::take(&mut self.timing.expert_phases);
+        let (computed, queued) = std::thread::scope(|scope| {
+            let experts = scope.spawn(|| {
+                compute_experts(
+                    model,
+                    layer,
+                    &mut work,
+                    cache.as_mut(),
+                    admissions,
+                    inputs,
+                    profile.then_some(&mut phases),
+                )
+            });
+            let queued = self.visit_dense(other, other_visit);
+            (experts.join(), queued)
+        });
+        self.expert_work = work;
+        self.expert_cache = cache;
+        self.timing.expert_phases = phases;
+        computed.map_err(|_| anyhow::anyhow!("expert thread panicked"))??;
+        queued
+    }
+
+    /// Merges a visit's expert outputs and finishes it on the GPU: the upload, the MLP
+    /// convolution and the residual add.
+    fn visit_post(&mut self, run: &mut ChunkRun, visit_index: usize) -> Result<()> {
+        let model = self.model;
+        let config = &model.config;
+        let device = &self.device;
+        let timing = &mut self.timing;
+        let chunk = run.chunk;
+        let visit = model
+            .schedule
+            .visits()
+            .get(visit_index)
+            .context("invalid visit")?;
+        let layer = model
+            .layers
+            .get(visit.layer)
+            .context("invalid physical layer")?;
+        let weights = self
+            .layers
+            .get(visit.layer)
+            .context("missing CUDA weights")?;
+        let slot = self
+            .slots
+            .get_mut(visit.slot)
+            .context("invalid cache slot")?;
+        let top = layer.experts_used;
+        let routes = top * chunk.batch as usize;
+        let mut handoff = run.handoff.take().context("visit without dense phase")?;
+        let buffers = &mut run.buffers;
+        let hit_wait = Instant::now();
+        let gpu_output = buffers
+            .hits
+            .as_ref()
+            .filter(|_| handoff.hits)
+            .map(|buffers| buffers.output())
+            .transpose()?;
+        let merge_begin = Instant::now();
+        let second_output = self
+            .expert_cache
+            .as_ref()
+            .map(ExpertCache::second_output)
+            .transpose()?
+            .flatten();
+        let scales = buffers
+            .weights
+            .as_slice()?
+            .get(..routes)
+            .context("expert weight buffer")?;
+        let destination = buffers.output.as_mut_slice()?;
+        self.expert_work.merge(
+            config.width,
+            top,
+            scales,
+            [gpu_output, second_output],
+            destination,
+        )?;
+        let merge_end = Instant::now();
+        if timing.enabled {
+            timing.expert_phases.merge_workers +=
+                merge_end.duration_since(merge_begin).as_secs_f64();
+            timing.expert_phases.hit_wait += merge_begin.duration_since(hit_wait).as_secs_f64();
+            timing.expert += merge_end.duration_since(handoff.expert_begin).as_secs_f64();
+        }
+        if let Some(recorded) = &mut run.recorded {
+            let choices = buffers
+                .chosen
+                .as_slice()?
+                .get(..routes)
+                .context("expert route buffer")?;
+            for (dest, row) in recorded.iter_mut().zip(choices.chunks_exact(top)) {
+                dest.extend(row.iter().map(|&id| id as usize));
+            }
+        }
+
+        handoff.events.upload_begin = timing.event(device)?;
+        device
+            .stream
+            .memcpy_htod(&buffers.output, &mut buffers.device_output)?;
+        handoff.events.upload_end = timing.event(device)?;
+        let [.., conv_mlp] = &weights.conv;
+        let [.., history_mlp] = &mut slot.conv;
+        let mlp_out = device.conv(
+            &buffers.device_output,
+            conv_mlp,
+            history_mlp,
+            None,
+            chunk,
+            config.kernel as u32,
+        )?;
+        if let Some((_, rows)) = &mut self.pending {
+            rows.push((visit.slot, 3, device.copy(&buffers.device_output)?));
+        }
+        run.cur = Arc::new(device.pointwise(&run.cur, &mlp_out, false)?);
+        handoff.events.dense_end = timing.event(device)?;
+        if timing.enabled {
+            timing.pending.push(handoff.events);
+        }
+        if let Some(trace) = &mut run.trace {
+            let rows = device.stream.clone_dtoh(&*run.cur)?;
+            for (dest, row) in trace.iter_mut().zip(rows.chunks_exact(config.width)) {
+                dest.push(row.to_vec());
+            }
+        }
+        timing.sample(device)
+    }
+
+    /// The output mix and logits of a chunk whose visits have all run.
+    fn finish_chunk(&mut self, run: ChunkRun, output: &mut Output) -> Result<()> {
+        let model = self.model;
+        let config = &model.config;
+        let device = &self.device;
+        let timing = &mut self.timing;
+        let ChunkRun {
+            chunk,
+            rows,
+            buffer_set,
+            cur,
+            blocks,
+            stack,
+            trace,
+            recorded,
+            taps,
+            mut features,
+            buffers,
+            ..
+        } = run;
+        let width = config.width as u32;
+        let batch = chunk.batch as usize;
+        let len = config.width * batch;
+        if let Some(slot) = self.expert_buffers.get_mut(buffer_set) {
+            *slot = Some(buffers);
+        }
         if let (Some(dest), Some(rows)) = (&mut self.recorded_routes, recorded) {
             dest.extend(rows.into_iter().flatten());
         }
@@ -1954,7 +2243,14 @@ impl<'a> CudaState<'a> {
             )?;
             // The drafter taps every row of the normed output, so only the projection
             // below is limited to the rows the caller asked for.
-            capture(model.schedule.visits().len(), &hidden, &mut features)?;
+            capture(
+                device,
+                &taps,
+                model.schedule.visits().len(),
+                &hidden,
+                &mut features,
+                len,
+            )?;
             let projected = match rows {
                 Logits::All => Some((hidden, chunk.batch)),
                 Logits::Last => {
@@ -2074,12 +2370,6 @@ impl<'a> CudaState<'a> {
     }
 
     pub fn report_phase(&mut self, phase: &str) -> Result<()> {
-        for (i, p) in PROBE.iter().enumerate() {
-            eprintln!(
-                "probe {i}: {:.3} s",
-                p.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 * 1e-9
-            );
-        }
         self.write_report(phase)?;
         if let Some(cache) = &mut self.expert_cache {
             cache.stats = Default::default();
