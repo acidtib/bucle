@@ -11,6 +11,7 @@ use clap::Args;
 
 pub use chat::{ChatArgs, chat};
 use startup::{ModelArgs, with_session};
+pub use startup::{plan_memory, print_expert_pool};
 
 #[derive(Args)]
 pub struct ServeArgs {

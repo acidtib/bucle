@@ -28,7 +28,7 @@ const STAGING_BUFFERS: usize = 2;
 /// one: more only churns the cache there (`tools/compare/simulate_cache.py` reproduces
 /// these counts exactly).
 const PREFILL_ADMISSIONS: usize = 32;
-/// Staging slots on the second card for one visit's missed experts in a prefill chunk.
+/// Staging slots on device 1 for one visit's missed experts in a prefill chunk.
 /// Experts with at least `STAGE_MIN_ROUTES` routes in the chunk run there instead of on
 /// the CPU. Staging every miss would copy 128 GiB on opencode's 8,451-token prompt. On
 /// its first 4,096 tokens, thresholds of 16 to 32 prefilled in 41.6-42.0 s against 44.3 s
@@ -79,13 +79,23 @@ struct Policy {
 #[derive(Default)]
 pub(super) struct CacheStats {
     pub hits: usize,
-    pub second_hits: usize,
+    /// Hits per CUDA device, indexed by ordinal.
+    pub device_hits: Vec<usize>,
     pub routes: usize,
     pub uploads: usize,
     pub upload_bytes: usize,
-    /// Missed experts staged to the second card for one visit, and their routes.
+    /// Missed experts staged to the peer for one visit, and their routes.
     pub staged: usize,
     pub staged_routes: usize,
+}
+
+impl CacheStats {
+    fn new(devices: usize) -> Self {
+        Self {
+            device_hits: vec![0; devices],
+            ..Self::default()
+        }
+    }
 }
 
 impl Policy {
@@ -252,28 +262,40 @@ struct Uploader {
     next_staging: usize,
 }
 
-/// A second card that holds only expert slots (`docs/milestone-4-report.md`). Each visit's
+/// A peer GPU that holds only expert slots (`docs/milestone-4-report.md`). Each visit's
 /// MoE input rows are already on the host for the CPU misses, so they are copied here
 /// directly; no peer access between the cards is needed.
-struct Second {
+struct Peer {
+    ordinal: usize,
     device: Device,
     input: Vector,
     buffers: HitBuffers,
     hits: bool,
 }
 
+/// One device's share of the expert pool, for startup output.
+pub struct PoolDevice {
+    pub ordinal: usize,
+    pub slots: usize,
+    pub staging_slots: usize,
+    pub cache_mib: usize,
+}
+
 pub(super) struct ExpertCache {
     policy: Policy,
     slots: Vec<Slot>,
-    /// Slot indices on the second card outside the policy, for prefill misses.
+    /// Slot indices on the staging peer outside the policy, for prefill misses.
     staged: Vec<usize>,
     /// What each staging slot holds, `(physical layer, expert)`, and when it was last
     /// used. Weights belong to the physical layer, so a later pass over the same layer
     /// reuses a staged expert that is still held without copying it again.
     staged_keys: Vec<Option<(Key, usize)>>,
     stage_clock: usize,
-    uploaders: Vec<Uploader>,
-    second: Option<Second>,
+    /// Uploaders indexed by CUDA device ordinal, one per device with cache slots.
+    uploaders: Vec<Option<Uploader>>,
+    /// Every GPU above device 0 with a nonzero budget, in ordinal order.
+    peers: Vec<Peer>,
+    budgets_mib: Vec<usize>,
     pub stats: CacheStats,
 }
 
@@ -284,9 +306,13 @@ impl ExpertCache {
         self.policy.epoch = position / AGE_INTERVAL;
     }
 
-    /// `budgets_mib` is the slot budget on the engine's device and, when nonzero, on the
-    /// second card (CUDA device 1).
-    pub fn new(device: &Device, model: &Model, budgets_mib: (usize, usize)) -> Result<Self> {
+    /// `budgets_mib` is one slot budget per CUDA device, indexed by ordinal; index 0 is
+    /// the engine's device and a zero budget leaves that device out of the pool.
+    pub fn new(device: &Device, model: &Model, budgets_mib: &[usize]) -> Result<Self> {
+        ensure!(
+            budgets_mib.first().is_some_and(|&budget| budget != 0),
+            "the expert cache needs a budget on CUDA device 0"
+        );
         let mut experts_per_layer = Vec::new();
         let mut sizes = Vec::new();
         let mut scratch = 0;
@@ -343,27 +369,40 @@ impl ExpertCache {
         let total_demand: usize = demand.iter().sum();
         ensure!(total_demand > 0, "model has no expert weights");
 
-        let second_device = (budgets_mib.1 != 0)
-            .then(|| Device::new(1).context("could not open CUDA device 1 for the expert cache"))
-            .transpose()?;
+        let mut peer_devices = Vec::new();
+        for (ordinal, &budget_mib) in budgets_mib.iter().enumerate().skip(1) {
+            if budget_mib == 0 {
+                continue;
+            }
+            let peer = Device::new(ordinal).with_context(|| {
+                format!("could not open CUDA device {ordinal} for the expert cache")
+            })?;
+            peer_devices.push((ordinal, peer));
+        }
         let mut slots = Vec::new();
         let mut staged = Vec::new();
         let mut format_slots = vec![Vec::new(); formats.len()];
-        let mut uploaders = Vec::new();
-        for (index, budget_mib) in [budgets_mib.0, budgets_mib.1].into_iter().enumerate() {
-            let target = match index {
-                0 => device,
-                _ => match &second_device {
-                    Some(second) => second,
+        let mut uploaders = (0..budgets_mib.len()).map(|_| None).collect::<Vec<_>>();
+        let (largest_gate, largest_down) = formats
+            .iter()
+            .fold((0, 0), |(gate, down), &(g, d)| (gate.max(g), down.max(d)));
+        for (index, &budget_mib) in budgets_mib.iter().enumerate() {
+            if budget_mib == 0 {
+                continue;
+            }
+            let target = if index == 0 {
+                device
+            } else {
+                match peer_devices.iter().find(|(ordinal, _)| *ordinal == index) {
+                    Some((_, target)) => target,
                     None => continue,
-                },
+                }
             };
             let mut budget = budget_mib
                 .checked_mul(MIB)
                 .context("expert cache budget is too large")?;
-            let (largest_gate, largest_down) = formats
-                .iter()
-                .fold((0, 0), |(gate, down), &(g, d)| (gate.max(g), down.max(d)));
+            // Staging slots on device 1 are outside the policy but still come out of
+            // that device's budget, as they did when it was the only peer.
             if index == 1 {
                 budget = budget.saturating_sub(STAGED_SLOTS * (largest_gate + largest_down));
             }
@@ -411,43 +450,50 @@ impl ExpertCache {
                     });
                 }
             }
-            let (gate_bytes, down_bytes) = (largest_gate, largest_down);
-            if index == 1 {
-                for _ in 0..STAGED_SLOTS {
-                    staged.push(slots.len());
-                    let matrix = |bytes| -> Result<Matrix> {
-                        Ok(Matrix {
-                            data: target
-                                .buffer(bytes)
-                                .context("could not allocate CUDA expert staging slots")?,
-                            kind: KIND_Q8_REPACKED,
-                            width: 0,
-                            rows: 0,
-                        })
-                    };
-                    slots.push(Slot {
-                        device: index,
-                        gate_up: matrix(gate_bytes)?,
-                        down: matrix(down_bytes)?,
-                        ready: None,
-                        released: None,
-                    });
-                }
-            }
             let staging = (0..STAGING_BUFFERS)
                 .map(|_| {
                     Ok(Staging {
-                        gate_up: target.pinned(gate_bytes)?,
-                        down: target.pinned(down_bytes)?,
+                        gate_up: target.pinned(largest_gate)?,
+                        down: target.pinned(largest_down)?,
                         uploaded: None,
                     })
                 })
                 .collect::<Result<_>>()?;
-            uploaders.push(Uploader {
+            let uploader = Uploader {
                 stream: target.stream.context().new_stream()?,
                 staging,
                 next_staging: 0,
-            });
+            };
+            *uploaders.get_mut(index).context("expert cache device")? = Some(uploader);
+        }
+        // Staging stays on device 1 when it is a peer, after every cache device's slots
+        // so the policy's slot list remains in device order.
+        if budgets_mib.get(1).copied().unwrap_or(0) != 0 {
+            let target = peer_devices
+                .iter()
+                .find(|(ordinal, _)| *ordinal == 1)
+                .map(|(_, device)| device)
+                .context("missing expert cache peer on CUDA device 1")?;
+            for _ in 0..STAGED_SLOTS {
+                staged.push(slots.len());
+                let matrix = |bytes| -> Result<Matrix> {
+                    Ok(Matrix {
+                        data: target
+                            .buffer(bytes)
+                            .context("could not allocate CUDA expert staging slots")?,
+                        kind: KIND_Q8_REPACKED,
+                        width: 0,
+                        rows: 0,
+                    })
+                };
+                slots.push(Slot {
+                    device: 1,
+                    gate_up: matrix(largest_gate)?,
+                    down: matrix(largest_down)?,
+                    ready: None,
+                    released: None,
+                });
+            }
         }
 
         let mut class_slots = Vec::new();
@@ -478,18 +524,20 @@ impl ExpertCache {
                 .map(|layer| layer.experts_used)
                 .max()
                 .unwrap_or(0);
-        let second = second_device
-            .map(|device| -> Result<Second> {
-                Ok(Second {
+        let peers = peer_devices
+            .into_iter()
+            .map(|(ordinal, device)| -> Result<Peer> {
+                Ok(Peer {
+                    ordinal,
                     input: device.buffer(PREFILL_CHUNK * model.config.width)?,
                     buffers: HitBuffers::new(&device, model.config.width, routes)?,
                     device,
                     hits: false,
                 })
             })
-            .transpose()?;
-        if let Some(second) = &second {
-            second.device.stream.synchronize()?;
+            .collect::<Result<Vec<_>>>()?;
+        for peer in &peers {
+            peer.device.stream.synchronize()?;
         }
         Ok(Self {
             policy: Policy::new(experts_per_layer, classes, class_slots),
@@ -498,8 +546,9 @@ impl ExpertCache {
             staged,
             stage_clock: 0,
             uploaders,
-            second,
-            stats: CacheStats::default(),
+            peers,
+            budgets_mib: budgets_mib.to_vec(),
+            stats: CacheStats::new(budgets_mib.len()),
         })
     }
 
@@ -529,7 +578,7 @@ impl ExpertCache {
         if let (true, Some((model, weights))) = (tiled, staging) {
             self.stage(model, (layer, weights), work)?;
         }
-        let mut hits = [0; 2];
+        let mut hits = vec![0; self.budgets_mib.len().max(1)];
         for group in &mut work.groups {
             if let Some(index) = group.cache_slot {
                 let slot = self.slots.get(index).context("GPU expert slot")?;
@@ -537,34 +586,38 @@ impl ExpertCache {
                 *hits.get_mut(slot.device).context("expert cache device")? += group.routes.len();
             }
         }
-        self.stats.hits += hits[0] + hits[1];
-        self.stats.second_hits += hits[1];
+        if self.stats.device_hits.len() < hits.len() {
+            self.stats.device_hits.resize(hits.len(), 0);
+        }
+        self.stats.hits += hits.iter().sum::<usize>();
+        for (total, count) in self.stats.device_hits.iter_mut().zip(&hits) {
+            *total += count;
+        }
         self.stats.routes += work
             .groups
             .iter()
             .map(|group| group.routes.len())
             .sum::<usize>();
-        // Start the second card first: its work also waits on a host-to-device copy.
-        if let Some(second) = &mut self.second {
-            second.hits = hits[1] > 0;
-            if second.hits {
-                second
-                    .device
+        // Start every peer first: their work also waits on a host-to-device copy.
+        for peer in &mut self.peers {
+            peer.hits = hits.get(peer.ordinal).copied().unwrap_or(0) > 0;
+            if peer.hits {
+                peer.device
                     .stream
-                    .memcpy_htod(host_input, &mut second.input)?;
+                    .memcpy_htod(host_input, &mut peer.input)?;
                 launch_device_hits(
-                    &second.device,
-                    1,
+                    &peer.device,
+                    peer.ordinal,
                     &mut self.slots,
                     work,
-                    &mut second.buffers,
-                    &second.input,
+                    &mut peer.buffers,
+                    &peer.input,
                     config,
                     (top, tiled),
                 )?;
             }
         }
-        if hits[0] > 0 {
+        if hits.first().copied().unwrap_or(0) > 0 {
             launch_device_hits(
                 device,
                 0,
@@ -576,19 +629,51 @@ impl ExpertCache {
                 (top, tiled),
             )?;
         }
-        Ok((admissions, hits[0] > 0))
+        Ok((admissions, hits.first().copied().unwrap_or(0) > 0))
     }
 
-    pub fn has_second(&self) -> bool {
-        self.second.is_some()
+    pub fn has_peers(&self) -> bool {
+        !self.peers.is_empty()
     }
 
-    /// The second card's hit outputs for this visit, once downloaded, if it had hits.
-    pub fn second_output(&self) -> Result<Option<&[f32]>> {
-        match &self.second {
-            Some(second) if second.hits => Ok(Some(second.buffers.output()?)),
+    pub fn peer_ordinals(&self) -> impl Iterator<Item = usize> + '_ {
+        self.peers.iter().map(|peer| peer.ordinal)
+    }
+
+    pub fn device_count(&self) -> usize {
+        self.budgets_mib.len()
+    }
+
+    /// One peer's hit outputs for this visit, once downloaded, if it had hits.
+    pub fn peer_output(&self, ordinal: usize) -> Result<Option<&[f32]>> {
+        match self.peers.iter().find(|peer| peer.ordinal == ordinal) {
+            Some(peer) if peer.hits => Ok(Some(peer.buffers.output()?)),
             _ => Ok(None),
         }
+    }
+
+    pub fn pool(&self) -> Vec<PoolDevice> {
+        (0..self.budgets_mib.len())
+            .filter_map(|ordinal| {
+                let slots = self
+                    .slots
+                    .iter()
+                    .enumerate()
+                    .filter(|(index, slot)| slot.device == ordinal && !self.staged.contains(index))
+                    .count();
+                let staging_slots = if ordinal == 1 { self.staged.len() } else { 0 };
+                (slots > 0 || staging_slots > 0).then(|| PoolDevice {
+                    ordinal,
+                    slots,
+                    staging_slots,
+                    cache_mib: self.budgets_mib.get(ordinal).copied().unwrap_or(0),
+                })
+            })
+            .collect()
+    }
+
+    pub fn reset_stats(&mut self) {
+        self.stats = CacheStats::new(self.stats.device_hits.len());
     }
 
     pub fn upload_all(
@@ -610,9 +695,9 @@ impl ExpertCache {
         self.policy.install(admission)
     }
 
-    /// Runs this visit's missed experts on the second card instead of the CPU: any
-    /// already staged for this physical layer, and the most-routed others with at least
-    /// `STAGE_MIN_ROUTES` routes, copied into the least recently used staging slots.
+    /// Runs this visit's missed experts on the device 1 staging slots instead of the
+    /// CPU: any already staged for this physical layer, and the most-routed others with
+    /// at least `STAGE_MIN_ROUTES` routes, copied into the least recently used slots.
     fn stage(
         &mut self,
         model: &Model,
@@ -704,6 +789,7 @@ impl ExpertCache {
         let uploader = self
             .uploaders
             .get_mut(slot.device)
+            .and_then(Option::as_mut)
             .context("CUDA expert upload device")?;
         let staging = uploader
             .staging
@@ -948,7 +1034,7 @@ fn launch_device_hits(
         let slot = slots.get_mut(index).context("GPU expert slot")?;
         slot.released = Some(Arc::clone(&released));
     }
-    // Download only this visit's rows: the second card's buffers are sized for the
+    // Download only this visit's rows: peer buffers are sized for the
     // largest prefill chunk, and copying all of them each decode visit cost about
     // 100 us over PCIe x8.
     let rows = work
@@ -979,15 +1065,18 @@ impl Drop for ExpertCache {
     fn drop(&mut self) {
         // Slots are untracked, so let in-flight uploads and hits finish before freeing
         // them.
-        for uploader in &self.uploaders {
+        for uploader in self.uploaders.iter().flatten() {
             if let Err(error) = uploader.stream.synchronize() {
                 eprintln!("warning: could not synchronize an expert cache stream: {error}");
             }
         }
-        if let Some(second) = &self.second
-            && let Err(error) = second.device.stream.synchronize()
-        {
-            eprintln!("warning: could not synchronize the second CUDA device: {error}");
+        for peer in &self.peers {
+            if let Err(error) = peer.device.stream.synchronize() {
+                eprintln!(
+                    "warning: could not synchronize CUDA device {}: {error}",
+                    peer.ordinal
+                );
+            }
         }
     }
 }
@@ -1230,7 +1319,7 @@ mod tests {
         work.group(&chosen);
         work.compute(&config, &weights, &inputs, None)?;
         let mut expected = vec![0.0; batch * width];
-        work.merge(width, top, &scales, [None, None], &mut expected)?;
+        work.merge(width, top, &scales, &[None, None], &mut expected)?;
 
         let cached = 0;
         let gate_gpu = Tensor::new(
@@ -1256,7 +1345,8 @@ mod tests {
             staged_keys: Vec::new(),
             stage_clock: 0,
             uploaders: Vec::new(),
-            second: None,
+            peers: Vec::new(),
+            budgets_mib: vec![1],
             stats: CacheStats::default(),
         };
         cache.policy.install(Admission {
@@ -1282,7 +1372,7 @@ mod tests {
             width,
             top,
             &scales,
-            [Some(hits.output()?), None],
+            &[Some(hits.output()?), None],
             &mut actual,
         )?;
         let error = actual

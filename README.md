@@ -10,7 +10,7 @@ are not left out. Concretely:
 
 - Run as fast as possible on Pascal GTX 1080s (8 GB, no tensor cores, no fast FP16 or
   FP8/FP4 math) plus ordinary system RAM. The reference machine is one GTX 1080 with
-  64 GB of RAM; a second GTX 1080 can be added as expert cache.
+  64 GB of RAM; every additional GPU is used as expert cache automatically.
 - Check every change against a reference: llama.cpp on the same GGUF, or Bucle's own
   CPU oracle. Plausible text is not verification.
 - Beat llama.cpp on the same hardware and the same weights.
@@ -23,7 +23,7 @@ visit. The loop shape comes from the model config, never hard-coded.
 The dense weights (attention, AttnRes mix, routers) live on GPU 0. The routed experts
 (128 per layer, 8 chosen per token) are too big for VRAM, so they stay memory-mapped
 from the model files in RAM (they appear as page cache, not process memory). Hot
-experts are cached in VRAM on one or two GPUs and computed there; the rest are
+experts are cached in VRAM on every GPU and computed there; the rest are
 computed on the CPU from RAM. Results merge in route order, so outputs do not depend
 on which device computed a route.
 
@@ -59,7 +59,7 @@ on GPU 1, tokens per second, against llama.cpp's best placement on the same file
 ```sh
 RUSTFLAGS="-C target-cpu=native" cargo build --release --features cuda
 target/release/bucle bench MODEL.gguf --device cuda --expert-cache-mib 4096 \
-  --second-gpu-cache-mib 7168 --tokens 1 2 3
+  --tokens 1 2 3
 ```
 
 `bucle --help` lists the commands. Correctness gates and benchmarks are in
@@ -90,10 +90,12 @@ below 78 columns. Chat keeps the previous turns on the GPU.
 Both commands default to greedy generation. Add `--draft FILE.gguf` to use
 DSpark with greedy generation. The context and the expert caches are sized from
 free VRAM: the context takes what is left on the first GPU after the engine and
-a 3 GiB expert cache (about 25k tokens on a GTX 1080 running a desktop), and the
-caches take the rest of both GPUs. Startup prints the chosen sizes. Each token
-of context costs 64 KiB of first-GPU VRAM. Use `--context`, `--expert-cache-mib`,
-and `--second-gpu-cache-mib` to override them.
+a 3 GiB expert cache (about 25k tokens on a GTX 1080 running a desktop), and
+every other visible GPU joins the expert cache automatically with the VRAM it
+has free. Startup prints the chosen pool. Each token of context costs 64 KiB of
+first-GPU VRAM. Use `--context` and
+`--expert-cache-mib` (GPU 0's budget; 0 keeps every expert on the CPU) to
+override them.
 
 The server listens on `127.0.0.1` only, without authentication. Use model
 `inkling-2-mini`. For OpenAI clients, set the base URL to

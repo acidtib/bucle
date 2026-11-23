@@ -65,16 +65,24 @@ pub fn chat(args: &ChatArgs) -> Result<()> {
                     .unwrap_or(&name)
                     .to_owned())
             };
-            let first = name(0)?;
-            let gpu = if budget.1 != 0 {
-                let second = name(1)?;
-                if first == second {
-                    format!("2 x {first}")
-                } else {
-                    format!("{first} + {second}")
+            let mut ordinals = vec![0];
+            ordinals.extend(
+                budget
+                    .iter()
+                    .enumerate()
+                    .skip(1)
+                    .filter_map(|(ordinal, &mib)| (mib != 0).then_some(ordinal)),
+            );
+            let mut names = Vec::new();
+            for ordinal in ordinals {
+                names.push(name(ordinal)?);
+            }
+            let gpu = match names.as_slice() {
+                [name] => name.clone(),
+                [first, rest @ ..] if rest.iter().all(|name| name == first) => {
+                    format!("{} x {first}", names.len())
                 }
-            } else {
-                first
+                _ => names.join(" + "),
             };
             return tui::chat(
                 session,

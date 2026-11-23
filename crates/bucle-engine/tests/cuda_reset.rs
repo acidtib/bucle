@@ -1,40 +1,13 @@
 #![cfg(feature = "cuda")]
 
-use anyhow::{Context, Result, bail};
-use bucle_engine::{
-    Model,
-    cuda::{CudaState, StagePlan},
-};
+use anyhow::{Context, Result};
+use bucle_engine::{Model, cuda::CudaState};
 
-/// BUCLE_TEST_STAGES: unset or 1 runs on one device, 2 splits prelude/coda and core across two devices.
 fn cuda_state(model: &Model, capacity: usize, expert_cache_mib: usize) -> Result<CudaState<'_>> {
-    let two_stages = match std::env::var("BUCLE_TEST_STAGES") {
-        Ok(value) if value == "1" => false,
-        Ok(value) if value == "2" => true,
-        Ok(value) => bail!("BUCLE_TEST_STAGES must be unset, 1 or 2, got {value:?}"),
-        Err(std::env::VarError::NotPresent) => false,
-        Err(error) => return Err(error.into()),
-    };
-    if two_stages {
-        CudaState::with_stages(
-            model,
-            capacity,
-            false,
-            &[
-                StagePlan {
-                    ordinal: 0,
-                    expert_cache_mib,
-                },
-                StagePlan {
-                    ordinal: 1,
-                    expert_cache_mib,
-                },
-            ],
-        )
-    } else if expert_cache_mib == 0 {
+    if expert_cache_mib == 0 {
         CudaState::new(model, capacity, false)
     } else {
-        CudaState::with_expert_cache(model, capacity, false, (expert_cache_mib, 0))
+        CudaState::with_expert_cache(model, capacity, false, &[expert_cache_mib])
     }
 }
 

@@ -227,7 +227,7 @@ impl ExpertWork {
         width: usize,
         top: usize,
         scales: &[f32],
-        gpu_outputs: [Option<&[f32]>; 2],
+        gpu_outputs: &[Option<&[f32]>],
         output: &mut [f32],
     ) -> Result<()> {
         // `output` has room for every route row, but only `top` routes per token
@@ -264,7 +264,7 @@ impl ExpertWork {
         top: usize,
         ranks: &[RouteOutput],
         scales: &[f32],
-        gpu_outputs: [Option<&[f32]>; 2],
+        gpu_outputs: &[Option<&[f32]>],
         dest: &mut [f32],
     ) -> Result<()> {
         let width = dest.len();
@@ -334,7 +334,7 @@ mod tests {
         width: usize,
         top: usize,
         scales: &[f32],
-        gpu_outputs: [Option<&[f32]>; 2],
+        gpu_outputs: &[Option<&[f32]>],
         tokens: usize,
     ) -> Vec<f32> {
         let stride = width.next_multiple_of(ROW_BLOCK);
@@ -412,7 +412,7 @@ mod tests {
             Some(first_device.as_slice()),
             Some(second_device.as_slice()),
         ];
-        let expected = serial_reference(&work, width, top, &scales, gpu_outputs, batch);
+        let expected = serial_reference(&work, width, top, &scales, &gpu_outputs, batch);
         for tokens in [
             1,
             MERGE_PARALLEL_MIN_TOKENS - 1,
@@ -420,7 +420,7 @@ mod tests {
             batch,
         ] {
             let mut output = vec![0.0; tokens * width];
-            work.merge(width, top, &scales, gpu_outputs, &mut output)?;
+            work.merge(width, top, &scales, &gpu_outputs, &mut output)?;
             for (actual, expected) in output.iter().zip(&expected[..tokens * width]) {
                 assert_eq!(actual.to_bits(), expected.to_bits());
             }
@@ -428,7 +428,7 @@ mod tests {
         // The caller hands `merge` room for every route row, not just one row
         // per token. Only the rows of the merged tokens may be written.
         let mut padded = vec![f32::NAN; top * batch * width];
-        work.merge(width, top, &scales, gpu_outputs, &mut padded)?;
+        work.merge(width, top, &scales, &gpu_outputs, &mut padded)?;
         for (actual, expected) in padded[..batch * width].iter().zip(&expected) {
             assert_eq!(actual.to_bits(), expected.to_bits());
         }
