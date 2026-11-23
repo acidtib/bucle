@@ -25,6 +25,8 @@ struct ChatRequest {
     effort: Option<Value>,
     options: Options,
     stream: bool,
+    /// OpenAI `stream_options.include_usage`: send token counts in a final chunk.
+    include_usage: bool,
 }
 
 impl ChatRequest {
@@ -117,6 +119,13 @@ impl ChatRequest {
         let stream = body.get("stream").map_or(Ok(false), |value| {
             value.as_bool().context("stream must be boolean")
         })?;
+        let include_usage = match body
+            .get("stream_options")
+            .and_then(|options| options.get("include_usage"))
+        {
+            None | Some(Value::Null) => false,
+            Some(value) => value.as_bool().context("include_usage must be boolean")?,
+        };
         let mut tools = body.remove("tools");
         if let Api::Anthropic = api
             && let Some(tools) = tools.as_mut().and_then(Value::as_array_mut)
@@ -139,6 +148,7 @@ impl ChatRequest {
                 stops,
             },
             stream,
+            include_usage,
         })
     }
 }
@@ -281,16 +291,31 @@ fn handle(session: &mut Session<'_>, mut request: Request, index: usize) -> Resu
         id: format!("{prefix}_{stamp}_{index}"),
         serial: format!("{stamp}_{index}"),
         prompt: prepared.prompt_tokens(),
+        include_usage: parsed.include_usage,
     };
     if parsed.stream {
         return stream_request(session, request, prepared, &reply);
     }
     match session.generate(prepared, |_, _| Ok(())) {
-        Ok(result) => respond_json(request, 200, reply.response(&result)),
+        Ok(result) => {
+            log_rejected(&reply, &result);
+            respond_json(request, 200, reply.response(&result))
+        }
         Err(error) => {
             eprintln!("generation failed: {error:#}");
             failure(request, api, 500, "generation failed")
         }
+    }
+}
+
+/// Malformed calls reach the client as text; count them before deciding whether
+/// decoding needs a tool-call guard.
+fn log_rejected(reply: &Reply, result: &Completion) {
+    for block in &result.rejected_tool_blocks {
+        eprintln!(
+            "{}: tool block did not parse, returned as text: {block:?}",
+            reply.id
+        );
     }
 }
 
@@ -329,6 +354,7 @@ struct Reply {
     id: String,
     serial: String,
     prompt: usize,
+    include_usage: bool,
 }
 
 impl Reply {
@@ -412,11 +438,15 @@ impl Reply {
 
     fn openai_response(&self, message: Value, reason: &str, result: &Completion) -> Value {
         json!({
-                "id": self.id, "object": "chat.completion", "created": self.stamp, "model": MODEL,
-                "choices": [{"index": 0, "message": message, "finish_reason": reason}],
-                "usage": {"prompt_tokens": self.prompt, "completion_tokens": result.generated,
-                          "total_tokens": self.prompt + result.generated}
+            "id": self.id, "object": "chat.completion", "created": self.stamp, "model": MODEL,
+            "choices": [{"index": 0, "message": message, "finish_reason": reason}],
+            "usage": self.openai_usage(result)
         })
+    }
+
+    fn openai_usage(&self, result: &Completion) -> Value {
+        json!({"prompt_tokens": self.prompt, "completion_tokens": result.generated,
+               "total_tokens": self.prompt + result.generated})
     }
 
     fn chunk(&self, delta: Value, reason: Option<&str>) -> Value {
@@ -512,6 +542,13 @@ impl Reply {
         match self.api {
             Api::OpenAi => {
                 event(sender, None, self.chunk(json!({}), Some(reason)))?;
+                if self.include_usage {
+                    let usage = json!({
+                        "id": self.id, "object": "chat.completion.chunk", "created": self.stamp,
+                        "model": MODEL, "choices": [], "usage": self.openai_usage(result)
+                    });
+                    event(sender, None, usage)?;
+                }
                 sender.send("data: [DONE]\n\n")
             }
             Api::Anthropic => {
@@ -570,7 +607,10 @@ fn stream_request(
             GenerationEvent::Decoding { .. } | GenerationEvent::Progress { .. } => Ok(()),
         },
     ) {
-        Ok(completion) => reply.finish(&mut sender, &completion)?,
+        Ok(completion) => {
+            log_rejected(reply, &completion);
+            reply.finish(&mut sender, &completion)?;
+        }
         Err(error) => {
             eprintln!("stream generation failed: {error:#}");
             let name = matches!(reply.api, Api::Anthropic).then_some("error");

@@ -61,6 +61,8 @@ pub(crate) struct Completion {
     pub interrupted: bool,
     pub stop: Option<String>,
     pub tool_calls: Vec<ToolCall>,
+    /// Tool blocks that did not parse and were returned as text, while tools were declared.
+    pub rejected_tool_blocks: Vec<String>,
 }
 
 #[cfg(test)]
@@ -272,6 +274,7 @@ impl<'model> Session<'model> {
             reasoning_text: String::new(),
             tools,
             calls: Vec::new(),
+            rejected: Vec::new(),
         };
         let mut stopped = false;
         let mut generated = 0;
@@ -332,6 +335,7 @@ impl<'model> Session<'model> {
             interrupted: cancelled,
             stop: output.answer.matched().map(str::to_owned),
             tool_calls: output.calls,
+            rejected_tool_blocks: output.rejected,
         })
     }
 }
@@ -361,6 +365,7 @@ struct Output<'a> {
     reasoning_text: String,
     tools: Vec<String>,
     calls: Vec<ToolCall>,
+    rejected: Vec<String>,
 }
 
 type Emit<'e> = dyn FnMut(GenerationEvent<'_>) -> Result<()> + 'e;
@@ -432,7 +437,7 @@ impl Output<'_> {
                 })
             });
         let Some(call) = call else {
-            return self.raw_text(&[name, TOOL_JSON, json].concat(), emit);
+            return self.reject(&[name, TOOL_JSON, json].concat(), emit);
         };
         // Text before the call must reach the client first.
         self.flush(Channel::Reasoning, emit)?;
@@ -445,15 +450,25 @@ impl Output<'_> {
     /// Returns an unfinished tool block as answer text.
     fn abandon(&mut self, emit: &mut Emit<'_>) -> Result<()> {
         match std::mem::replace(&mut self.block, Block::Content(Channel::Answer)) {
-            Block::ToolName(name) => self.raw_text(&name, emit),
+            Block::ToolName(name) => self.reject(&name, emit),
             Block::ToolJson { name, json } => {
-                self.raw_text(&[name.as_slice(), TOOL_JSON, &json].concat(), emit)
+                self.reject(&[name.as_slice(), TOOL_JSON, &json].concat(), emit)
             }
             block => {
                 self.block = block;
                 Ok(())
             }
         }
+    }
+
+    /// Returns a tool block that did not parse as answer text, and records it so the
+    /// server can report how often the model writes malformed calls.
+    fn reject(&mut self, bytes: &[u8], emit: &mut Emit<'_>) -> Result<()> {
+        if !self.tools.is_empty() {
+            self.rejected
+                .push(String::from_utf8_lossy(bytes).into_owned());
+        }
+        self.raw_text(bytes, emit)
     }
 
     fn raw_text(&mut self, bytes: &[u8], emit: &mut Emit<'_>) -> Result<()> {
@@ -502,6 +517,7 @@ mod tests {
             reasoning_text: String::new(),
             tools: tools.iter().map(|&tool| tool.to_owned()).collect(),
             calls: Vec::new(),
+            rejected: Vec::new(),
         };
         let mut streamed = Vec::new();
         let mut emit = |event: GenerationEvent<'_>| {

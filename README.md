@@ -99,7 +99,30 @@ An SDK that requires an API key can use `local`. Both chat APIs support
 streaming and non-streaming replies. This is a text-only server and processes
 one request at a time. Declared tools come back as structured calls (OpenAI
 `tool_calls`, Anthropic `tool_use`); the client runs them and sends the
-results back. The default `--context 2048` is too small for agent clients.
+results back.
+
+The default `--context 2048` is too small for agent clients. opencode's system
+prompt and tool schemas take about 8,500 tokens before the first message, so
+start the server with `--context 16384` or more. To use it from opencode, add a
+provider to the project's `opencode.json`:
+
+```json
+{
+  "provider": {
+    "bucle": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "Bucle",
+      "options": { "baseURL": "http://127.0.0.1:8080/v1", "apiKey": "local" },
+      "models": { "inkling-2-mini": { "name": "Inkling 2 Mini", "limit": { "context": 16384, "output": 2048 } } }
+    }
+  },
+  "model": "bucle/inkling-2-mini"
+}
+```
+
+Keep `limit.context` equal to the server's `--context`. The first turn
+prefills the whole prompt (about two minutes on two GTX 1080s); later turns
+reuse it and take seconds.
 
 ## Workspace layout
 
