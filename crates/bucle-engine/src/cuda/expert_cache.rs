@@ -12,7 +12,7 @@ use crate::{
 };
 
 use super::{
-    BATCH, Vector,
+    PREFILL_CHUNK, Vector,
     device::{Device, THREADS, grid, launch},
     experts::{ExpertWork, Group},
     weights::{KIND_Q8_REPACKED, Matrix, repack_expert, repackable, repacked_len},
@@ -21,10 +21,12 @@ use super::{
 const MIB: usize = 1024 * 1024;
 const AGE_INTERVAL: usize = 128;
 const STAGING_BUFFERS: usize = 2;
-/// Experts admitted per prefill visit, scaled with the 64-token chunk (four per visit
-/// was best at 8-token chunks; at 64, 16 left prose prefill about 10% slower than 32).
-/// Decode keeps one: more only churns the cache there
-/// (`tools/compare/simulate_cache.py` reproduces these counts exactly).
+/// Experts admitted per prefill visit (four per visit was best at 8-token chunks; at 64,
+/// 16 left prose prefill about 10% slower than 32). Scaling it with the chunk was
+/// slower: at 256-token chunks, 128 admissions per visit took 88.4 s for an 8,451-token
+/// prompt against 82.8 s with 32, because each admission is a PCIe copy. Decode keeps
+/// one: more only churns the cache there (`tools/compare/simulate_cache.py` reproduces
+/// these counts exactly).
 const PREFILL_ADMISSIONS: usize = 32;
 type Key = (usize, usize);
 
@@ -273,8 +275,8 @@ impl ExpertCache {
                     model.config.width,
                 ),
             ));
-            scratch =
-                scratch.max(model.config.width * layer.experts_used * BATCH * size_of::<f32>());
+            scratch = scratch
+                .max(model.config.width * layer.experts_used * PREFILL_CHUNK * size_of::<f32>());
         }
 
         // One slot class per expert size. Each device's budget is split in proportion
@@ -398,7 +400,7 @@ impl ExpertCache {
                     .and_then(|index| class_of_format.get(index).copied().flatten())
             })
             .collect();
-        let routes = BATCH
+        let routes = PREFILL_CHUNK
             * model
                 .layers
                 .iter()
@@ -408,7 +410,7 @@ impl ExpertCache {
         let second = second_device
             .map(|device| -> Result<Second> {
                 Ok(Second {
-                    input: device.buffer(BATCH * model.config.width)?,
+                    input: device.buffer(PREFILL_CHUNK * model.config.width)?,
                     buffers: HitBuffers::new(&device, model.config.width, routes)?,
                     device,
                     hits: false,

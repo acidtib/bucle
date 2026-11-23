@@ -5,7 +5,7 @@ use rayon::prelude::*;
 
 use crate::{forward::situ_value, model::Config, tensor::ExpertRows};
 
-use super::{BATCH, ExpertTiming};
+use super::ExpertTiming;
 
 const ROW_BLOCK: usize = 32;
 
@@ -147,19 +147,23 @@ impl ExpertWork {
                 let ranks = routes
                     .get(group.routes.clone())
                     .context("gate input ranks")?;
-                let mut token_inputs = [&[][..]; BATCH];
-                for (dest, &(_, rank)) in token_inputs.iter_mut().zip(ranks) {
-                    let start = rank / top * width;
-                    *dest = inputs.get(start..start + width).context("gate input row")?;
-                }
-                let inputs = token_inputs.get(..ranks.len()).context("gate input tile")?;
+                // A prefill chunk can route more tokens to one expert than fit a fixed
+                // array; `dot` tiles them itself.
+                let inputs = ranks
+                    .iter()
+                    .map(|&(_, rank)| {
+                        let start = rank / top * width;
+                        inputs.get(start..start + width).context("gate input row")
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                let inputs = inputs.as_slice();
                 let rows = ROW_BLOCK.min(hidden - row);
                 let start = group.expert * 2 * hidden + row;
                 let factor = gate_up.factor(group.expert)?;
                 let gates = gate_up.rows(start..start + rows)?;
                 let ups = gate_up.rows(start + hidden..start + hidden + rows)?;
                 for (output, (gate, up)) in output.chunks_exact_mut(lanes).zip(gates.zip(ups)) {
-                    let mut up_values = [0.0; BATCH];
+                    let mut up_values = vec![0.0; inputs.len()];
                     gate_up.dot(gate, inputs, output, factor);
                     gate_up.dot(up, inputs, &mut up_values, factor);
                     for (gate, up) in output.iter_mut().zip(up_values).take(inputs.len()) {
@@ -195,13 +199,8 @@ impl ExpertWork {
                 let inputs = projected_inputs
                     .get(input_begin..input_begin + group.routes.len() * hidden)
                     .context("down input rows")?;
-                let mut token_inputs = [&[][..]; BATCH];
-                for (dest, input) in token_inputs.iter_mut().zip(inputs.chunks_exact(hidden)) {
-                    *dest = input;
-                }
-                let inputs = token_inputs
-                    .get(..group.routes.len())
-                    .context("down input tile")?;
+                let inputs: Vec<_> = inputs.chunks_exact(hidden).collect();
+                let inputs = inputs.as_slice();
                 let rows = ROW_BLOCK.min(width - row);
                 let start = group.expert * width + row;
                 let factor = down.factor(group.expert)?;

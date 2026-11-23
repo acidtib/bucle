@@ -74,9 +74,10 @@ pub(crate) fn with_session(
 
 // Engine VRAM on the first GPU besides the full-attention K/V rows and the expert
 // cache: dense weights, sliding-window rings, work buffers and the CUDA context. A
-// 15,754-token request peaked at 2.1 GB of it on a GTX 1080; this leaves 500 MiB spare.
+// 15,754-token request peaked at 2.1 GB of it on a GTX 1080 with 64-token prefill
+// chunks; 256-token chunks add about 290 MiB. This leaves about 500 MiB spare.
 // The DSpark drafter adds its own.
-const FIXED_MIB: usize = 2600;
+const FIXED_MIB: usize = 2900;
 const DRAFTER_MIB: usize = 600;
 // Automatic context keeps at least this much first-GPU expert cache. On two GTX 1080s,
 // 2k-token decode ran 21.0 tokens/s with 4,096 MiB, 20.2 with 3,200 and 19.2 with 2,176

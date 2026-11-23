@@ -18,7 +18,14 @@ const WIDE_THREADS: u32 = 512;
 /// Prefill chunk. Each visit reads every routed expert once per chunk, so wider chunks
 /// cut CPU miss reads; 64 was fastest on two cards (8: 40.0, 32: 46.7, 64: 48.3,
 /// 128: 47.7 Q8_0 prose tokens/s).
-const BATCH: usize = 64;
+/// Most tokens one `verify` call takes.
+const VERIFY_TOKENS: usize = 64;
+/// Tokens per prefill chunk. Larger chunks fill the tiled kernels and spread per-visit
+/// host work over more tokens, but get fewer cache admissions per token, so more experts
+/// run on the CPU. An 8,451-token prompt on two GTX 1080s prefilled in 96.9 s at 64,
+/// 82.8 s at 256 and 89.8 s at 512; 1,024 ran out of VRAM at a 16k context.
+const PREFILL_CHUNK: usize = 256;
+const _: () = assert!(PREFILL_CHUNK >= VERIFY_TOKENS);
 pub static PROBE: [std::sync::atomic::AtomicU64; 8] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 8];
 fn probe(i: usize, since: Instant) {
@@ -292,7 +299,7 @@ impl Device {
         // A chunk appends all K/V before attention, so leave room for its
         // future positions without evicting keys needed by its first token.
         let capacity = if layer.sliding {
-            capacity.min(model.config.window + BATCH - 1)
+            capacity.min(model.config.window + PREFILL_CHUNK - 1)
         } else {
             capacity
         };
@@ -995,7 +1002,7 @@ impl<'a> CudaState<'a> {
                 .all(|layer| layer.head_width <= THREADS as usize),
             "CUDA requires attention head width <= {THREADS}"
         );
-        let max_batch_width = (i32::MAX as usize) / BATCH;
+        let max_batch_width = (i32::MAX as usize) / PREFILL_CHUNK;
         ensure!(
             config.width <= max_batch_width
                 && config.vocab <= max_batch_width
@@ -1220,12 +1227,12 @@ impl<'a> CudaState<'a> {
     /// Runs `ids` (the next token, then draft tokens) without committing the short
     /// convolution histories, and returns one logit row per token. `commit` must follow.
     /// Keys and values for rejected tokens stay in the ring past the committed position,
-    /// where attention never reads them; the sliding ring keeps `BATCH - 1` rows of slack
+    /// where attention never reads them; the sliding ring keeps a chunk minus one row of slack
     /// so they never overwrite a row still in the window.
     pub fn verify(&mut self, ids: &[usize]) -> Result<Vec<Vec<f32>>> {
         ensure!(
-            !ids.is_empty() && ids.len() <= BATCH,
-            "verify takes 1 to {BATCH} tokens"
+            !ids.is_empty() && ids.len() <= VERIFY_TOKENS,
+            "verify takes 1 to {VERIFY_TOKENS} tokens"
         );
         ensure!(self.pending.is_none(), "verify without commit");
         self.pending = Some((self.position, Vec::new()));
@@ -1246,7 +1253,7 @@ impl<'a> CudaState<'a> {
             &self.device,
             self.model,
             path,
-            self.capacity + BATCH,
+            self.capacity + PREFILL_CHUNK,
         )?);
         Ok(())
     }
@@ -1365,8 +1372,8 @@ impl<'a> CudaState<'a> {
         );
         check_route_coverage(self.forced_routes.as_ref(), self.position + ids.len())?;
         let mut output = Output::default();
-        let chunks = ids.len().div_ceil(BATCH);
-        for (index, ids) in ids.chunks(BATCH).enumerate() {
+        let chunks = ids.len().div_ceil(PREFILL_CHUNK);
+        for (index, ids) in ids.chunks(PREFILL_CHUNK).enumerate() {
             let rows = match logits {
                 Logits::Last if index + 1 < chunks => Logits::Skip,
                 rows => rows,

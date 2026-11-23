@@ -90,7 +90,7 @@ below 78 columns. Chat keeps the previous turns on the GPU.
 Both commands default to greedy generation. Add `--draft FILE.gguf` to use
 DSpark with greedy generation. The context and the expert caches are sized from
 free VRAM: the context takes what is left on the first GPU after the engine and
-a 3 GiB expert cache (about 29k tokens on a GTX 1080 running a desktop), and the
+a 3 GiB expert cache (about 25k tokens on a GTX 1080 running a desktop), and the
 caches take the rest of both GPUs. Startup prints the chosen sizes. Each token
 of context costs 64 KiB of first-GPU VRAM. Use `--context`, `--expert-cache-mib`,
 and `--second-gpu-cache-mib` to override them.
