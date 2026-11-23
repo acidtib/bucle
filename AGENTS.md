@@ -12,6 +12,7 @@ FP8/FP4 units, fast FP16 math, NVLink or large VRAM.
 The core design rule: **store weights by physical layer, store inference state by layer visit.**
 
 Read before working:
+- `docs/mission.md`: what Bucle is, why it exists, the goals (including the device pool) and how agents work here. Read it first, every session.
 - `docs/inkling-2-mini.md`: the architecture spec. Treat it as the source of truth, and fix it when it is wrong.
 - The open GitHub issues for the current milestone. Plans live in tickets, not in `docs/`.
 - `docs/papers/`: background papers. Attention Residuals (`2603.15031v1.pdf`) matters most.
@@ -92,6 +93,8 @@ These apply to everything you write: code, comments, docs, commit messages, PR d
   without `--features cuda` replaces it with a CPU-only build: benchmark after
   `RUSTFLAGS="-C target-cpu=native" cargo build --release --features cuda`. Compare builds back to back,
   unprofiled (`bench --profile` slows runs). Do not share a GPU between a benchmark and a gate run.
+- **Delegation.** Implementation, tests, docs and bounded research go to OpenCode workers through the
+  `opencode-delegate` skill; the orchestrator keeps design, review, GPU gates and benchmarks.
 
 ## Verification before you report done
 
