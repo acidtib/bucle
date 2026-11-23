@@ -126,3 +126,39 @@ fn rewind_restores_byte_identical_logits() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "requires the Inkling 2 Mini GGUF and a CUDA device"]
+fn prefill_last_matches_the_last_prefill_row() -> Result<()> {
+    let path = std::env::var_os("BUCLE_TEST_MODEL").context("set BUCLE_TEST_MODEL to the GGUF")?;
+    let model = Model::load(path)?;
+    let mut state = CudaState::new(&model, 256, false)?;
+    let has_drafter = if let Some(path) = std::env::var_os("BUCLE_TEST_DRAFT") {
+        state.attach_drafter(path.as_ref())?;
+        true
+    } else {
+        false
+    };
+    // Three chunks, so the earlier ones skip the output projection.
+    let prompt: Vec<usize> = (0..150)
+        .map(|index| 100 + (index * 7919) % 50_000)
+        .collect();
+    let all = state.prefill(&prompt)?;
+    let expected = all.last().context("prefill rows")?.clone();
+    let drafts = has_drafter.then(|| state.draft(198, 3)).transpose()?;
+    state.reset()?;
+    let last = state.prefill_last(&prompt)?;
+    assert!(
+        expected
+            .iter()
+            .zip(&last)
+            .all(|(left, right)| left.to_bits() == right.to_bits())
+            && expected.len() == last.len(),
+        "last-row prefill differs from the full prefill"
+    );
+    // The drafter taps every row of the normed output, including skipped chunks.
+    if let Some(drafts) = drafts {
+        assert_eq!(drafts, state.draft(198, 3)?);
+    }
+    Ok(())
+}

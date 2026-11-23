@@ -159,7 +159,7 @@ For GPU generation and client parity:
 ```sh
 export BUCLE_TEST_MODEL="$PWD/compare-output/Inkling-2-Mini-UD-Q4_K_XL.gguf"
 RUSTFLAGS="-C target-cpu=native" cargo test --release --features cuda -p bucle-cli \
-  --lib -- --ignored --nocapture
+  --lib -- --ignored --nocapture --test-threads 1
 RUSTFLAGS="-C target-cpu=native" cargo build --release --features cuda
 python3 tools/compare/check_chat_api.py "$BUCLE_TEST_MODEL"
 ```

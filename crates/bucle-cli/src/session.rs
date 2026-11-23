@@ -250,17 +250,8 @@ impl<'model> Session<'model> {
         let mut logits = if let Some(logits) = known {
             logits
         } else {
-            // Bound host memory: the engine returns an entire logit row for every
-            // prefill token, while generation only needs the final row.
-            let mut last = None;
-            for chunk in ids
-                .get(prefix..)
-                .context("invalid prompt prefix")?
-                .chunks(64)
-            {
-                last = self.state.prefill(chunk)?.pop();
-            }
-            last.context("missing prefill logits")?
+            self.state
+                .prefill_last(ids.get(prefix..).context("invalid prompt prefix")?)?
         };
         if checkpoint && self.state.checkpoint_position() != Some(ids.len()) {
             self.state.checkpoint()?;

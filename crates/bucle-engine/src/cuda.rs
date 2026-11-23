@@ -100,6 +100,17 @@ struct Chunk {
 /// the slot's four convolutions, and that convolution's input rows.
 type PendingRows = Vec<(usize, usize, Vector)>;
 
+/// Which logit rows a run returns.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Logits {
+    All,
+    /// Only the last token's row. Prefill for generation needs nothing else, and the
+    /// vocabulary-wide projection and copy are a large share of each prompt token.
+    Last,
+    /// None from this chunk (an earlier chunk of a `Last` run, or a trace).
+    Skip,
+}
+
 #[derive(Default)]
 struct Output {
     logits: Vec<Vec<f32>>,
@@ -1133,7 +1144,7 @@ impl<'a> CudaState<'a> {
         );
         ensure!(self.pending.is_none(), "verify without commit");
         self.pending = Some((self.position, Vec::new()));
-        let result = self.run(ids, false);
+        let result = self.run(ids, false, Logits::All);
         if result.is_err() {
             self.pending = None;
         }
@@ -1239,7 +1250,15 @@ impl<'a> CudaState<'a> {
     }
 
     pub fn prefill(&mut self, ids: &[usize]) -> Result<Vec<Vec<f32>>> {
-        Ok(self.run(ids, false)?.logits)
+        Ok(self.run(ids, false, Logits::All)?.logits)
+    }
+
+    /// Like `prefill`, but returns only the last token's logits.
+    pub fn prefill_last(&mut self, ids: &[usize]) -> Result<Vec<f32>> {
+        self.run(ids, false, Logits::Last)?
+            .logits
+            .pop()
+            .context("missing prefill logits")
     }
 
     pub fn decode(&mut self, id: usize) -> Result<Vec<f32>> {
@@ -1247,10 +1266,10 @@ impl<'a> CudaState<'a> {
     }
 
     pub fn trace(&mut self, ids: &[usize]) -> Result<Vec<Vec<Vec<f32>>>> {
-        Ok(self.run(ids, true)?.trace)
+        Ok(self.run(ids, true, Logits::Skip)?.trace)
     }
 
-    fn run(&mut self, ids: &[usize], trace: bool) -> Result<Output> {
+    fn run(&mut self, ids: &[usize], trace: bool, logits: Logits) -> Result<Output> {
         ensure!(
             ids.len() <= self.capacity - self.position,
             "CUDA request context capacity exceeded"
@@ -1261,8 +1280,13 @@ impl<'a> CudaState<'a> {
         );
         check_route_coverage(self.forced_routes.as_ref(), self.position + ids.len())?;
         let mut output = Output::default();
-        for ids in ids.chunks(BATCH) {
-            self.run_chunk(ids, trace, &mut output)?;
+        let chunks = ids.len().div_ceil(BATCH);
+        for (index, ids) in ids.chunks(BATCH).enumerate() {
+            let rows = match logits {
+                Logits::Last if index + 1 < chunks => Logits::Skip,
+                rows => rows,
+            };
+            self.run_chunk(ids, trace, rows, &mut output)?;
             if self.pending.is_none() {
                 self.extend_drafter(ids.len())?;
             }
@@ -1271,7 +1295,13 @@ impl<'a> CudaState<'a> {
         Ok(output)
     }
 
-    fn run_chunk(&mut self, ids: &[usize], trace: bool, output: &mut Output) -> Result<()> {
+    fn run_chunk(
+        &mut self,
+        ids: &[usize],
+        trace: bool,
+        rows: Logits,
+        output: &mut Output,
+    ) -> Result<()> {
         let model = self.model;
         let config = &model.config;
         let device = &self.device;
@@ -1825,22 +1855,42 @@ impl<'a> CudaState<'a> {
                 (width, chunk.batch),
                 config.epsilon,
             )?;
+            // The drafter taps every row of the normed output, so only the projection
+            // below is limited to the rows the caller asked for.
             capture(model.schedule.visits().len(), &hidden, &mut features)?;
-            let logits = device.project(
-                &self.output,
-                &hidden,
-                chunk.batch,
-                config.vocab as u32,
-                config.softcap,
-            )?;
-            let transfer = timing.event(device)?;
-            let rows = device.stream.clone_dtoh(&logits)?;
-            let end = timing.event(device)?;
-            timing.dense += Timing::seconds(&start, &transfer)?;
-            timing.transfers += Timing::seconds(&transfer, &end)?;
-            output
-                .logits
-                .extend(rows.chunks_exact(config.vocab).map(<[f32]>::to_vec));
+            let projected = match rows {
+                Logits::All => Some((hidden, chunk.batch)),
+                Logits::Last => {
+                    let width = width as usize;
+                    let last = hidden
+                        .try_slice((batch - 1) * width..batch * width)
+                        .context("last output row")?;
+                    let mut row = device.buffer(width)?;
+                    device.stream.memcpy_dtod(&last, &mut row)?;
+                    Some((row, 1))
+                }
+                Logits::Skip => None,
+            };
+            if let Some((hidden, count)) = projected {
+                let logits = device.project(
+                    &self.output,
+                    &hidden,
+                    count,
+                    config.vocab as u32,
+                    config.softcap,
+                )?;
+                let transfer = timing.event(device)?;
+                let host = device.stream.clone_dtoh(&logits)?;
+                let end = timing.event(device)?;
+                timing.dense += Timing::seconds(&start, &transfer)?;
+                timing.transfers += Timing::seconds(&transfer, &end)?;
+                output
+                    .logits
+                    .extend(host.chunks_exact(config.vocab).map(<[f32]>::to_vec));
+            } else {
+                let end = timing.event(device)?;
+                timing.dense += Timing::seconds(&start, &end)?;
+            }
             timing.sample(device)?;
         }
         self.features = features.map(|features| (features, batch));
