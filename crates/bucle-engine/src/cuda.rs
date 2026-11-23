@@ -2010,9 +2010,11 @@ impl<'a> CudaState<'a> {
         // events, so `as_slice` would not wait for these copies. This also
         // orders the previous visit's uploads from the pinned buffers before
         // the host rewrites them.
-        let downloaded = device
-            .stream
-            .record_event(Some(CUevent_flags::CU_EVENT_BLOCKING_SYNC))?;
+        // The host waits on this event once per visit on the decode critical
+        // path. A blocking-sync event put the thread to sleep and the driver
+        // woke it 100 us or more late per visit; spinning while waiting (the
+        // default event) gained about 32% decode speed (#36).
+        let downloaded = device.stream.record_event(None)?;
         let transfer_end = timing.event(device)?;
         run.handoff = Some(Handoff {
             mlp,

@@ -1,9 +1,7 @@
 use std::{collections::HashMap, sync::Arc};
 
 use anyhow::{Context, Result, ensure};
-use cudarc::driver::{
-    CudaEvent, CudaSlice, CudaStream, DevicePtr, PinnedHostSlice, PushKernelArg, sys::CUevent_flags,
-};
+use cudarc::driver::{CudaEvent, CudaSlice, CudaStream, DevicePtr, PinnedHostSlice, PushKernelArg};
 
 use crate::{
     Model,
@@ -870,7 +868,8 @@ impl ExpertCache {
                 .context("expert larger than its slot")?,
         )?;
         slot.ready = Some(stream.record_event(None)?);
-        staging.uploaded = Some(stream.record_event(Some(CUevent_flags::CU_EVENT_BLOCKING_SYNC))?);
+        // Spins instead of sleeping for the reason in `CudaState::visit_dense`.
+        staging.uploaded = Some(stream.record_event(None)?);
         slot.gate_up.kind = gate_kind;
         slot.down.kind = down_kind;
         slot.gate_up.width = model.config.width as u32;
@@ -1053,11 +1052,8 @@ fn launch_device_hits(
         .get_mut(..rows)
         .context("GPU expert output size")?;
     device.stream.memcpy_dtoh(&source, destination)?;
-    buffers.downloaded = Some(
-        device
-            .stream
-            .record_event(Some(CUevent_flags::CU_EVENT_BLOCKING_SYNC))?,
-    );
+    // Spins instead of sleeping for the reason in `CudaState::visit_dense`.
+    buffers.downloaded = Some(device.stream.record_event(None)?);
     Ok(())
 }
 
