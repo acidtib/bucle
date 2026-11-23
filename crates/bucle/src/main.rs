@@ -43,6 +43,9 @@ enum Command {
         /// lookup and verify them in one pass (CUDA only). Output equals plain greedy.
         #[arg(long, default_value_t = 0)]
         speculate: usize,
+        /// DSpark drafter GGUF for --speculate (prompt lookup without it).
+        #[arg(long)]
+        draft: Option<PathBuf>,
         /// Print a per-phase breakdown and cache statistics. Profiling records GPU
         /// events at every visit and slows the run, so throughput is measured
         /// without it by default.
@@ -122,10 +125,11 @@ trait Inference {
     fn report_phase(&mut self, phase: &str) -> Result<()>;
     fn verify(&mut self, ids: &[usize]) -> Result<Vec<Vec<f32>>>;
     fn commit(&mut self, accepted: usize) -> Result<()>;
+    fn draft(&mut self, anchor: usize, count: usize) -> Result<Option<Vec<usize>>>;
 }
 
 macro_rules! inference {
-    ($state:ty, $profile:expr, $verify:expr, $commit:expr) => {
+    ($state:ty, $profile:expr, $verify:expr, $commit:expr, $draft:expr) => {
         impl Inference for $state {
             fn force_routes(&mut self, ids: &[i32]) -> Result<()> {
                 self.force_routes(ids)
@@ -154,6 +158,9 @@ macro_rules! inference {
             fn commit(&mut self, accepted: usize) -> Result<()> {
                 ($commit)(self, accepted)
             }
+            fn draft(&mut self, anchor: usize, count: usize) -> Result<Option<Vec<usize>>> {
+                ($draft)(self, anchor, count)
+            }
         }
     };
 }
@@ -162,14 +169,22 @@ inference!(
     State<'_>,
     |_: &mut State<'_>, _| Ok(()),
     |_: &mut State<'_>, _: &[usize]| bail!("--speculate requires --device cuda"),
-    |_: &mut State<'_>, _| bail!("--speculate requires --device cuda")
+    |_: &mut State<'_>, _| bail!("--speculate requires --device cuda"),
+    |_: &mut State<'_>, _, _| Ok(None)
 );
 #[cfg(feature = "cuda")]
 inference!(
     bucle::cuda::CudaState<'_>,
     bucle::cuda::CudaState::report_phase,
     bucle::cuda::CudaState::verify,
-    bucle::cuda::CudaState::commit
+    bucle::cuda::CudaState::commit,
+    |state: &mut bucle::cuda::CudaState<'_>, anchor, count| {
+        if state.has_drafter() {
+            state.draft(anchor, count).map(Some)
+        } else {
+            Ok(None)
+        }
+    }
 );
 
 /// Greedy choice; ties go to the lowest token ID.
@@ -284,6 +299,12 @@ fn main() -> Result<()> {
             benchmark,
             (input.expert_cache_mib, input.second_gpu_cache_mib),
         )?;
+        if let Command::Bench {
+            draft: Some(path), ..
+        } = &command
+        {
+            state.attach_drafter(path)?;
+        }
         return run(&command, input, &mut state);
     }
     #[cfg(feature = "cuda")]
@@ -379,10 +400,22 @@ fn run(command: &Command, input: &Input, state: &mut impl Inference) -> Result<(
                 let mut context = input.tokens.clone();
                 let mut next = argmax(&logits)?;
                 let (mut passes, mut drafted, mut accepted_drafts) = (0, 0, 0);
+                // Draft depth adapts: a rejected pass costs more than plain decode, so
+                // drafts shrink after misses and grow after full acceptance. At depth 0
+                // a draft is retried every few steps.
+                let (mut depth, mut idle) = (speculate, 0);
                 while decoded_ids.len() < *steps {
                     context.push(next);
                     let room = *steps - decoded_ids.len() - 1;
-                    let drafts = lookup_drafts(&context, speculate.min(room));
+                    let want = depth.min(room);
+                    let drafts = if want == 0 {
+                        Vec::new()
+                    } else {
+                        match state.draft(next, want)? {
+                            Some(drafts) => drafts,
+                            None => lookup_drafts(&context, want),
+                        }
+                    };
                     context.pop();
                     let mut ids = vec![next];
                     ids.extend(&drafts);
@@ -400,6 +433,16 @@ fn run(command: &Command, input: &Input, state: &mut impl Inference) -> Result<(
                     passes += 1;
                     drafted += drafts.len();
                     accepted_drafts += accepted - 1;
+                    if depth == 0 {
+                        idle += 1;
+                        if idle >= 4 {
+                            (depth, idle) = (1, 0);
+                        }
+                    } else if accepted == ids.len() {
+                        depth = (depth + 1).min(speculate);
+                    } else if accepted == 1 {
+                        depth -= 1;
+                    }
                 }
                 eprintln!(
                     "speculation: {passes} passes, {drafted} drafted, {accepted_drafts} accepted"

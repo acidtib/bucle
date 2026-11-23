@@ -838,3 +838,100 @@ extern "C" __global__ void expert_scatter(
         out[size_t(ranks[offset + lane]) * width + column] = input[lane * width + column];
     }
 }
+
+// DSpark drafter (`cuda/dspark.rs`). Drafts only steer speculation; verification by the
+// target decides every output token, so these kernels favor simplicity.
+
+// out[row] = sum over taps of weights[tap] * features[tap][row]; features are stored
+// tap-major with `stride` rows per tap.
+extern "C" __global__ void feature_mix(const float *features, const float *weights, float *out,
+                                       uint width, uint taps, uint stride) {
+    const uint channel = blockIdx.x * blockDim.x + threadIdx.x;
+    if (channel >= width) return;
+    const uint row = blockIdx.y;
+    float sum = 0;
+    for (uint tap = 0; tap < taps; ++tap)
+        sum += weights[tap] * features[(size_t(tap) * stride + row) * width + channel];
+    out[size_t(row) * width + channel] = sum;
+}
+
+// Rotary position embedding, rotating channel i with i + width / 2 (the "NeoX" layout),
+// for `rows` rows of `heads` heads at positions position + row.
+extern "C" __global__ void rope(float *x, uint heads, uint width, uint position, float theta) {
+    const uint half = width / 2;
+    const uint i = threadIdx.x;
+    if (i >= half) return;
+    float *head = x + (size_t(blockIdx.y) * heads + blockIdx.x) * width;
+    const float frequency = powf(theta, -2.0f * float(i) / float(width));
+    float sine, cosine;
+    sincosf(float(position + blockIdx.y) * frequency, &sine, &cosine);
+    const float a = head[i], b = head[i + half];
+    head[i] = a * cosine - b * sine;
+    head[i + half] = b * cosine + a * sine;
+}
+
+// One block per (draft row, head): attends without a causal mask to context keys
+// [first, last) of the drafter cache, then to the block's own `rows` keys.
+extern "C" __global__ void draft_attend(const float *q, const float *cache_keys,
+                                        const float *cache_values, const float *block_keys,
+                                        const float *block_values, float *partial, uint width,
+                                        uint heads, uint kv_heads, uint rows, uint first,
+                                        uint last, uint split) {
+    constexpr uint tile = 32;
+    __shared__ float weights[tile];
+    __shared__ float carry;
+    const uint head = blockIdx.x, row = blockIdx.y;
+    const uint kv_head = head / (heads / kv_heads);
+    const float *query = q + (size_t(row) * heads + head) * width;
+    const float scale = 1.0f / sqrtf(float(width));
+    const uint context = last - first, total = context + rows;
+    const uint lane = threadIdx.x % warp;
+    auto key_row = [&](uint t, const float *cache, const float *block) {
+        return t < context ? cache + (size_t(first + t) * kv_heads + kv_head) * width
+                           : block + (size_t(t - context) * kv_heads + kv_head) * width;
+    };
+    // blockIdx.z takes keys [z * split, (z + 1) * split); `attend_combine` merges them.
+    const uint begin = blockIdx.z * split, end = min(total, begin + split);
+    float maximum = -INFINITY, sum = 0, result = 0;
+    for (uint start = begin; start < end; start += tile) {
+        const uint count = min(tile, end - start);
+        for (uint offset = threadIdx.x / warp; offset < count; offset += blockDim.x / warp) {
+            const float *key = key_row(start + offset, cache_keys, block_keys);
+            float dot = 0;
+            for (uint i = lane; i < width; i += warp) dot += query[i] * key[i];
+            dot = warp_sum(dot);
+            if (lane == 0) weights[offset] = dot * scale;
+        }
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            float next = maximum;
+            for (uint i = 0; i < count; ++i) next = fmaxf(next, weights[i]);
+            carry = expf(maximum - next);
+            maximum = next;
+            sum *= carry;
+            for (uint i = 0; i < count; ++i) {
+                weights[i] = expf(weights[i] - maximum);
+                sum += weights[i];
+            }
+        }
+        __syncthreads();
+        if (threadIdx.x < width) {
+            result *= carry;
+            for (uint i = 0; i < count; ++i)
+                result += weights[i] * key_row(start + i, cache_values, block_values)[threadIdx.x];
+        }
+        __syncthreads();
+    }
+    // Thread 0 tracks the softmax state.
+    float *state = partial + ((size_t(row) * heads + head) * gridDim.z + blockIdx.z) * (width + 2);
+    if (threadIdx.x == 0) {
+        state[width] = maximum;
+        state[width + 1] = sum;
+    }
+    if (threadIdx.x < width) state[threadIdx.x] = result;
+}
+
+extern "C" __global__ void swiglu(const float *gate, const float *up, float *out, size_t len) {
+    const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < len) out[i] = gate[i] / (1.0f + expf(-gate[i])) * up[i];
+}

@@ -60,6 +60,10 @@ unsafe impl DeviceRepr for Projections {}
 const ATTEND_SPLIT: u32 = 32;
 /// `tiled_queries` in the kernel: queries per prefill attention block.
 const TILED_QUERIES: u32 = 12;
+/// Chunks up to this many tokens (decode, speculative verification) split attention by
+/// key range instead of tiling queries: a 4-token chunk would give the tiled kernel only
+/// one block per KV head.
+const SPLIT_BATCH: u32 = 8;
 type Vector = CudaSlice<f32>;
 type Hidden = Arc<Vector>;
 
@@ -92,6 +96,7 @@ macro_rules! launch {
     }};
 }
 
+mod dspark;
 mod expert_cache;
 mod experts;
 use expert_cache::{ExpertCache, HitBuffers};
@@ -162,6 +167,10 @@ kernels!(
     blend,
     convolve,
     conv_commit,
+    feature_mix,
+    rope,
+    draft_attend,
+    swiglu,
     append_kv,
     attend,
     attend_tiled,
@@ -545,6 +554,9 @@ pub struct CudaState<'a> {
     expert_cache: Option<ExpertCache>,
     /// While verifying: the chunk's start position and its convolution inputs.
     pending: Option<(usize, PendingRows)>,
+    drafter: Option<dspark::Dspark>,
+    /// The last chunk's drafter taps (tap-major) and its row count.
+    features: Option<(Vector, usize)>,
 }
 
 impl Device {
@@ -1174,7 +1186,7 @@ impl Device {
         let [q, relative, sinks, table, keys, values] = inputs;
         let [width, heads, kv_heads, rel_width, extent, capacity, window] = shape;
         let group = heads / kv_heads;
-        if batch > 1 && width == THREADS && group <= TILED_QUERIES {
+        if batch > SPLIT_BATCH && width == THREADS && group <= TILED_QUERIES {
             // A prefill chunk: tile queries so each key and value row is read once per
             // block instead of once per (token, head).
             let tokens = TILED_QUERIES / group;
@@ -1422,6 +1434,8 @@ impl<'a> CudaState<'a> {
             expert_work: ExpertWork::default(),
             expert_cache,
             pending: None,
+            drafter: None,
+            features: None,
         })
     }
 
@@ -1442,6 +1456,56 @@ impl<'a> CudaState<'a> {
             self.pending = None;
         }
         Ok(result?.logits)
+    }
+
+    /// Speculative decoding with the DSpark drafter at `path`.
+    pub fn attach_drafter(&mut self, path: &std::path::Path) -> Result<()> {
+        ensure!(
+            self.position == 0,
+            "attach the drafter before the first token"
+        );
+        self.drafter = Some(dspark::Dspark::load(
+            &self.device,
+            self.model,
+            path,
+            self.capacity + BATCH,
+        )?);
+        Ok(())
+    }
+
+    pub fn has_drafter(&self) -> bool {
+        self.drafter.is_some()
+    }
+
+    /// Feeds the first `rows` rows of the last chunk's taps to the drafter.
+    fn extend_drafter(&mut self, rows: usize) -> Result<()> {
+        let (Some(drafter), Some((features, stride))) = (&mut self.drafter, self.features.take())
+        else {
+            return Ok(());
+        };
+        drafter.extend(&self.device, &features, (stride, rows, self.position))
+    }
+
+    /// Up to `count` DSpark drafts after `anchor`, the next token to verify.
+    pub fn draft(&mut self, anchor: usize, count: usize) -> Result<Vec<usize>> {
+        let Some(drafter) = &self.drafter else {
+            bail!("no DSpark drafter attached");
+        };
+        let width = self.model.config.width as u32;
+        let raw = self.device.gather(&self.embedding, &[anchor])?;
+        let embedded = self.device.norm(
+            &raw,
+            Some(&self.embedding_norm),
+            (width, 1),
+            self.model.config.epsilon,
+        )?;
+        drafter.draft(
+            &self.device,
+            self.model,
+            (&embedded, &self.output),
+            anchor,
+            count,
+        )
     }
 
     /// Keeps the first `accepted` tokens of the last `verify`.
@@ -1473,6 +1537,8 @@ impl<'a> CudaState<'a> {
                 &count
             );
         }
+        self.position = start;
+        self.extend_drafter(accepted)?;
         self.position = start + accepted;
         Ok(())
     }
@@ -1515,6 +1581,9 @@ impl<'a> CudaState<'a> {
         let mut output = Output::default();
         for ids in ids.chunks(BATCH) {
             self.run_chunk(ids, trace, &mut output)?;
+            if self.pending.is_none() {
+                self.extend_drafter(ids.len())?;
+            }
             self.position += ids.len();
         }
         Ok(output)
@@ -1555,6 +1624,26 @@ impl<'a> CudaState<'a> {
             .recorded_routes
             .as_ref()
             .map(|_| vec![Vec::new(); batch]);
+        let taps = self
+            .drafter
+            .as_ref()
+            .map(|drafter| drafter.taps.clone())
+            .unwrap_or_default();
+        let mut features = (!taps.is_empty())
+            .then(|| device.buffer::<f32>(taps.len() * len))
+            .transpose()?;
+        let capture = |tap: usize, rows: &Vector, features: &mut Option<Vector>| -> Result<()> {
+            if let (Some(features), Some(slot)) = (
+                features.as_mut(),
+                taps.iter().position(|&visit| visit == tap),
+            ) {
+                let mut view = features
+                    .try_slice_mut(slot * len..(slot + 1) * len)
+                    .context("drafter tap buffer")?;
+                device.stream.memcpy_dtod(rows, &mut view)?;
+            }
+            Ok(())
+        };
         for (visit_index, visit) in model.schedule.visits().iter().enumerate() {
             let layer = model
                 .layers
@@ -1580,6 +1669,8 @@ impl<'a> CudaState<'a> {
                     bank_stack = Some(device.pack(&bank, len)?);
                 }
             }
+            // Taps read the residual stream entering the visit (after the loop reset).
+            capture(visit_index, &cur, &mut features)?;
             let messages = if visit.pass > 0 {
                 weights
                     .messages
@@ -1789,11 +1880,11 @@ impl<'a> CudaState<'a> {
                 [
                     head_width, heads, kv_heads, rel_width, extent, capacity, window,
                 ],
-                // A prefill chunk already fills the GPU with heads x tokens blocks.
+                // A long prefill chunk already fills the GPU with heads x tokens blocks.
                 (
                     chunk.position,
                     chunk.batch,
-                    if chunk.batch == 1 {
+                    if chunk.batch <= SPLIT_BATCH {
                         ATTEND_SPLIT
                     } else {
                         window
@@ -2052,6 +2143,7 @@ impl<'a> CudaState<'a> {
                 (width, chunk.batch),
                 config.epsilon,
             )?;
+            capture(model.schedule.visits().len(), &hidden, &mut features)?;
             let logits = device.project(
                 &self.output,
                 &hidden,
@@ -2069,6 +2161,7 @@ impl<'a> CudaState<'a> {
                 .extend(rows.chunks_exact(config.vocab).map(<[f32]>::to_vec));
             timing.sample(device)?;
         }
+        self.features = features.map(|features| (features, batch));
         timing.resolve()
     }
 

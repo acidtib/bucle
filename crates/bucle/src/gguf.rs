@@ -110,6 +110,11 @@ fn scalar_size(kind: u32) -> Result<usize> {
 
 impl<'a> Gguf<'a> {
     pub fn parse(bytes: &'a [u8]) -> Result<Self> {
+        Self::parse_as(bytes, "inkling2_loop")
+    }
+
+    /// Parses a GGUF of `architecture` (the DSpark drafter is `dflash`).
+    pub fn parse_as(bytes: &'a [u8], architecture: &str) -> Result<Self> {
         let mut reader = Reader(bytes);
         ensure!(
             reader.take(4)? == b"GGUF" && reader.u32()? == 3,
@@ -128,11 +133,11 @@ impl<'a> Gguf<'a> {
             );
         }
         match metadata.get("general.architecture") {
-            Some(Value::Text("inkling2_loop")) => {}
+            Some(Value::Text(found)) if *found == architecture => {}
             Some(Value::Text("inkling2")) => {
                 bail!("unsupported legacy visit-indexed inkling2 layout; use inkling2_loop GGUF")
             }
-            other => bail!("expected inkling2_loop architecture, got {other:?}"),
+            other => bail!("expected {architecture} architecture, got {other:?}"),
         }
         let alignment = match metadata.get("general.alignment") {
             None => 32,
