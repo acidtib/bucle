@@ -161,6 +161,7 @@ kernels!(
     controller_pair,
     blend,
     convolve,
+    conv_commit,
     append_kv,
     attend,
     attend_tiled,
@@ -394,7 +395,14 @@ struct Slot {
 struct Chunk {
     position: u32,
     batch: u32,
+    /// False while verifying draft tokens: the convolutions leave their histories as
+    /// they were, and `CudaState::commit` writes back only the accepted tokens' rows.
+    keep_history: bool,
 }
+
+/// A verification chunk's convolution inputs, for `CudaState::commit`: slot, which of
+/// the slot's four convolutions, and that convolution's input rows.
+type PendingRows = Vec<(usize, usize, Vector)>;
 
 #[derive(Default)]
 struct Output {
@@ -535,6 +543,8 @@ pub struct CudaState<'a> {
     expert_buffers: Option<ExpertBuffers>,
     expert_work: ExpertWork,
     expert_cache: Option<ExpertCache>,
+    /// While verifying: the chunk's start position and its convolution inputs.
+    pending: Option<(usize, PendingRows)>,
 }
 
 impl Device {
@@ -1126,6 +1136,7 @@ impl Device {
         let mut out = self.buffer(input.len())?;
         let channels = (input.len() / chunk.batch as usize) as u32;
         let (taps, head_width) = dynamic.unwrap_or((input, 0));
+        let keep = u32::from(chunk.keep_history);
         launch!(
             self,
             convolve,
@@ -1139,8 +1150,15 @@ impl Device {
             &kernel,
             &head_width,
             &chunk.position,
-            &chunk.batch
+            &chunk.batch,
+            &keep
         );
+        Ok(out)
+    }
+
+    fn copy(&self, vector: &Vector) -> Result<Vector> {
+        let mut out = self.buffer(vector.len())?;
+        self.stream.memcpy_dtod(vector, &mut out)?;
         Ok(out)
     }
 
@@ -1288,6 +1306,11 @@ impl<'a> CudaState<'a> {
         benchmark: bool,
         expert_cache_mib: (usize, usize),
     ) -> Result<Self> {
+        // `max_past` in the convolution kernels keeps the history ring in registers.
+        ensure!(
+            model.config.kernel <= 9,
+            "the CUDA backend supports convolution kernels of at most 9 taps"
+        );
         let config = &model.config;
         ensure!(
             expert_cache_mib.0 != 0 || expert_cache_mib.1 == 0,
@@ -1398,7 +1421,60 @@ impl<'a> CudaState<'a> {
             expert_buffers: None,
             expert_work: ExpertWork::default(),
             expert_cache,
+            pending: None,
         })
+    }
+
+    /// Runs `ids` (the next token, then draft tokens) without committing the short
+    /// convolution histories, and returns one logit row per token. `commit` must follow.
+    /// Keys and values for rejected tokens stay in the ring past the committed position,
+    /// where attention never reads them; the sliding ring keeps `BATCH - 1` rows of slack
+    /// so they never overwrite a row still in the window.
+    pub fn verify(&mut self, ids: &[usize]) -> Result<Vec<Vec<f32>>> {
+        ensure!(
+            !ids.is_empty() && ids.len() <= BATCH,
+            "verify takes 1 to {BATCH} tokens"
+        );
+        ensure!(self.pending.is_none(), "verify without commit");
+        self.pending = Some((self.position, Vec::new()));
+        let result = self.run(ids, false);
+        if result.is_err() {
+            self.pending = None;
+        }
+        Ok(result?.logits)
+    }
+
+    /// Keeps the first `accepted` tokens of the last `verify`.
+    pub fn commit(&mut self, accepted: usize) -> Result<()> {
+        let (start, rows) = self.pending.take().context("commit without verify")?;
+        ensure!(
+            accepted >= 1 && start + accepted <= self.position,
+            "commit count outside the verified tokens"
+        );
+        let kernel = self.model.config.kernel as u32;
+        let (position, count) = (start as u32, accepted as u32);
+        for (slot, index, input) in &rows {
+            let history = self
+                .slots
+                .get_mut(*slot)
+                .and_then(|slot| slot.conv.get_mut(*index))
+                .context("pending convolution history")?;
+            let channels = (input.len() / (self.position - start)) as u32;
+            let device = &self.device;
+            launch!(
+                device,
+                conv_commit,
+                grid(channels.div_ceil(THREADS), 1, 0),
+                input,
+                history,
+                &channels,
+                &kernel,
+                &position,
+                &count
+            );
+        }
+        self.position = start + accepted;
+        Ok(())
     }
 
     pub fn force_routes(&mut self, ids: &[i32]) -> Result<()> {
@@ -1454,6 +1530,7 @@ impl<'a> CudaState<'a> {
         let chunk = Chunk {
             position: position as u32,
             batch: batch as u32,
+            keep_history: self.pending.is_none(),
         };
         let width = config.width as u32;
         let kernel = config.kernel as u32;
@@ -1627,6 +1704,9 @@ impl<'a> CudaState<'a> {
             };
             let [conv_k, conv_v, conv_attention, conv_mlp] = &weights.conv;
             let [history_k, history_v, history_attention, history_mlp] = &mut slot.conv;
+            if let Some((_, rows)) = &mut self.pending {
+                rows.push((visit.slot, 0, device.copy(&k)?));
+            }
             let k = device.conv(
                 &k,
                 conv_k,
@@ -1635,6 +1715,9 @@ impl<'a> CudaState<'a> {
                 chunk,
                 kernel,
             )?;
+            if let Some((_, rows)) = &mut self.pending {
+                rows.push((visit.slot, 1, device.copy(&v)?));
+            }
             let v = device.conv(
                 &v,
                 conv_v,
@@ -1729,6 +1812,9 @@ impl<'a> CudaState<'a> {
                 chunk,
                 kernel,
             )?;
+            if let Some((_, rows)) = &mut self.pending {
+                rows.push((visit.slot, 2, device.copy(&projected)?));
+            }
             if visit.layer.is_multiple_of(config.block) {
                 let index = blocks.len();
                 let mut view = stack
@@ -1917,6 +2003,9 @@ impl<'a> CudaState<'a> {
                 chunk,
                 kernel,
             )?;
+            if let Some((_, rows)) = &mut self.pending {
+                rows.push((visit.slot, 3, device.copy(&buffers.device_output)?));
+            }
             cur = Arc::new(device.pointwise(&cur, &mlp_out, false)?);
             let dense_end = timing.event(device)?;
             if timing.enabled {
@@ -2548,6 +2637,7 @@ mod tests {
                     Chunk {
                         position: position as u32,
                         batch: batch as u32,
+                        keep_history: true,
                     },
                     kernel as u32,
                 )?;

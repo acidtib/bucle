@@ -485,33 +485,53 @@ extern "C" __global__ void blend(const float *dest, const float *message,
     out[i] = (dest[i] - tanhf(gates[width]) * dest[i]) + tanhf(gates[0]) * message[i];
 }
 
+// Most past rows a convolution keeps (`kernel - 1`); the host checks the kernel size.
+constexpr uint max_past = 8;
+
+// The history ring lives in registers for the chunk and is written back at the end,
+// unless `keep_history` is 0 (verifying draft tokens): then `conv_commit` later writes
+// only the accepted tokens. The values and their order are the same either way.
 extern "C" __global__ void convolve(const float *input, const float *weights,
                                     const float *dynamic, float *history, float *out,
                                     uint channels, uint kernel, uint head_width,
-                                    uint position, uint batch) {
+                                    uint position, uint batch, uint keep_history) {
     const uint channel = blockIdx.x * blockDim.x + threadIdx.x;
     if (channel >= channels) return;
     const uint past = kernel - 1;
     const float scale = 1.0f / sqrtf(float((head_width ? 2 : 1) * kernel + 1));
     const float *taps = weights + size_t(channel) * kernel;
+    float ring[max_past];
+    for (uint row = 0; row < past; ++row) ring[row] = history[size_t(row) * channels + channel];
     for (uint token = 0; token < batch; ++token) {
         const size_t index = size_t(token) * channels + channel;
         const uint oldest = (position + token) % past;
         const float current = input[index];
         float sum = 0;
-        for (uint tap = 0; tap < past; ++tap)
-            sum += taps[tap] * history[size_t((oldest + tap) % past) * channels + channel];
+        for (uint tap = 0; tap < past; ++tap) sum += taps[tap] * ring[(oldest + tap) % past];
         sum += taps[past] * current;
         if (head_width) {
             const float *dt = dynamic + (size_t(token) * (channels / head_width)
                                        + channel / head_width) * kernel;
             sum += dt[0] * current;
-            for (uint lag = 1; lag < kernel; ++lag)
-                sum += dt[lag] * history[size_t((oldest + past - lag) % past) * channels + channel];
+            for (uint lag = 1; lag < kernel; ++lag) sum += dt[lag] * ring[(oldest + past - lag) % past];
         }
         out[index] = (current + sum) * scale;
-        history[size_t(oldest) * channels + channel] = current;
+        ring[oldest] = current;
     }
+    if (keep_history)
+        for (uint row = 0; row < past; ++row) history[size_t(row) * channels + channel] = ring[row];
+}
+
+// Writes the first `count` rows of a verification chunk's convolution input into the
+// history ring, as `convolve` would have after those tokens alone.
+extern "C" __global__ void conv_commit(const float *input, float *history, uint channels,
+                                       uint kernel, uint position, uint count) {
+    const uint channel = blockIdx.x * blockDim.x + threadIdx.x;
+    if (channel >= channels) return;
+    const uint past = kernel - 1;
+    for (uint token = 0; token < count; ++token)
+        history[size_t((position + token) % past) * channels + channel] =
+            input[size_t(token) * channels + channel];
 }
 
 extern "C" __global__ void append_kv(const float *k, const float *v, float *keys,

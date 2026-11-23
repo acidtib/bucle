@@ -3,7 +3,7 @@ use std::{
     path::PathBuf,
 };
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use bucle::{Model, State};
 use clap::{Args, Parser, Subcommand};
 
@@ -39,6 +39,10 @@ enum Command {
         /// Replay whitespace-separated token IDs for the decode steps.
         #[arg(long)]
         replay_decode_tokens: Option<PathBuf>,
+        /// Greedy speculative decoding: draft up to this many tokens per step by prompt
+        /// lookup and verify them in one pass (CUDA only). Output equals plain greedy.
+        #[arg(long, default_value_t = 0)]
+        speculate: usize,
         /// Print a per-phase breakdown and cache statistics. Profiling records GPU
         /// events at every visit and slows the run, so throughput is measured
         /// without it by default.
@@ -116,10 +120,12 @@ trait Inference {
     fn prefill(&mut self, ids: &[usize]) -> Result<Vec<Vec<f32>>>;
     fn decode(&mut self, id: usize) -> Result<Vec<f32>>;
     fn report_phase(&mut self, phase: &str) -> Result<()>;
+    fn verify(&mut self, ids: &[usize]) -> Result<Vec<Vec<f32>>>;
+    fn commit(&mut self, accepted: usize) -> Result<()>;
 }
 
 macro_rules! inference {
-    ($state:ty, $profile:expr) => {
+    ($state:ty, $profile:expr, $verify:expr, $commit:expr) => {
         impl Inference for $state {
             fn force_routes(&mut self, ids: &[i32]) -> Result<()> {
                 self.force_routes(ids)
@@ -142,16 +148,67 @@ macro_rules! inference {
             fn report_phase(&mut self, phase: &str) -> Result<()> {
                 ($profile)(self, phase)
             }
+            fn verify(&mut self, ids: &[usize]) -> Result<Vec<Vec<f32>>> {
+                ($verify)(self, ids)
+            }
+            fn commit(&mut self, accepted: usize) -> Result<()> {
+                ($commit)(self, accepted)
+            }
         }
     };
 }
 
-inference!(State<'_>, |_: &mut State<'_>, _| Ok(()));
+inference!(
+    State<'_>,
+    |_: &mut State<'_>, _| Ok(()),
+    |_: &mut State<'_>, _: &[usize]| bail!("--speculate requires --device cuda"),
+    |_: &mut State<'_>, _| bail!("--speculate requires --device cuda")
+);
 #[cfg(feature = "cuda")]
 inference!(
     bucle::cuda::CudaState<'_>,
-    bucle::cuda::CudaState::report_phase
+    bucle::cuda::CudaState::report_phase,
+    bucle::cuda::CudaState::verify,
+    bucle::cuda::CudaState::commit
 );
+
+/// Greedy choice; ties go to the lowest token ID.
+fn argmax(logits: &[f32]) -> Result<usize> {
+    ensure!(
+        logits.iter().all(|value| value.is_finite()),
+        "non-finite logits"
+    );
+    Ok(logits
+        .iter()
+        .enumerate()
+        .max_by(|(left_id, left), (right_id, right)| {
+            left.total_cmp(right).then(right_id.cmp(left_id))
+        })
+        .context("empty logits")?
+        .0)
+}
+
+/// Prompt-lookup drafts: the tokens that followed the latest earlier occurrence of the
+/// context's last 3 (else 2, else 1) tokens, at most `count` of them.
+fn lookup_drafts(context: &[usize], count: usize) -> Vec<usize> {
+    for length in (1..=3).rev() {
+        let Some(suffix) = context
+            .len()
+            .checked_sub(length)
+            .map(|start| &context[start..])
+        else {
+            continue;
+        };
+        let found = (0..context.len() - length)
+            .rev()
+            .find(|&start| context.get(start..start + length) == Some(suffix));
+        if let Some(start) = found {
+            let from = start + length;
+            return context[from..(from + count).min(context.len())].to_vec();
+        }
+    }
+    Vec::new()
+}
 
 fn write_row(output: &mut impl Write, row: &[f32], binary: bool) -> Result<()> {
     if binary {
@@ -208,7 +265,11 @@ fn main() -> Result<()> {
     #[cfg(feature = "cuda")]
     if matches!(input.device, Device::Cuda) {
         let steps = match &command {
-            Command::Decode { steps, .. } | Command::Bench { steps, .. } => *steps,
+            Command::Decode { steps, .. } => *steps,
+            // Verification runs up to `speculate` draft tokens past the last step.
+            Command::Bench {
+                steps, speculate, ..
+            } => steps + speculate,
             _ => 0,
         };
         let capacity = input
@@ -306,7 +367,45 @@ fn run(command: &Command, input: &Input, state: &mut impl Inference) -> Result<(
             };
             let mut decoded_ids = Vec::new();
             let start = std::time::Instant::now();
-            for step in 0..*steps {
+            let speculate = match command {
+                Command::Bench { speculate, .. } => *speculate,
+                _ => 0,
+            };
+            ensure!(
+                speculate == 0 || replay.is_empty(),
+                "--speculate and --replay-decode-tokens cannot be combined"
+            );
+            if speculate > 0 && *steps > 0 {
+                let mut context = input.tokens.clone();
+                let mut next = argmax(&logits)?;
+                let (mut passes, mut drafted, mut accepted_drafts) = (0, 0, 0);
+                while decoded_ids.len() < *steps {
+                    context.push(next);
+                    let room = *steps - decoded_ids.len() - 1;
+                    let drafts = lookup_drafts(&context, speculate.min(room));
+                    context.pop();
+                    let mut ids = vec![next];
+                    ids.extend(&drafts);
+                    let rows = state.verify(&ids)?;
+                    let mut accepted = 1;
+                    while accepted < ids.len()
+                        && argmax(rows.get(accepted - 1).context("verify rows")?)? == ids[accepted]
+                    {
+                        accepted += 1;
+                    }
+                    state.commit(accepted)?;
+                    decoded_ids.extend(&ids[..accepted]);
+                    context.extend(&ids[..accepted]);
+                    next = argmax(rows.get(accepted - 1).context("verify rows")?)?;
+                    passes += 1;
+                    drafted += drafts.len();
+                    accepted_drafts += accepted - 1;
+                }
+                eprintln!(
+                    "speculation: {passes} passes, {drafted} drafted, {accepted_drafts} accepted"
+                );
+            }
+            for step in 0..if speculate > 0 { 0 } else { *steps } {
                 ensure!(
                     logits.iter().all(|value| value.is_finite()),
                     "non-finite logits"
