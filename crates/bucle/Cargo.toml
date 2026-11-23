@@ -8,7 +8,6 @@ cuda = ["dep:cudarc"]
 
 [dependencies]
 anyhow = "1"
-clap = { version = "4", features = ["derive"] }
 half = "2"
 memmap2 = "0.9"
 rayon = "1"

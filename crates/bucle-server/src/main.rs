@@ -5,6 +5,8 @@ use std::{
 
 use anyhow::{Context, Result, bail, ensure};
 use bucle::{Model, State};
+#[cfg(feature = "cuda")]
+use bucle_server::{ChatArgs, ServeArgs};
 use clap::{Args, Parser, Subcommand};
 
 #[derive(Parser)]
@@ -16,6 +18,12 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Chat from the terminal (CUDA).
+    #[cfg(feature = "cuda")]
+    Chat(ChatArgs),
+    /// Serve the OpenAI and Anthropic chat APIs on localhost (CUDA).
+    #[cfg(feature = "cuda")]
+    Serve(ServeArgs),
     /// Dump one logit row per input token.
     Logits(Input),
     /// Prefill and append one logit row per greedy decode step.
@@ -248,6 +256,10 @@ fn main() -> Result<()> {
         | Command::Decode { input, .. }
         | Command::Trace(input)
         | Command::Bench { input, .. } => input,
+        #[cfg(feature = "cuda")]
+        Command::Chat(args) => return bucle_server::chat(args),
+        #[cfg(feature = "cuda")]
+        Command::Serve(args) => return bucle_server::serve(args),
         Command::ConvertExperts {
             model,
             checkpoint,

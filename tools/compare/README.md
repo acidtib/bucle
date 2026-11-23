@@ -108,6 +108,69 @@ To run a subset, use `--cases short second trace decode`, for example.
 `--reuse-cpu` skips regenerating existing CPU dumps. Use it only for the
 same binary, model and prompts. The full run uses about 2.7 GB for dumps.
 
+To check sequence reset, decode a short prompt, abandon an uncommitted
+verification chunk, reset, and decode the same prompt again on the same state.
+Every logit must have the same FP32 bits. The gate disables expert caching
+so a warmer cache cannot change which device computes a route. Set
+`BUCLE_TEST_DRAFT` to a DSpark GGUF to check that draft tokens also match
+after resetting.
+
+```sh
+BUCLE_TEST_MODEL="$PWD/compare-output/Inkling-2-Mini-UD-Q4_K_XL.gguf" \
+BUCLE_TEST_DRAFT="$PWD/compare-output/dspark-Inkling-2-Mini-Q8_0.gguf" \
+RUSTFLAGS="-C target-cpu=native" cargo test --release --features cuda \
+  --test cuda_reset -- --ignored --test-threads=1
+```
+
+The same test binary checks that a warm expert cache works after resetting
+a sequence that crossed its first aging interval.
+
+## Tokenizer parity
+
+```sh
+cargo build --release -p bucle-text --example tokenize
+python3 tools/compare/compare_tokenizer.py compare-output/Inkling-2-Mini-UD-Q4_K_XL.gguf
+```
+
+The check uses the pinned `llama-tokenize` and compares IDs and text round
+trips on the prompt fixtures, Unicode and whitespace edge cases, and every
+special token. Set `--llama` if the reference binary is elsewhere.
+
+## Chat parity
+
+Build the independent template renderer against the pinned llama.cpp
+checkout and its `libllama-common`:
+
+```sh
+SOURCE="$PWD/compare-output/llama.cpp"
+BUILD="$PWD/compare-output/llama-cuda-build"
+c++ -std=c++20 -O2 -I"$SOURCE/common" -I"$SOURCE/include" -I"$SOURCE/ggml/include" \
+  -I"$SOURCE/vendor" tools/compare/llama_render_chat.cpp -L"$BUILD/bin" \
+  -Wl,-rpath,"$BUILD/bin" -lllama-common -lllama -o compare-output/llama_render_chat
+cargo build --release -p bucle-text --examples
+python3 tools/compare/compare_template.py compare-output/Inkling-2-Mini-UD-Q4_K_XL.gguf
+```
+
+The script checks rendered text and IDs for a system message, multiple
+turns, thinking effort, and tool declarations, calls and results.
+
+For GPU generation and client parity:
+
+```sh
+export BUCLE_TEST_MODEL="$PWD/compare-output/Inkling-2-Mini-UD-Q4_K_XL.gguf"
+RUSTFLAGS="-C target-cpu=native" cargo test --release --features cuda -p bucle-server \
+  --lib -- --ignored --nocapture
+RUSTFLAGS="-C target-cpu=native" cargo build --release --features cuda
+python3 tools/compare/check_chat_api.py "$BUCLE_TEST_MODEL"
+```
+
+The Rust test checks generated IDs against plain `CudaState::decode`, checks
+that all three turns can reuse their cached prefix, and compares logits
+against fresh prefill. Set `BUCLE_TEST_DRAFT` to also verify speculative
+generation. The Python check needs the `openai` and `anthropic` SDKs and
+checks both streamed and non-streamed output against terminal chat. It
+starts its own localhost server; use `--draft` to exercise DSpark there.
+
 ## Pascal benchmarks
 
 Use the same GGUF and only one benchmark at a time. The Bucle benchmark below

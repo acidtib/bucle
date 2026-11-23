@@ -62,8 +62,43 @@ target/release/bucle bench MODEL.gguf --device cuda --expert-cache-mib 4096 \
   --second-gpu-cache-mib 7168 --tokens 1 2 3
 ```
 
-`bucle --help` lists the commands (`logits`, `decode`, `trace`, `bench`,
-`convert-experts`). Correctness gates and benchmarks are in `tools/compare/README.md`.
+`bucle --help` lists the commands. Correctness gates and benchmarks are in
+`tools/compare/README.md`.
+
+## Chat and API server
+
+Use the CUDA build above and the `Inkling-2-Mini-UD-Q4_K_XL.gguf` from
+Unsloth's `Mainline_Support` directory:
+
+```sh
+target/release/bucle chat MODEL.gguf --reasoning-effort low
+target/release/bucle serve MODEL.gguf --port 8080
+```
+
+Chat opens a TUI on an interactive terminal, with session totals on the right
+and token rate, token count, and time to first visible text under each reply.
+Session input counts newly processed prompt tokens, not cached tokens counted
+again. Output includes reasoning and control tokens.
+When the model emits reasoning, click its `Thinking` row to expand or collapse
+it, or press Ctrl+T to toggle the most recent thinking block.
+Press Shift+Enter to insert a newline (or Ctrl+J if your terminal does not
+distinguish it), Esc to stop decoding, and Ctrl+C to exit. Scroll the transcript
+with the mouse wheel or Page Up and Page Down. Use `--plain` for the line-based interface, which
+is also used automatically with pipes. The right column hides automatically
+below 78 columns. Chat keeps the previous turns on the GPU.
+
+Both commands default to greedy generation and a 2,048-token context. Add `--draft FILE.gguf`
+to use DSpark with greedy generation. Cache budgets default to the available
+VRAM on up to two GPUs. Use `--context`, `--expert-cache-mib`, and
+`--second-gpu-cache-mib` to override them.
+
+The server listens on `127.0.0.1` only, without authentication. Use model
+`inkling-2-mini`. For OpenAI clients, set the base URL to
+`http://127.0.0.1:8080/v1`; for Anthropic clients, use `http://127.0.0.1:8080`.
+An SDK that requires an API key can use `local`. Both chat APIs support
+streaming and non-streaming replies. This is a text-only server and processes
+one request at a time. Tools can be included in the prompt, but the server
+does not execute them or return structured tool calls.
 
 ## Docs
 
