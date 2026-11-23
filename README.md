@@ -97,8 +97,9 @@ The server listens on `127.0.0.1` only, without authentication. Use model
 `http://127.0.0.1:8080/v1`; for Anthropic clients, use `http://127.0.0.1:8080`.
 An SDK that requires an API key can use `local`. Both chat APIs support
 streaming and non-streaming replies. This is a text-only server and processes
-one request at a time. Tools can be included in the prompt, but the server
-does not execute them or return structured tool calls.
+one request at a time. Declared tools come back as structured calls (OpenAI
+`tool_calls`, Anthropic `tool_use`); the client runs them and sends the
+results back. The default `--context 2048` is too small for agent clients.
 
 ## Workspace layout
 

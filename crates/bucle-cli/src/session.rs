@@ -17,6 +17,8 @@ pub(crate) struct Prepared<'a> {
     // API clients re-render the conversation and may drop earlier reasoning; terminal
     // turns always extend the cache, so they skip the checkpoint copy (about 55 ms).
     checkpoint: bool,
+    /// Declared tool names; a tool block naming anything else stays text.
+    tools: Vec<String>,
 }
 
 impl Prepared<'_> {
@@ -32,9 +34,23 @@ pub(crate) enum Channel {
 }
 
 pub(crate) enum GenerationEvent<'a> {
-    Decoding { context: usize, input: usize },
+    Decoding {
+        context: usize,
+        input: usize,
+    },
     Text(Channel, &'a str),
-    Progress { generated: usize, context: usize },
+    /// The index of a completed call among this reply's calls, and the call.
+    ToolCall(usize, &'a ToolCall),
+    Progress {
+        generated: usize,
+        context: usize,
+    },
+}
+
+pub(crate) struct ToolCall {
+    pub name: String,
+    /// Always a JSON object.
+    pub arguments: Value,
 }
 
 pub(crate) struct Completion {
@@ -44,8 +60,10 @@ pub(crate) struct Completion {
     pub length_limited: bool,
     pub interrupted: bool,
     pub stop: Option<String>,
+    pub tool_calls: Vec<ToolCall>,
 }
 
+#[cfg(test)]
 impl Completion {
     pub fn message(&self) -> Value {
         if self.reasoning.is_empty() {
@@ -100,7 +118,18 @@ impl<'model> Session<'model> {
     ) -> Result<Prepared<'a>> {
         let rendered = self.template.render(messages, tools, effort)?;
         let ids = self.tokenizer.encode(&rendered, true)?;
-        self.prepare_ids(ids, options, true)
+        let mut prepared = self.prepare_ids(ids, options, true)?;
+        // The template accepts OpenAI tools ({"function": {...}}) and bare declarations.
+        prepared.tools = tools
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|tool| {
+                let declaration = tool.get("function").unwrap_or(tool);
+                declaration.get("name")?.as_str().map(str::to_owned)
+            })
+            .collect();
+        Ok(prepared)
     }
 
     pub fn prepare_terminal_turn<'a>(
@@ -154,6 +183,7 @@ impl<'model> Session<'model> {
             sampler: Sampler::new(options.sampling)?,
             stream: TextStream::new(&options.stops)?,
             checkpoint,
+            tools: Vec::new(),
         })
     }
 
@@ -186,6 +216,7 @@ impl<'model> Session<'model> {
             max_tokens,
             stream,
             checkpoint,
+            tools,
         } = prepared;
         let prior = self.logits.take();
         let saved = self.prompt_logits.take();
@@ -236,9 +267,11 @@ impl<'model> Session<'model> {
         let mut output = Output {
             reasoning: TextStream::new(&[])?,
             answer: stream,
-            channel: Channel::Answer,
+            block: Block::Content(Channel::Answer),
             answer_text: String::new(),
             reasoning_text: String::new(),
+            tools,
+            calls: Vec::new(),
         };
         let mut stopped = false;
         let mut generated = 0;
@@ -252,7 +285,6 @@ impl<'model> Session<'model> {
                 cancelled = true;
                 break;
             }
-            let mut emit = |channel, text: &str| event(GenerationEvent::Text(channel, text));
             let anchor = sampler.sample(&logits)?;
             let draft_count = (max_tokens - generated - 1).min(3);
             if self.use_draft && sampler.greedy() && draft_count > 0 && anchor != end {
@@ -268,7 +300,7 @@ impl<'model> Session<'model> {
                     generated += 1;
                     self.cached.push(id);
                     logits = row;
-                    stopped = id == end || output.token(self.tokenizer.piece(id)?, &mut emit)?;
+                    stopped = id == end || output.token(self.tokenizer.piece(id)?, &mut event)?;
                     if stopped {
                         break;
                     }
@@ -278,7 +310,7 @@ impl<'model> Session<'model> {
                 generated += 1;
                 self.cached.push(anchor);
                 stopped =
-                    anchor == end || output.token(self.tokenizer.piece(anchor)?, &mut emit)?;
+                    anchor == end || output.token(self.tokenizer.piece(anchor)?, &mut event)?;
                 logits = self.state.decode(anchor)?;
             }
             event(GenerationEvent::Progress {
@@ -286,9 +318,10 @@ impl<'model> Session<'model> {
                 context: self.cached.len(),
             })?;
         }
-        let mut emit = |channel, text: &str| event(GenerationEvent::Text(channel, text));
-        output.flush(Channel::Reasoning, &mut emit)?;
-        output.flush(Channel::Answer, &mut emit)?;
+        // A length limit can cut a tool block short; return what it held as text.
+        output.abandon(&mut event)?;
+        output.flush(Channel::Reasoning, &mut event)?;
+        output.flush(Channel::Answer, &mut event)?;
         self.logits = Some(logits);
         self.prompt_logits = prompt_logits;
         Ok(Completion {
@@ -298,65 +331,148 @@ impl<'model> Session<'model> {
             length_limited: !stopped,
             interrupted: cancelled,
             stop: output.answer.matched().map(str::to_owned),
+            tool_calls: output.calls,
         })
     }
+}
+
+const TOOL_JSON: &[u8] = b"<|content_invoke_tool_json|>";
+
+/// The assistant turn is a list of blocks, each closed by `<|end_message|>`: a header
+/// `<|message_model|>`, then `<|content_thinking|>` or `<|content_text|>`, or a tool
+/// name then `<|content_invoke_tool_json|>{"name":NAME,"args":{...}}`. This follows
+/// llama.cpp's Inkling parser (`common/parsers/inkling.cpp`).
+enum Block {
+    Content(Channel),
+    /// After a header, before its content token.
+    Header,
+    ToolName(Vec<u8>),
+    ToolJson {
+        name: Vec<u8>,
+        json: Vec<u8>,
+    },
 }
 
 struct Output<'a> {
     reasoning: TextStream<'a>,
     answer: TextStream<'a>,
-    channel: Channel,
+    block: Block,
     answer_text: String,
     reasoning_text: String,
+    tools: Vec<String>,
+    calls: Vec<ToolCall>,
 }
 
+type Emit<'e> = dyn FnMut(GenerationEvent<'_>) -> Result<()> + 'e;
+
 impl Output<'_> {
-    fn token(
-        &mut self,
-        piece: &[u8],
-        emit: &mut impl FnMut(Channel, &str) -> Result<()>,
-    ) -> Result<bool> {
-        match piece {
-            b"<|message_model|>" => {}
-            b"<|content_thinking|>" => self.channel = Channel::Reasoning,
-            b"<|content_text|>" => self.channel = Channel::Answer,
-            b"<|end_message|>" if self.channel == Channel::Reasoning => {
-                self.flush(Channel::Reasoning, emit)?;
-                self.channel = Channel::Answer;
+    fn token(&mut self, piece: &[u8], emit: &mut Emit<'_>) -> Result<bool> {
+        match (piece, &mut self.block) {
+            (b"<|message_model|>", _) => {
+                self.abandon(emit)?;
+                self.block = Block::Header;
             }
-            b"<|end_message|>" => {}
-            _ => {
-                let text = match self.channel {
+            (b"<|content_thinking|>", Block::Header | Block::Content(_)) => {
+                self.block = Block::Content(Channel::Reasoning);
+            }
+            (b"<|content_text|>", Block::Header | Block::Content(_)) => {
+                self.block = Block::Content(Channel::Answer);
+            }
+            (TOOL_JSON, Block::ToolName(name)) => {
+                let name = std::mem::take(name);
+                self.block = Block::ToolJson {
+                    name,
+                    json: Vec::new(),
+                };
+            }
+            (b"<|end_message|>", Block::ToolJson { .. }) => {
+                if let Block::ToolJson { name, json } =
+                    std::mem::replace(&mut self.block, Block::Content(Channel::Answer))
+                {
+                    self.finish_call(&name, &json, emit)?;
+                }
+            }
+            (b"<|end_message|>", Block::Content(Channel::Reasoning)) => {
+                self.flush(Channel::Reasoning, emit)?;
+                self.block = Block::Content(Channel::Answer);
+            }
+            (b"<|end_message|>", _) => {
+                self.abandon(emit)?;
+                self.block = Block::Content(Channel::Answer);
+            }
+            (_, Block::Header) => self.block = Block::ToolName(piece.to_vec()),
+            (_, Block::ToolName(bytes) | Block::ToolJson { json: bytes, .. }) => {
+                bytes.extend_from_slice(piece);
+            }
+            (_, Block::Content(channel)) => {
+                let channel = *channel;
+                let text = match channel {
                     Channel::Answer => self.answer.push(piece),
                     Channel::Reasoning => self.reasoning.push(piece),
                 };
-                self.emit(self.channel, &text, emit)?;
+                self.emit(channel, &text, emit)?;
             }
         }
         Ok(self.answer.matched().is_some())
     }
 
-    fn emit(
-        &mut self,
-        channel: Channel,
-        text: &str,
-        emit: &mut impl FnMut(Channel, &str) -> Result<()>,
-    ) -> Result<()> {
+    /// Keeps a call only if it names a declared tool and its payload is the template's
+    /// shape; otherwise the block is returned as answer text.
+    fn finish_call(&mut self, name: &[u8], json: &[u8], emit: &mut Emit<'_>) -> Result<()> {
+        let call = std::str::from_utf8(name)
+            .ok()
+            .filter(|name| self.tools.iter().any(|tool| tool == name))
+            .and_then(|name| {
+                let mut payload: Value = serde_json::from_slice(json).ok()?;
+                (payload.get("name")?.as_str()? == name).then_some(())?;
+                let arguments = payload.get_mut("args")?.take();
+                arguments.is_object().then(|| ToolCall {
+                    name: name.to_owned(),
+                    arguments,
+                })
+            });
+        let Some(call) = call else {
+            return self.raw_text(&[name, TOOL_JSON, json].concat(), emit);
+        };
+        // Text before the call must reach the client first.
+        self.flush(Channel::Reasoning, emit)?;
+        self.flush(Channel::Answer, emit)?;
+        self.calls.push(call);
+        let call = self.calls.last().context("tool call")?;
+        emit(GenerationEvent::ToolCall(self.calls.len() - 1, call))
+    }
+
+    /// Returns an unfinished tool block as answer text.
+    fn abandon(&mut self, emit: &mut Emit<'_>) -> Result<()> {
+        match std::mem::replace(&mut self.block, Block::Content(Channel::Answer)) {
+            Block::ToolName(name) => self.raw_text(&name, emit),
+            Block::ToolJson { name, json } => {
+                self.raw_text(&[name.as_slice(), TOOL_JSON, &json].concat(), emit)
+            }
+            block => {
+                self.block = block;
+                Ok(())
+            }
+        }
+    }
+
+    fn raw_text(&mut self, bytes: &[u8], emit: &mut Emit<'_>) -> Result<()> {
+        let text = self.answer.push(bytes);
+        self.emit(Channel::Answer, &text, emit)
+    }
+
+    fn emit(&mut self, channel: Channel, text: &str, emit: &mut Emit<'_>) -> Result<()> {
         if !text.is_empty() {
             match channel {
                 Channel::Answer => self.answer_text.push_str(text),
                 Channel::Reasoning => self.reasoning_text.push_str(text),
             }
-            emit(channel, text)?;
+            emit(GenerationEvent::Text(channel, text))?;
         }
         Ok(())
     }
 
-    fn flush(
-        &mut self,
-        channel: Channel,
-        emit: &mut impl FnMut(Channel, &str) -> Result<()>,
-    ) -> Result<()> {
+    fn flush(&mut self, channel: Channel, emit: &mut Emit<'_>) -> Result<()> {
         let text = match channel {
             Channel::Answer => self.answer.finish(),
             Channel::Reasoning => self.reasoning.finish(),
@@ -372,6 +488,115 @@ mod tests {
     use bucle_engine::Model;
 
     use super::*;
+
+    /// (answer, reasoning, calls as (name, arguments)).
+    type Parsed = (String, String, Vec<(String, Value)>);
+
+    /// Feeds model pieces through the block parser.
+    fn parse(pieces: &[&str], tools: &[&str]) -> Result<Parsed> {
+        let mut output = Output {
+            reasoning: TextStream::new(&[])?,
+            answer: TextStream::new(&[])?,
+            block: Block::Content(Channel::Answer),
+            answer_text: String::new(),
+            reasoning_text: String::new(),
+            tools: tools.iter().map(|&tool| tool.to_owned()).collect(),
+            calls: Vec::new(),
+        };
+        let mut streamed = Vec::new();
+        let mut emit = |event: GenerationEvent<'_>| {
+            if let GenerationEvent::ToolCall(index, call) = event {
+                streamed.push((index, call.name.clone()));
+            }
+            Ok(())
+        };
+        for piece in pieces {
+            output.token(piece.as_bytes(), &mut emit)?;
+        }
+        output.abandon(&mut emit)?;
+        output.flush(Channel::Reasoning, &mut emit)?;
+        output.flush(Channel::Answer, &mut emit)?;
+        let calls: Vec<_> = output
+            .calls
+            .into_iter()
+            .map(|call| (call.name, call.arguments))
+            .collect();
+        assert_eq!(
+            streamed,
+            calls
+                .iter()
+                .enumerate()
+                .map(|(index, (name, _))| (index, name.clone()))
+                .collect::<Vec<_>>()
+        );
+        Ok((output.answer_text, output.reasoning_text, calls))
+    }
+
+    const CALL: [&str; 6] = [
+        "<|message_model|>",
+        "fore",
+        "cast",
+        "<|content_invoke_tool_json|>",
+        r#"{"name":"forecast","args":{"place":"Par"#,
+        r#"is"}}"#,
+    ];
+
+    #[test]
+    fn parses_tool_calls_after_reasoning_and_text() -> Result<()> {
+        let mut pieces = vec![
+            "<|message_model|>",
+            "<|content_thinking|>",
+            "Need the weather.",
+            "<|end_message|>",
+            "<|message_model|>",
+            "<|content_text|>",
+            "Checking.",
+            "<|end_message|>",
+        ];
+        pieces.extend(CALL);
+        pieces.push("<|end_message|>");
+        pieces.extend(CALL);
+        pieces.push("<|end_message|>");
+        let (answer, reasoning, calls) = parse(&pieces, &["forecast"])?;
+        assert_eq!(answer, "Checking.");
+        assert_eq!(reasoning, "Need the weather.");
+        assert_eq!(calls.len(), 2);
+        assert!(
+            calls
+                .iter()
+                .all(|(name, args)| name == "forecast" && *args == json!({"place": "Paris"}))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn keeps_invalid_or_unfinished_tool_blocks_as_text() -> Result<()> {
+        let raw =
+            r#"forecast<|content_invoke_tool_json|>{"name":"forecast","args":{"place":"Paris"}}"#;
+        let mut complete = CALL.to_vec();
+        complete.push("<|end_message|>");
+        // Undeclared tool.
+        assert_eq!(
+            parse(&complete, &["search"])?,
+            (raw.to_owned(), String::new(), vec![])
+        );
+        // Cut off by the length limit.
+        assert_eq!(
+            parse(&CALL, &["forecast"])?,
+            (raw.to_owned(), String::new(), vec![])
+        );
+        // Name and payload disagree.
+        let mismatch = [
+            "<|message_model|>",
+            "forecast",
+            "<|content_invoke_tool_json|>",
+            r#"{"name":"other","args":{}}"#,
+            "<|end_message|>",
+        ];
+        let (answer, _, calls) = parse(&mismatch, &["forecast"])?;
+        assert!(calls.is_empty() && answer.starts_with("forecast<|content_invoke_tool_json|>"));
+        Ok(())
+    }
 
     #[test]
     #[ignore = "requires the Inkling 2 Mini GGUF and a CUDA device"]

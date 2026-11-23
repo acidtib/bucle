@@ -152,6 +152,8 @@ fn generate(
                         decode_start = Instant::now();
                         Update::Decoding { context, input }
                     }
+                    // Terminal chat declares no tools.
+                    GenerationEvent::ToolCall(..) => return Ok(()),
                     GenerationEvent::Text(channel, text) => {
                         Update::Text(channel, text.to_owned(), start.elapsed())
                     }

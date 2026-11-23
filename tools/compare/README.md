@@ -171,6 +171,19 @@ generation. The Python check needs the `openai` and `anthropic` SDKs and
 checks both streamed and non-streamed output against terminal chat. It
 starts its own localhost server; use `--draft` to exercise DSpark there.
 
+For tool calls, build `llama-server` from the pinned checkout and compare
+parsed calls on the same GGUF. The script starts each server in turn, sends
+greedy requests with tools (one call, parallel calls, a tool result, no call,
+and an agent-style `bash` tool), and compares prompt token counts, text,
+calls and finish reasons, streamed and plain:
+
+```sh
+cmake -S compare-output/llama.cpp -B compare-output/llama-server-build \
+  -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=61 -DCMAKE_BUILD_TYPE=Release -DLLAMA_CURL=OFF
+cmake --build compare-output/llama-server-build --target llama-server -j8
+python3 tools/compare/compare_tool_calls.py compare-output/Inkling-2-Mini-UD-Q4_K_XL.gguf
+```
+
 ## Pascal benchmarks
 
 Use the same GGUF and only one benchmark at a time. The Bucle benchmark below

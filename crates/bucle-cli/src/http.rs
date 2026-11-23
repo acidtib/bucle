@@ -3,12 +3,12 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use anyhow::{Context, Result, anyhow, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use bucle_tokens::Sampling;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
 
-use crate::session::{Channel, Completion, Options, Prepared, Session};
+use crate::session::{Channel, Completion, GenerationEvent, Options, Prepared, Session, ToolCall};
 
 const MODEL: &str = "inkling-2-mini";
 const MAX_BODY: u64 = 2 * 1024 * 1024;
@@ -36,12 +36,19 @@ impl ChatRequest {
             .context("messages must be an array")?
             .clone();
         ensure!(!messages.is_empty(), "messages must not be empty");
-        if let Api::Anthropic = api
-            && let Some(content) = body.remove("system")
-        {
-            messages.insert(0, json!({"role": "system", "content": content}));
+        if let Api::Anthropic = api {
+            messages = from_anthropic(messages)?;
+            if let Some(content) = body.remove("system") {
+                messages.insert(0, json!({"role": "system", "content": content}));
+            }
         }
         for message in &mut messages {
+            // Newer OpenAI clients send system prompts as "developer".
+            if let Some(role) = message.get_mut("role")
+                && role == "developer"
+            {
+                *role = json!("system");
+            }
             let role = message
                 .get("role")
                 .and_then(Value::as_str)
@@ -136,6 +143,76 @@ impl ChatRequest {
     }
 }
 
+/// Rewrites Anthropic content blocks into the OpenAI-style messages the template reads:
+/// `tool_use` blocks become `tool_calls`, `tool_result` blocks become `tool` messages and
+/// `thinking` blocks become `reasoning_content`.
+fn from_anthropic(messages: Vec<Value>) -> Result<Vec<Value>> {
+    let mut converted = Vec::with_capacity(messages.len());
+    for message in messages {
+        let Some(blocks) = message.get("content").and_then(Value::as_array) else {
+            converted.push(message);
+            continue;
+        };
+        let role = message
+            .get("role")
+            .cloned()
+            .context("missing message role")?;
+        let mut text = Vec::new();
+        let mut reasoning = String::new();
+        let mut calls = Vec::new();
+        for block in blocks {
+            match block.get("type").and_then(Value::as_str) {
+                Some("text") => text.push(json!({"type": "text", "text": block.get("text")})),
+                Some("thinking") => {
+                    reasoning.push_str(block.get("thinking").and_then(Value::as_str).unwrap_or_default());
+                }
+                Some("redacted_thinking") => {}
+                Some("tool_use") => calls.push(json!({
+                    "id": block.get("id"), "type": "function",
+                    "function": {"name": block.get("name"), "arguments": block.get("input").cloned().unwrap_or_else(|| json!({}))}
+                })),
+                Some("tool_result") => converted.push(json!({
+                    "role": "tool",
+                    "tool_call_id": block.get("tool_use_id"),
+                    "content": tool_result_text(block)?,
+                })),
+                other => bail!("unsupported Anthropic content block {}", other.unwrap_or("without a type")),
+            }
+        }
+        // A user turn that only returns tool results has nothing left to render.
+        if text.is_empty() && reasoning.is_empty() && calls.is_empty() {
+            continue;
+        }
+        let mut fields = Map::new();
+        fields.insert("role".to_owned(), role);
+        fields.insert("content".to_owned(), Value::Array(text));
+        if !reasoning.is_empty() {
+            fields.insert("reasoning_content".to_owned(), Value::String(reasoning));
+        }
+        if !calls.is_empty() {
+            fields.insert("tool_calls".to_owned(), Value::Array(calls));
+        }
+        converted.push(Value::Object(fields));
+    }
+    Ok(converted)
+}
+
+fn tool_result_text(block: &Value) -> Result<Value> {
+    match block.get("content") {
+        None | Some(Value::Null) => Ok(json!("")),
+        Some(Value::String(text)) => Ok(json!(text)),
+        Some(Value::Array(parts)) => parts
+            .iter()
+            .map(|part| match part.get("type").and_then(Value::as_str) {
+                Some("text") => Ok(json!({"type": "text", "text": part.get("text")})),
+                _ => bail!("only text tool results are supported"),
+            })
+            .collect::<Result<_>>()
+            .map(Value::Array),
+        Some(_) => bail!("invalid tool result content"),
+    }
+}
+
 pub(crate) fn serve(session: &mut Session<'_>, port: u16) -> Result<()> {
     let server = Server::http(("127.0.0.1", port))
         .map_err(|error| anyhow!("{error}"))
@@ -202,6 +279,7 @@ fn handle(session: &mut Session<'_>, mut request: Request, index: usize) -> Resu
         api,
         stamp,
         id: format!("{prefix}_{stamp}_{index}"),
+        serial: format!("{stamp}_{index}"),
         prompt: prepared.prompt_tokens(),
     };
     if parsed.stream {
@@ -249,36 +327,96 @@ struct Reply {
     api: Api,
     stamp: u64,
     id: String,
+    serial: String,
     prompt: usize,
 }
 
 impl Reply {
     fn reason(&self, result: &Completion) -> &'static str {
-        match (self.api, result.length_limited, result.stop.is_some()) {
-            (Api::OpenAi, true, _) => "length",
-            (Api::OpenAi, false, _) => "stop",
-            (Api::Anthropic, true, _) => "max_tokens",
-            (Api::Anthropic, false, true) => "stop_sequence",
-            (Api::Anthropic, false, false) => "end_turn",
+        let calls = !result.tool_calls.is_empty();
+        match (
+            self.api,
+            result.length_limited,
+            result.stop.is_some(),
+            calls,
+        ) {
+            (Api::OpenAi, true, _, _) => "length",
+            (Api::OpenAi, false, false, true) => "tool_calls",
+            (Api::OpenAi, false, _, _) => "stop",
+            (Api::Anthropic, true, _, _) => "max_tokens",
+            (Api::Anthropic, false, true, _) => "stop_sequence",
+            (Api::Anthropic, false, false, true) => "tool_use",
+            (Api::Anthropic, false, false, false) => "end_turn",
+        }
+    }
+
+    fn tool_id(&self, index: usize) -> String {
+        let prefix = match self.api {
+            Api::OpenAi => "call",
+            Api::Anthropic => "toolu",
+        };
+        format!("{prefix}_{}_{index}", self.serial)
+    }
+
+    /// OpenAI sends arguments as a JSON string, Anthropic as an object.
+    fn tool_call(&self, index: usize, call: &ToolCall) -> Value {
+        match self.api {
+            Api::OpenAi => json!({
+                "id": self.tool_id(index), "type": "function",
+                "function": {"name": call.name, "arguments": call.arguments.to_string()}
+            }),
+            Api::Anthropic => json!({
+                "type": "tool_use", "id": self.tool_id(index), "name": call.name, "input": call.arguments
+            }),
         }
     }
 
     fn response(&self, result: &Completion) -> Value {
         let reason = self.reason(result);
+        let calls: Vec<_> = (result.tool_calls.iter().enumerate())
+            .map(|(index, call)| self.tool_call(index, call))
+            .collect();
         match self.api {
-            Api::OpenAi => json!({
+            Api::OpenAi => {
+                let mut message = Map::new();
+                message.insert("role".to_owned(), json!("assistant"));
+                let content = if result.answer.is_empty() && !calls.is_empty() {
+                    Value::Null
+                } else {
+                    json!(result.answer)
+                };
+                message.insert("content".to_owned(), content);
+                if !result.reasoning.is_empty() {
+                    message.insert("reasoning_content".to_owned(), json!(result.reasoning));
+                }
+                if !calls.is_empty() {
+                    message.insert("tool_calls".to_owned(), Value::Array(calls));
+                }
+                self.openai_response(Value::Object(message), reason, result)
+            }
+            Api::Anthropic => {
+                let mut content = Vec::new();
+                if !result.answer.is_empty() || calls.is_empty() {
+                    content.push(json!({"type": "text", "text": result.answer}));
+                }
+                content.extend(calls);
+                json!({
+                    "id": self.id, "type": "message", "role": "assistant", "model": MODEL,
+                    "content": content,
+                    "stop_reason": reason, "stop_sequence": result.stop,
+                    "usage": {"input_tokens": self.prompt, "output_tokens": result.generated}
+                })
+            }
+        }
+    }
+
+    fn openai_response(&self, message: Value, reason: &str, result: &Completion) -> Value {
+        json!({
                 "id": self.id, "object": "chat.completion", "created": self.stamp, "model": MODEL,
-                "choices": [{"index": 0, "message": result.message(), "finish_reason": reason}],
+                "choices": [{"index": 0, "message": message, "finish_reason": reason}],
                 "usage": {"prompt_tokens": self.prompt, "completion_tokens": result.generated,
                           "total_tokens": self.prompt + result.generated}
-            }),
-            Api::Anthropic => json!({
-                "id": self.id, "type": "message", "role": "assistant", "model": MODEL,
-                "content": [{"type": "text", "text": result.answer}],
-                "stop_reason": reason, "stop_sequence": result.stop,
-                "usage": {"input_tokens": self.prompt, "output_tokens": result.generated}
-            }),
-        }
+        })
     }
 
     fn chunk(&self, delta: Value, reason: Option<&str>) -> Value {
@@ -289,26 +427,17 @@ impl Reply {
     fn start(&self, sender: &mut Events) -> Result<()> {
         match self.api {
             Api::OpenAi => event(sender, None, self.chunk(json!({"role": "assistant"}), None)),
-            Api::Anthropic => {
-                event(
-                    sender,
-                    Some("message_start"),
-                    json!({
-                        "type": "message_start", "message": {
-                            "id": self.id, "type": "message", "role": "assistant", "model": MODEL, "content": [],
-                            "stop_reason": null, "stop_sequence": null,
-                            "usage": {"input_tokens": self.prompt, "output_tokens": 0}
-                        }
-                    }),
-                )?;
-                event(
-                    sender,
-                    Some("content_block_start"),
-                    json!({
-                        "type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}
-                    }),
-                )
-            }
+            Api::Anthropic => event(
+                sender,
+                Some("message_start"),
+                json!({
+                    "type": "message_start", "message": {
+                        "id": self.id, "type": "message", "role": "assistant", "model": MODEL, "content": [],
+                        "stop_reason": null, "stop_sequence": null,
+                        "usage": {"input_tokens": self.prompt, "output_tokens": 0}
+                    }
+                }),
+            ),
         }
     }
 
@@ -322,14 +451,59 @@ impl Reply {
                 };
                 event(sender, None, self.chunk(delta, None))
             }
-            Api::Anthropic if channel == Channel::Answer => event(
-                sender,
-                Some("content_block_delta"),
-                json!({
-                    "type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": text}
-                }),
-            ),
+            Api::Anthropic if channel == Channel::Answer => {
+                let index = sender.open_text()?;
+                event(
+                    sender,
+                    Some("content_block_delta"),
+                    json!({
+                        "type": "content_block_delta", "index": index, "delta": {"type": "text_delta", "text": text}
+                    }),
+                )
+            }
             Api::Anthropic => Ok(()),
+        }
+    }
+
+    fn tool(&self, sender: &mut Events, index: usize, call: &ToolCall) -> Result<()> {
+        match self.api {
+            Api::OpenAi => {
+                let mut delta = self.tool_call(index, call);
+                if let Some(fields) = delta.as_object_mut() {
+                    fields.insert("index".to_owned(), json!(index));
+                }
+                event(
+                    sender,
+                    None,
+                    self.chunk(json!({"tool_calls": [delta]}), None),
+                )
+            }
+            Api::Anthropic => {
+                sender.close_text()?;
+                let block = sender.blocks;
+                sender.blocks += 1;
+                let start = json!({
+                    "type": "tool_use", "id": self.tool_id(index), "name": call.name, "input": {}
+                });
+                event(
+                    sender,
+                    Some("content_block_start"),
+                    json!({"type": "content_block_start", "index": block, "content_block": start}),
+                )?;
+                event(
+                    sender,
+                    Some("content_block_delta"),
+                    json!({
+                        "type": "content_block_delta", "index": block,
+                        "delta": {"type": "input_json_delta", "partial_json": call.arguments.to_string()}
+                    }),
+                )?;
+                event(
+                    sender,
+                    Some("content_block_stop"),
+                    json!({"type": "content_block_stop", "index": block}),
+                )
+            }
         }
     }
 
@@ -341,11 +515,11 @@ impl Reply {
                 sender.send("data: [DONE]\n\n")
             }
             Api::Anthropic => {
-                event(
-                    sender,
-                    Some("content_block_stop"),
-                    json!({"type": "content_block_stop", "index": 0}),
-                )?;
+                // Clients expect at least one content block.
+                if sender.blocks == 0 {
+                    sender.open_text()?;
+                }
+                sender.close_text()?;
                 event(
                     sender,
                     Some("message_delta"),
@@ -378,14 +552,24 @@ fn stream_request(
     if request.http_version() < &tiny_http::HTTPVersion(1, 1) {
         return failure(request, reply.api, 400, "streaming requires HTTP/1.1");
     }
-    let mut sender = Events(request.into_writer());
+    let mut sender = Events {
+        writer: request.into_writer(),
+        blocks: 0,
+        text: None,
+    };
     // tiny_http's response reader buffers output. Flush each chunk explicitly
     // so a client sees short deltas before the end of generation.
-    sender.0.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nTransfer-Encoding: chunked\r\n\r\n")?;
+    sender.writer.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nTransfer-Encoding: chunked\r\n\r\n")?;
     reply.start(&mut sender)?;
-    match session.generate(prepared, |channel, text| {
-        reply.text(&mut sender, channel, text)
-    }) {
+    match session.generate_observed(
+        prepared,
+        || false,
+        |update| match update {
+            GenerationEvent::Text(channel, text) => reply.text(&mut sender, channel, text),
+            GenerationEvent::ToolCall(index, call) => reply.tool(&mut sender, index, call),
+            GenerationEvent::Decoding { .. } | GenerationEvent::Progress { .. } => Ok(()),
+        },
+    ) {
         Ok(completion) => reply.finish(&mut sender, &completion)?,
         Err(error) => {
             eprintln!("stream generation failed: {error:#}");
@@ -397,17 +581,48 @@ fn stream_request(
             )?;
         }
     }
-    sender.0.write_all(b"0\r\n\r\n")?;
-    sender.0.flush()?;
+    sender.writer.write_all(b"0\r\n\r\n")?;
+    sender.writer.flush()?;
     Ok(())
 }
 
-struct Events(Box<dyn Write>);
+struct Events {
+    writer: Box<dyn Write>,
+    /// Anthropic content blocks started so far; blocks open and close in order.
+    blocks: usize,
+    /// The index of the open Anthropic text block.
+    text: Option<usize>,
+}
 
 impl Events {
     fn send(&mut self, event: &str) -> Result<()> {
-        write!(self.0, "{:x}\r\n{event}\r\n", event.len())?;
-        self.0.flush()?;
+        write!(self.writer, "{:x}\r\n{event}\r\n", event.len())?;
+        self.writer.flush()?;
+        Ok(())
+    }
+
+    fn open_text(&mut self) -> Result<usize> {
+        if let Some(index) = self.text {
+            return Ok(index);
+        }
+        let index = self.blocks;
+        self.blocks += 1;
+        self.text = Some(index);
+        let start = json!({
+            "type": "content_block_start", "index": index, "content_block": {"type": "text", "text": ""}
+        });
+        event(self, Some("content_block_start"), start)?;
+        Ok(index)
+    }
+
+    fn close_text(&mut self) -> Result<()> {
+        if let Some(index) = self.text.take() {
+            event(
+                self,
+                Some("content_block_stop"),
+                json!({"type": "content_block_stop", "index": index}),
+            )?;
+        }
         Ok(())
     }
 }
