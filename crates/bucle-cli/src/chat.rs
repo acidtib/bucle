@@ -81,7 +81,7 @@ pub fn chat(args: &ChatArgs) -> Result<()> {
                 &effort,
                 &options,
                 tui::SessionInfo {
-                    capacity: args.model.context,
+                    capacity: session.capacity(),
                     gpu,
                     draft: args.model.draft.is_some() && args.temperature == 0.0,
                 },

@@ -853,6 +853,20 @@ impl Device {
 }
 
 impl<'a> CudaState<'a> {
+    /// VRAM each token of context capacity adds on the engine's device: K/V rows in the
+    /// full-attention slots. Sliding-window rings stop growing at the window and belong
+    /// to the fixed cost.
+    pub fn context_bytes_per_token(model: &Model) -> Result<usize> {
+        let mut floats = 0;
+        for &layer in model.schedule.physical_by_slot() {
+            let layer = model.layers.get(layer).context("invalid slot layer")?;
+            if !layer.sliding {
+                floats += 2 * layer.kv_width();
+            }
+        }
+        Ok(floats * std::mem::size_of::<f32>())
+    }
+
     pub fn new(model: &'a Model, capacity: usize, benchmark: bool) -> Result<Self> {
         Self::with_expert_cache(model, capacity, benchmark, (0, 0))
     }

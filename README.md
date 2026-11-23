@@ -87,10 +87,13 @@ with the mouse wheel or Page Up and Page Down. Use `--plain` for the line-based 
 is also used automatically with pipes. The right column hides automatically
 below 78 columns. Chat keeps the previous turns on the GPU.
 
-Both commands default to greedy generation and a 2,048-token context. Add `--draft FILE.gguf`
-to use DSpark with greedy generation. Cache budgets default to the available
-VRAM on up to two GPUs. Use `--context`, `--expert-cache-mib`, and
-`--second-gpu-cache-mib` to override them.
+Both commands default to greedy generation. Add `--draft FILE.gguf` to use
+DSpark with greedy generation. The context and the expert caches are sized from
+free VRAM: the context takes what is left on the first GPU after the engine and
+a 3 GiB expert cache (about 29k tokens on a GTX 1080 running a desktop), and the
+caches take the rest of both GPUs. Startup prints the chosen sizes. Each token
+of context costs 64 KiB of first-GPU VRAM. Use `--context`, `--expert-cache-mib`,
+and `--second-gpu-cache-mib` to override them.
 
 The server listens on `127.0.0.1` only, without authentication. Use model
 `inkling-2-mini`. For OpenAI clients, set the base URL to
@@ -101,9 +104,9 @@ one request at a time. Declared tools come back as structured calls (OpenAI
 `tool_calls`, Anthropic `tool_use`); the client runs them and sends the
 results back.
 
-The default `--context 2048` is too small for agent clients. opencode's system
-prompt and tool schemas take about 8,500 tokens before the first message, so
-start the server with `--context 16384` or more. To use it from opencode, add a
+Agent clients need a long context: opencode's system prompt and tool schemas
+take about 8,500 tokens before the first message. The automatic context covers
+that on a GTX 1080; check the size printed at startup. To use it from opencode, add a
 provider to the project's `opencode.json`:
 
 ```json
@@ -120,7 +123,8 @@ provider to the project's `opencode.json`:
 }
 ```
 
-Keep `limit.context` equal to the server's `--context`. The first turn
+Keep `limit.context` at or below the context the server prints at startup
+(also reported as `max_model_len` by `/v1/models`). The first turn
 prefills the whole prompt (about two minutes on two GTX 1080s); later turns
 reuse it and take seconds.
 

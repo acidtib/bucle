@@ -455,6 +455,11 @@ impl Model {
             .collect()
     }
 
+    /// The trained context length from the GGUF.
+    pub fn context_length(&self) -> usize {
+        self.config.context
+    }
+
     pub fn schedule(&self) -> &Schedule {
         &self.schedule
     }

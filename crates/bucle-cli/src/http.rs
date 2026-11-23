@@ -244,7 +244,11 @@ fn handle(session: &mut Session<'_>, mut request: Request, index: usize) -> Resu
                 request,
                 200,
                 json!({
-                    "object": "list", "data": [{"id": MODEL, "object": "model", "created": 0, "owned_by": "bucle"}]
+                    "object": "list", "data": [{
+                        "id": MODEL, "object": "model", "created": 0, "owned_by": "bucle",
+                        // vLLM's name for the context limit, which some clients read.
+                        "max_model_len": session.capacity()
+                    }]
                 }),
             );
         }

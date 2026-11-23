@@ -111,6 +111,11 @@ impl<'model> Session<'model> {
         }
     }
 
+    /// Context capacity in tokens, prompt and generation together.
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
     pub fn prepare<'a>(
         &self,
         messages: &Value,
