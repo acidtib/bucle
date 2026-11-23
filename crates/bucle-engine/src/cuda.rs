@@ -1258,6 +1258,36 @@ impl<'a> CudaState<'a> {
         Ok(floats * std::mem::size_of::<f32>())
     }
 
+    /// VRAM each token of context capacity adds on each stage, in stage order, for the
+    /// placement `with_stages` uses with the same number of stages. Sliding-window rings
+    /// stop growing at the window and belong to the fixed cost.
+    pub fn stage_context_bytes_per_token(model: &Model, stages: usize) -> Result<Vec<usize>> {
+        if stages == 1 {
+            return Ok(vec![Self::context_bytes_per_token(model)?]);
+        }
+        ensure!(stages == 2, "expected one or two CUDA stages");
+        let placement = core_split(&model.schedule, model.layers.len())?;
+        let mut bytes = vec![0usize; stages];
+        for &layer_index in model.schedule.physical_by_slot() {
+            let layer = model
+                .layers
+                .get(layer_index)
+                .context("invalid slot layer")?;
+            if layer.sliding {
+                continue;
+            }
+            let stage = placement
+                .get(layer_index)
+                .copied()
+                .context("missing CUDA stage for physical layer")?;
+            let total = bytes
+                .get_mut(stage)
+                .context("missing CUDA stage for K/V size")?;
+            *total += 2 * layer.kv_width() * std::mem::size_of::<f32>();
+        }
+        Ok(bytes)
+    }
+
     pub fn new(model: &'a Model, capacity: usize, benchmark: bool) -> Result<Self> {
         Self::with_expert_cache(model, capacity, benchmark, (0, 0))
     }

@@ -91,6 +91,16 @@ enum Device {
     Cuda,
 }
 
+/// Parses `--stages`: 1 for one GPU, 2 for the prelude/coda and core split.
+#[cfg(feature = "cuda")]
+fn parse_stages(value: &str) -> std::result::Result<usize, String> {
+    match value.parse() {
+        Ok(stages @ (1 | 2)) => Ok(stages),
+        Ok(_) => Err("--stages must be 1 or 2".to_owned()),
+        Err(_) => Err(format!("invalid --stages value {value:?}: expected 1 or 2")),
+    }
+}
+
 #[derive(Args)]
 struct Input {
     model: PathBuf,
@@ -112,12 +122,18 @@ struct Input {
     #[cfg(feature = "cuda")]
     #[arg(long, value_enum, default_value = "cpu")]
     device: Device,
-    /// GPU expert weight budget in MiB. Zero disables the cache.
+    /// Run the prelude, coda, embedding, output head and drafter on CUDA device 0 and
+    /// the repeated core on device 1. Only 1 and 2 are supported.
+    #[cfg(feature = "cuda")]
+    #[arg(long, default_value_t = 1, value_parser = parse_stages)]
+    stages: usize,
+    /// Expert weight budget in MiB on GPU 0. Zero disables the cache. With --stages 2
+    /// this is stage 0's cache, which holds the prelude and coda.
     #[cfg(feature = "cuda")]
     #[arg(long, default_value_t = 0)]
     expert_cache_mib: usize,
-    /// Expert cache budget in MiB on a second GPU (CUDA device 1), on top of
-    /// `--expert-cache-mib`. Zero leaves the second GPU unused.
+    /// Expert cache budget in MiB on a second GPU (CUDA device 1). Zero leaves the
+    /// second GPU unused. With --stages 2 this is stage 1's cache, the repeated core.
     #[cfg(feature = "cuda")]
     #[arg(long, default_value_t = 0)]
     second_gpu_cache_mib: usize,
@@ -312,12 +328,26 @@ fn main() -> Result<()> {
             .checked_add(steps)
             .context("too many tokens")?;
         let benchmark = matches!(command, Command::Bench { profile: true, .. });
-        let mut state = bucle_engine::cuda::CudaState::with_expert_cache(
-            &model,
-            capacity,
-            benchmark,
-            (input.expert_cache_mib, input.second_gpu_cache_mib),
-        )?;
+        let mut state = if input.stages == 2 {
+            let plans = [
+                bucle_engine::cuda::StagePlan {
+                    ordinal: 0,
+                    expert_cache_mib: input.expert_cache_mib,
+                },
+                bucle_engine::cuda::StagePlan {
+                    ordinal: 1,
+                    expert_cache_mib: input.second_gpu_cache_mib,
+                },
+            ];
+            bucle_engine::cuda::CudaState::with_stages(&model, capacity, benchmark, &plans)?
+        } else {
+            bucle_engine::cuda::CudaState::with_expert_cache(
+                &model,
+                capacity,
+                benchmark,
+                (input.expert_cache_mib, input.second_gpu_cache_mib),
+            )?
+        };
         if let Command::Bench {
             draft: Some(path), ..
         } = &command
@@ -328,8 +358,8 @@ fn main() -> Result<()> {
     }
     #[cfg(feature = "cuda")]
     ensure!(
-        input.expert_cache_mib == 0 && input.second_gpu_cache_mib == 0,
-        "--expert-cache-mib and --second-gpu-cache-mib require --device cuda"
+        input.expert_cache_mib == 0 && input.second_gpu_cache_mib == 0 && input.stages == 1,
+        "--expert-cache-mib, --second-gpu-cache-mib and --stages require --device cuda"
     );
     run(&command, input, &mut model.state())
 }

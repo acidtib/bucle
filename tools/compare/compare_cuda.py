@@ -61,6 +61,8 @@ def main():
     parser.add_argument("--expert-cache-mib", type=int, default=0)
     parser.add_argument("--second-gpu-cache-mib", type=int, default=0,
                         help="Expert cache budget on CUDA device 1 (needs --expert-cache-mib).")
+    parser.add_argument("--stages", type=int, default=1,
+                        help="CUDA pipeline stages; the CPU oracle always uses one.")
     parser.add_argument("--experts", type=Path,
                         help="Native expert sidecar from bucle convert-experts, used by both devices.")
     parser.add_argument("--cpu-dir", type=Path, help="Directory for shared CPU oracle dumps.")
@@ -86,6 +88,8 @@ def main():
             prefix.extend(("--expert-cache-mib", str(args.expert_cache_mib)))
         if device == "cuda" and args.second_gpu_cache_mib:
             prefix.extend(("--second-gpu-cache-mib", str(args.second_gpu_cache_mib)))
+        if device == "cuda" and args.stages != 1:
+            prefix.extend(("--stages", str(args.stages)))
         if pin is not None:
             prefix.extend(("--routes", pin))
         if dump:
