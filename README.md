@@ -43,15 +43,16 @@ Other GGUF quantizations (IQ4_NL, k-quants) are not supported yet
 ## Where it stands
 
 Two GTX 1080s (PCIe 3.0 x8 each), i7-9700K, 4 GiB of expert cache on GPU 0 and 7 GiB
-on GPU 1, tokens per second (`docs/milestone-4-report.md`):
+on GPU 1, tokens per second, against llama.cpp's best placement on the same file
+(`docs/milestone-4-report.md`):
 
-| Workload | Bucle, native experts | Bucle, Q8_0 | llama.cpp best, Q8_0 |
-|---|---:|---:|---:|
-| Chat decode | 20.65 | 13.91 | 8.63 |
-| Prose prefill (2,000 tokens) | 61.33 | 50.40 | 41.14 |
-| Decode after 2,000 tokens | 17.01 | 11.94 | 7.46 |
-
-On one card, native decode is 15.8 tokens/s.
+| File | Workload | Bucle | llama.cpp |
+|---|---|---:|---:|
+| Unsloth UD-Q4_K_XL (17.6 GB) | Chat decode | 23.26 | 15.54 |
+| | Prose prefill (2,000 tokens) | 62.65 | 77.53 |
+| ggml-org Q8_0 (27.8 GB) | Chat decode | 16.6 | 8.63 |
+| | Prose prefill | 50.40 | 41.14 |
+| | Decode after 2,000 tokens | 11.94 | 7.46 |
 
 ## Build and run
 
