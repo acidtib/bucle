@@ -1,7 +1,7 @@
 use std::io;
 
 use anyhow::{Context, Result, ensure};
-use bucle_text::Tokenizer;
+use bucle_tokens::Tokenizer;
 
 fn main() -> Result<()> {
     let path = std::env::args_os()

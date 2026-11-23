@@ -1,5 +1,5 @@
 [package]
-name = "bucle-server"
+name = "bucle-cli"
 version = "0.1.0"
 edition = "2024"
 
@@ -8,12 +8,12 @@ name = "bucle"
 path = "src/main.rs"
 
 [features]
-cuda = ["bucle/cuda", "dep:bucle-text", "dep:cudarc", "dep:ratatui", "dep:tiny_http"]
+cuda = ["bucle-engine/cuda", "dep:bucle-tokens", "dep:cudarc", "dep:ratatui", "dep:tiny_http"]
 
 [dependencies]
 anyhow = "1"
-bucle = { path = "../bucle" }
-bucle-text = { path = "../bucle-text", optional = true }
+bucle-engine = { path = "../bucle-engine" }
+bucle-tokens = { path = "../bucle-tokens", optional = true }
 clap = { version = "4", features = ["derive"] }
 cudarc = { version = "0.19.10", optional = true, default-features = false, features = ["std", "driver", "cuda-12090", "fallback-dynamic-loading"] }
 ratatui = { version = "0.30", optional = true, default-features = false, features = ["crossterm", "unstable-rendered-line-info"] }

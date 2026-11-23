@@ -15,7 +15,11 @@ use anyhow::{Context, Result, bail, ensure};
 use cudarc::driver::{LaunchConfig, PushKernelArg};
 use memmap2::Mmap;
 
-use super::{Device, KIND_Q8_REPACKED, Matrix, THREADS, Vector, grid};
+use super::{
+    Vector,
+    device::{Device, THREADS, grid},
+    weights::{KIND_Q8_REPACKED, Matrix},
+};
 use crate::{
     Model,
     gguf::{self, Gguf, Value},

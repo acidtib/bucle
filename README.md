@@ -100,6 +100,19 @@ streaming and non-streaming replies. This is a text-only server and processes
 one request at a time. Tools can be included in the prompt, but the server
 does not execute them or return structured tool calls.
 
+## Workspace layout
+
+- [`bucle-engine`](crates/bucle-engine): model weights, the visit schedule, and
+  per-visit inference state. It provides the CPU reference and optional CUDA backend.
+- [`bucle-tokens`](crates/bucle-tokens): prompt rendering, tokenization, sampling,
+  and streaming decode. It does not depend on the engine or CUDA.
+- [`bucle-cli`](crates/bucle-cli): builds the `bucle` command and owns startup,
+  generation sessions, terminal chat, and the HTTP API.
+
+Use `bucle-<role>` for Cargo packages and matching directories, and
+`bucle_<role>` for Rust imports. Add a package only when it needs an independent
+consumer, build configuration, or release artifact. Otherwise use a module.
+
 ## Docs
 
 - `AGENTS.md`: rules for contributors and coding agents.

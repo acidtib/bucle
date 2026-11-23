@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Replay a route dump through a copy of the GPU expert cache policy.
 
-The policy in crates/bucle/src/cuda/expert_cache.rs is plain host logic, so its hit
+The policy in crates/bucle-engine/src/cuda/expert_cache.rs is plain host logic, so its hit
 rate for any budget follows from the routes alone. This predicts hit rates for
 budgets that do not fit on one 8 GB card (for example two cards).
 

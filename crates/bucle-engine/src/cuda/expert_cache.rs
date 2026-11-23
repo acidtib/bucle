@@ -12,9 +12,10 @@ use crate::{
 };
 
 use super::{
-    BATCH, Device, KIND_Q8_REPACKED, Matrix, THREADS, Vector,
+    BATCH, Vector,
+    device::{Device, THREADS, grid, launch},
     experts::{ExpertWork, Group},
-    grid, repack_expert, repackable, repacked_len,
+    weights::{KIND_Q8_REPACKED, Matrix, repack_expert, repackable, repacked_len},
 };
 
 const MIB: usize = 1024 * 1024;

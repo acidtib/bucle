@@ -1,7 +1,7 @@
 #![cfg(feature = "cuda")]
 
 use anyhow::{Context, Result};
-use bucle::{Model, cuda::CudaState};
+use bucle_engine::{Model, cuda::CudaState};
 
 #[test]
 #[ignore = "requires the Inkling 2 Mini GGUF and a CUDA device"]

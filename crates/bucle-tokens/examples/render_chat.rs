@@ -1,7 +1,7 @@
 use std::io;
 
 use anyhow::{Context, Result};
-use bucle_text::{ChatTemplate, Tokenizer};
+use bucle_tokens::{ChatTemplate, Tokenizer};
 use serde_json::Value;
 
 fn main() -> Result<()> {

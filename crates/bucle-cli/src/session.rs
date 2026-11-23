@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, ensure};
-use bucle::cuda::CudaState;
-use bucle_text::{ChatTemplate, Sampler, Sampling, TextStream, Tokenizer};
+use bucle_engine::cuda::CudaState;
+use bucle_tokens::{ChatTemplate, Sampler, Sampling, TextStream, Tokenizer};
 use serde_json::{Value, json};
 
 pub(crate) struct Options {
@@ -331,7 +331,7 @@ impl Output<'_> {
 mod tests {
     use std::time::Instant;
 
-    use bucle::Model;
+    use bucle_engine::Model;
 
     use super::*;
 

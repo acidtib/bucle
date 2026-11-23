@@ -128,7 +128,7 @@ a sequence that crossed its first aging interval.
 ## Tokenizer parity
 
 ```sh
-cargo build --release -p bucle-text --example tokenize
+cargo build --release -p bucle-tokens --example tokenize
 python3 tools/compare/compare_tokenizer.py compare-output/Inkling-2-Mini-UD-Q4_K_XL.gguf
 ```
 
@@ -147,7 +147,7 @@ BUILD="$PWD/compare-output/llama-cuda-build"
 c++ -std=c++20 -O2 -I"$SOURCE/common" -I"$SOURCE/include" -I"$SOURCE/ggml/include" \
   -I"$SOURCE/vendor" tools/compare/llama_render_chat.cpp -L"$BUILD/bin" \
   -Wl,-rpath,"$BUILD/bin" -lllama-common -lllama -o compare-output/llama_render_chat
-cargo build --release -p bucle-text --examples
+cargo build --release -p bucle-tokens --examples
 python3 tools/compare/compare_template.py compare-output/Inkling-2-Mini-UD-Q4_K_XL.gguf
 ```
 
@@ -158,7 +158,7 @@ For GPU generation and client parity:
 
 ```sh
 export BUCLE_TEST_MODEL="$PWD/compare-output/Inkling-2-Mini-UD-Q4_K_XL.gguf"
-RUSTFLAGS="-C target-cpu=native" cargo test --release --features cuda -p bucle-server \
+RUSTFLAGS="-C target-cpu=native" cargo test --release --features cuda -p bucle-cli \
   --lib -- --ignored --nocapture
 RUSTFLAGS="-C target-cpu=native" cargo build --release --features cuda
 python3 tools/compare/check_chat_api.py "$BUCLE_TEST_MODEL"
@@ -336,7 +336,7 @@ budget between them by each format's share of expert bytes.
 ## Cache simulator
 
 `simulate_cache.py` replays a route dump through a copy of the GPU expert cache
-policy (`crates/bucle/src/cuda/expert_cache.rs`) and predicts hits and uploads for
+policy (`crates/bucle-engine/src/cuda/expert_cache.rs`) and predicts hits and uploads for
 any budget, including budgets that do not fit on one card. Record routes with the run
 you want to model, then check that the simulator reproduces the `expert cache:` lines
 `bench --profile` printed before trusting other budgets:

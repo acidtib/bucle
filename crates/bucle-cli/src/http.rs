@@ -4,11 +4,11 @@ use std::{
 };
 
 use anyhow::{Context, Result, anyhow, ensure};
-use bucle_text::Sampling;
+use bucle_tokens::Sampling;
 use serde_json::{Value, json};
 use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
 
-use crate::generate::{Channel, Completion, Options, Prepared, Session};
+use crate::session::{Channel, Completion, Options, Prepared, Session};
 
 const MODEL: &str = "inkling-2-mini";
 const MAX_BODY: u64 = 2 * 1024 * 1024;

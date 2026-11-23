@@ -4,9 +4,9 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail, ensure};
-use bucle::{Model, State};
 #[cfg(feature = "cuda")]
-use bucle_server::{ChatArgs, ServeArgs};
+use bucle_cli::{ChatArgs, ServeArgs};
+use bucle_engine::{Model, State};
 use clap::{Args, Parser, Subcommand};
 
 #[derive(Parser)]
@@ -182,11 +182,11 @@ inference!(
 );
 #[cfg(feature = "cuda")]
 inference!(
-    bucle::cuda::CudaState<'_>,
-    bucle::cuda::CudaState::report_phase,
-    bucle::cuda::CudaState::verify,
-    bucle::cuda::CudaState::commit,
-    |state: &mut bucle::cuda::CudaState<'_>, anchor, count| {
+    bucle_engine::cuda::CudaState<'_>,
+    bucle_engine::cuda::CudaState::report_phase,
+    bucle_engine::cuda::CudaState::verify,
+    bucle_engine::cuda::CudaState::commit,
+    |state: &mut bucle_engine::cuda::CudaState<'_>, anchor, count| {
         if state.has_drafter() {
             state.draft(anchor, count).map(Some)
         } else {
@@ -257,9 +257,9 @@ fn main() -> Result<()> {
         | Command::Trace(input)
         | Command::Bench { input, .. } => input,
         #[cfg(feature = "cuda")]
-        Command::Chat(args) => return bucle_server::chat(args),
+        Command::Chat(args) => return bucle_cli::chat(args),
         #[cfg(feature = "cuda")]
-        Command::Serve(args) => return bucle_server::serve(args),
+        Command::Serve(args) => return bucle_cli::serve(args),
         Command::ConvertExperts {
             model,
             checkpoint,
@@ -305,7 +305,7 @@ fn main() -> Result<()> {
             .checked_add(steps)
             .context("too many tokens")?;
         let benchmark = matches!(command, Command::Bench { profile: true, .. });
-        let mut state = bucle::cuda::CudaState::with_expert_cache(
+        let mut state = bucle_engine::cuda::CudaState::with_expert_cache(
             &model,
             capacity,
             benchmark,

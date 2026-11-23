@@ -1,0 +1,136 @@
+use std::sync::Arc;
+
+use anyhow::{Context, Result, ensure};
+use cudarc::{
+    driver::{
+        CudaContext, CudaFunction, CudaSlice, CudaStream, DeviceRepr, LaunchConfig,
+        PinnedHostSlice, ValidAsZeroBits,
+    },
+    nvrtc::Ptx,
+};
+
+pub(super) const THREADS: u32 = 128;
+
+pub(super) fn grid(x: u32, y: u32, shared_mem_bytes: u32) -> LaunchConfig {
+    LaunchConfig {
+        grid_dim: (x, y, 1),
+        block_dim: (THREADS, 1, 1),
+        shared_mem_bytes,
+    }
+}
+
+macro_rules! launch {
+    ($device:expr, $kernel:ident, $grid:expr, $($arg:expr),+ $(,)?) => {{
+        let mut args = $device.stream.launch_builder(&$device.$kernel);
+        $(args.arg($arg);)+
+        // SAFETY: Each call matches the CUDA signature and supplies live,
+        // correctly sized buffers. Cudarc tracks reads and writes across streams.
+        unsafe { args.launch($grid) }.context(stringify!($kernel))?;
+    }};
+}
+pub(super) use launch;
+
+macro_rules! kernels {
+    ($($name:ident),+ $(,)?) => {
+        pub(super) struct Device {
+            pub(super) stream: Arc<CudaStream>,
+            $(pub(super) $name: CudaFunction,)+
+        }
+
+        impl Device {
+            pub(super) fn new(ordinal: usize) -> Result<Self> {
+                // SAFETY: This only probes for a loadable system CUDA driver.
+                ensure!(unsafe { cudarc::driver::sys::is_culib_present() },
+                    "could not find the CUDA driver library");
+                let context = CudaContext::new(ordinal)
+                    .with_context(|| format!("could not open CUDA device {ordinal}"))?;
+                // Automatic event tracking recorded and awaited events on every buffer
+                // argument, about 17,000 driver calls per decode token. Work runs on one
+                // compute stream; the expert cache's upload stream is the only other one,
+                // and `expert_cache.rs` orders it against compute with explicit events.
+                // cudarc then also stops recording pinned host buffers' events, so
+                // every host read or rewrite of a pinned buffer waits on an explicit
+                // event (expert downloads here, hit outputs and staging in the cache).
+                // SAFETY: No buffer has been allocated yet, so every buffer is untracked,
+                // the cache synchronizes every cross-stream use of its slots, and every
+                // pinned buffer access waits on an explicit event as described above.
+                unsafe { context.disable_event_tracking() };
+                let module = context.load_module(Ptx::from_binary(
+                    include_bytes!(concat!(env!("OUT_DIR"), "/inference.cubin")).to_vec()
+                )).context("could not load sm_61 cubin")?;
+                Ok(Self {
+                    stream: context.new_stream()?,
+                    $($name: module.load_function(stringify!($name))?,)+
+                })
+            }
+        }
+    };
+}
+
+kernels!(
+    embedding,
+    matvec,
+    matbatch,
+    matvec_q8r,
+    matbatch_q8r,
+    matvec_multi_q8r,
+    matbatch_multi_q8r,
+    matvec_nv4r,
+    matbatch_nv4r,
+    matvec_mx8r,
+    matbatch_mx8r,
+    experts_q8r,
+    experts_batch_q8r,
+    experts_nv4r,
+    experts_batch_nv4r,
+    experts_mx8r,
+    experts_batch_mx8r,
+    matvec_wide,
+    matbatch_wide,
+    matvec_columns,
+    normalize,
+    mix_scores,
+    mix_blend,
+    controller_pair,
+    blend,
+    convolve,
+    conv_commit,
+    feature_mix,
+    rope,
+    draft_attend,
+    swiglu,
+    append_kv,
+    attend,
+    attend_tiled,
+    attend_combine,
+    gate,
+    add,
+    route,
+    expert_gather,
+    expert_situ,
+    expert_scatter,
+);
+
+impl Device {
+    pub(super) fn buffer<T: DeviceRepr>(&self, len: usize) -> Result<CudaSlice<T>> {
+        // SAFETY: Private scratch buffers are initialized by a kernel or a
+        // copy before any kernel or host transfer reads them.
+        Ok(unsafe { self.stream.alloc(len)? })
+    }
+
+    pub(super) fn pinned<T: DeviceRepr + ValidAsZeroBits>(
+        &self,
+        len: usize,
+    ) -> Result<PinnedHostSlice<T>> {
+        // Portable, so the second card can copy from it too (`docs/two-gpu-plan.md`).
+        // SAFETY: Use cacheable host memory for CPU reads and initialize it
+        // before exposing typed slices.
+        let mut buffer = unsafe {
+            self.stream
+                .context()
+                .alloc_pinned_with_flags::<T>(len, cudarc::driver::sys::CU_MEMHOSTALLOC_PORTABLE)?
+        };
+        unsafe { buffer.as_mut_ptr()?.write_bytes(0, len) };
+        Ok(buffer)
+    }
+}

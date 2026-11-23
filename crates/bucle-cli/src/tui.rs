@@ -29,7 +29,7 @@ use ratatui::{
 };
 use serde_json::Value;
 
-use crate::generate::{Channel, GenerationEvent, Options, Session};
+use crate::session::{Channel, GenerationEvent, Options, Session};
 
 const BACKGROUND: Color = Color::Rgb(10, 10, 10);
 const PANEL: Color = Color::Rgb(20, 20, 20);
