@@ -166,10 +166,7 @@ def main():
                                             args.out / f"decode.repeated.{suffix}", shallow=False)
                     print(f"cache determinism ({suffix}): {'pass' if identical else 'FAIL'}", flush=True)
                     ok &= identical
-            else:
-                identical = np.array_equal(cached.view(np.uint32), recomputed.view(np.uint32))
-                print(f"cache-off decode bit identity: {'pass' if identical else 'FAIL'}", flush=True)
-                ok &= identical
+            # Cache off: 16+ token prefills use tiled projections (#26), so decode matches a recompute only within the gate, not bit for bit; the CUDA session tests cover verification chunks.
             if not args.skip_unpinned:
                 unpinned, selected = run("decode.unpinned", "cuda", "decode", SHORT, steps=steps, dump=True)
                 compare("decode unpinned", unpinned[-steps:], oracle[-steps:], gate=False,
