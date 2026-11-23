@@ -27,9 +27,18 @@ experts are cached in VRAM on one or two GPUs and computed there; the rest are
 computed on the CPU from RAM. Results merge in route order, so outputs do not depend
 on which device computed a route.
 
-Experts can be read from the GGUF's Q8_0 copy or, exactly and at about half the size,
-from the official checkpoint's native NVFP4/MXFP8 weights (`convert-experts`, see
-`tools/compare/README.md`).
+Supported files:
+
+- **Unsloth's 4-bit GGUFs** (`unsloth/Inkling-2-Mini-GGUF`, the files under
+  `Mainline_Support/`, for example `UD-Q4_K_XL`, 17.6 GB): Q8_0 dense weights, the
+  official NVFP4 experts in layers 0-19 and Q8_0 experts in layers 20-23. Bucle reads
+  them directly; the NVFP4 experts decode bit for bit like the official checkpoint.
+- **ggml-org's Q8_0 GGUF** (27.8 GB), optionally with the official checkpoint's native
+  NVFP4/MXFP8 experts in place of its Q8_0 experts (`convert-experts`, see
+  `tools/compare/README.md`).
+
+Other GGUF quantizations (IQ4_NL, k-quants) are not supported yet
+([#9](https://github.com/acidtib/bucle/issues/9)).
 
 ## Where it stands
 

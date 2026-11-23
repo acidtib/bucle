@@ -36,7 +36,10 @@ checkout of the pinned revision. Build it with `-DGGML_LLAMAFILE=OFF` in
 addition to the flags above, and run the same harness against that second
 build with `GGML_CPU_TILED_MM=0`. The patch keeps llama.cpp's graph and
 cache code intact and changes its Q8_0 dot products to take FP32 inputs.
-This diagnostic does not replace the stock comparison.
+It also routes NVFP4 and BF16 weights through FP32 dot products: stock llama.cpp
+rounds their activations to Q8_0 and BF16, which matters for Unsloth's GGUFs (NVFP4
+experts, BF16 small projections). This diagnostic does not replace the stock
+comparison.
 
 For decode, Bucle chooses the generated tokens. The harness passes those
 same IDs to llama.cpp one at a time after prefill. It checks the next-token

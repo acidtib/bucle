@@ -292,6 +292,22 @@ impl Model {
                 gguf.tensor(&format!("blk.{layer}.{name}.weight"), shape)
             };
             let small = |name, shape: &[usize]| weight(name, shape)?.values(&map);
+            // NVFP4 experts (Unsloth's GGUFs) keep each expert's FP32 factor in a
+            // `.scale` tensor next to the weights.
+            let expert_weight = |name: &str, shape: &[usize]| -> Result<_> {
+                let tensor = weight(name, shape)?;
+                if !tensor.needs_factors() {
+                    return Ok(tensor);
+                }
+                let scale_name = format!("blk.{layer}.{name}.scale");
+                let (_, scale) = gguf
+                    .tensors
+                    .get(scale_name.as_str())
+                    .with_context(|| format!("missing tensor {scale_name}"))?;
+                tensor
+                    .with_factors(*scale, experts)
+                    .with_context(|| format!("layer {layer}: {name}"))
+            };
             let width = config.width;
             let extent = if sliding {
                 config.window
@@ -381,8 +397,8 @@ impl Model {
                     .contains_key(bias_name.as_str())
                     .then(|| gguf.tensor(&bias_name, &[experts])?.values(&map))
                     .transpose()?,
-                gate_up: weight("ffn_gate_up_exps", &[width, 2 * expert_width, experts])?,
-                down: weight("ffn_down_exps", &[expert_width, width, experts])?,
+                gate_up: expert_weight("ffn_gate_up_exps", &[width, 2 * expert_width, experts])?,
+                down: expert_weight("ffn_down_exps", &[expert_width, width, experts])?,
             });
         }
         Ok(Self {

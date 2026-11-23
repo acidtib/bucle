@@ -17,6 +17,13 @@ pub(crate) enum Kind {
     /// Native MXFP8, converted by `native.rs`: 33-byte blocks of one E8M0 scale and 32
     /// E4M3 values.
     Mx8,
+    /// GGML NVFP4 (type 40), as in Unsloth's GGUFs: 36-byte blocks of 64 values, four
+    /// E4M3 scales (one per 16 values) then 32 bytes where byte `j` of sub-block `s`
+    /// holds value `16 s + j` in its low nibble and `16 s + j + 8` in its high nibble.
+    /// The expert's FP32 factor is a separate `.scale` tensor (`Tensor::with_factors`).
+    /// GGML decodes a scale as `E4M3 / 2` and a value as `2 * E2M1`, so each weight
+    /// equals the checkpoint's `E2M1 * E4M3 * factor`, as for `Nv4`.
+    GgmlNv4,
 }
 
 const E2M1: [f32; 16] = [
@@ -72,6 +79,7 @@ impl Kind {
             1 => Ok(Self::F16),
             8 => Ok(Self::Q8),
             30 => Ok(Self::BF16),
+            40 => Ok(Self::GgmlNv4),
             _ => bail!("unsupported GGML tensor type {kind}"),
         }
     }
@@ -84,6 +92,7 @@ impl Kind {
             Self::Q8 => (32, 34, 0),
             Self::Nv4 => (16, 9, 4),
             Self::Mx8 => (32, 33, 0),
+            Self::GgmlNv4 => (64, 36, 0),
         }
     }
 }
@@ -96,6 +105,8 @@ pub(crate) struct Tensor {
     rows: usize,
     offset: usize,
     len: usize,
+    /// For `GgmlNv4`: map offset of the per-expert FP32 factors, and rows per expert.
+    factors: Option<(usize, usize)>,
 }
 
 impl Tensor {
@@ -132,7 +143,40 @@ impl Tensor {
             rows,
             offset,
             len,
+            factors: None,
         })
+    }
+
+    /// Attaches a `GgmlNv4` tensor's per-expert factors, the F32 `scale` tensor with one
+    /// value per expert.
+    pub fn with_factors(mut self, scale: Tensor, experts: usize) -> Result<Self> {
+        ensure!(
+            matches!(self.kind, Kind::GgmlNv4)
+                && matches!(scale.kind, Kind::F32)
+                && scale.width * scale.rows == experts
+                && experts > 0
+                && self.rows.is_multiple_of(experts),
+            "NVFP4 expert scales need one F32 value per expert"
+        );
+        self.factors = Some((scale.offset, self.rows / experts));
+        Ok(self)
+    }
+
+    pub fn needs_factors(self) -> bool {
+        matches!(self.kind, Kind::GgmlNv4)
+    }
+
+    /// The factor that scales `row` (1 for formats that carry none or embed it).
+    fn factor(self, map: &[u8], row: usize) -> Result<f32> {
+        let Some((offset, rows_per_expert)) = self.factors else {
+            ensure!(!self.needs_factors(), "NVFP4 tensor has no expert scales");
+            return Ok(1.0);
+        };
+        let start = offset + row / rows_per_expert * 4;
+        let bytes = map
+            .get(start..start + 4)
+            .context("expert scale out of range")?;
+        Ok(f32::from_le_bytes(bytes.try_into()?))
     }
 
     pub fn locate(&mut self, start: usize, file_len: usize) -> Result<()> {
@@ -189,6 +233,7 @@ impl Tensor {
                 }
             }
             Kind::Nv4 | Kind::Mx8 => values.extend(native_weights(self.kind, bytes)),
+            Kind::GgmlNv4 => values.extend(ggml_nv4_weights(bytes, self.factor(map, row)?)),
         }
         Ok(values)
     }
@@ -206,17 +251,25 @@ impl Tensor {
     }
 
     pub fn project(self, map: &[u8], input: &[f32], rows: Range<usize>) -> Result<Vec<f32>> {
+        let first = rows.start;
         let bytes = self.row_bytes(map, rows)?;
-        let dot = |row: &[u8]| self.dot_row(row, input);
-        Ok(if bytes.len() >= 1 << 18 {
+        let dot = |(index, row): (usize, &[u8])| {
+            Ok(self.dot_row(row, input, self.factor(map, first + index)?))
+        };
+        if bytes.len() >= 1 << 18 {
             bytes
                 .par_chunks_exact(self.row_bytes)
+                .enumerate()
                 .with_min_len(32)
                 .map(dot)
                 .collect()
         } else {
-            bytes.chunks_exact(self.row_bytes).map(dot).collect()
-        })
+            bytes
+                .chunks_exact(self.row_bytes)
+                .enumerate()
+                .map(dot)
+                .collect()
+        }
     }
 
     #[cfg(feature = "cuda")]
@@ -228,15 +281,16 @@ impl Tensor {
     pub fn expert_rows(self, map: &[u8]) -> Result<ExpertRows<'_>> {
         Ok(ExpertRows {
             tensor: self,
+            map,
             bytes: self.row_bytes(map, 0..self.rows)?,
             #[cfg(target_arch = "x86_64")]
-            avx2: matches!(self.kind, Kind::Q8 | Kind::Nv4 | Kind::Mx8)
+            avx2: matches!(self.kind, Kind::Q8 | Kind::Nv4 | Kind::Mx8 | Kind::GgmlNv4)
                 && std::is_x86_feature_detected!("avx2")
                 && std::is_x86_feature_detected!("f16c"),
         })
     }
 
-    fn dot_row(self, row: &[u8], input: &[f32]) -> f32 {
+    fn dot_row(self, row: &[u8], input: &[f32], factor: f32) -> f32 {
         match self.kind {
             Kind::F32 => row
                 .as_chunks::<4>()
@@ -281,8 +335,27 @@ impl Tensor {
                 .zip(input)
                 .map(|(weight, x)| weight * x)
                 .sum(),
+            Kind::GgmlNv4 => ggml_nv4_weights(row, factor)
+                .zip(input)
+                .map(|(weight, x)| weight * x)
+                .sum(),
         }
     }
+}
+
+/// Decode one `GgmlNv4` row in order, each weight as `(E2M1 * E4M3 scale) * factor`
+/// like `native_weights`, so a row equal to the checkpoint's decodes bit for bit.
+fn ggml_nv4_weights(row: &[u8], factor: f32) -> impl Iterator<Item = f32> + '_ {
+    row.as_chunks::<36>().0.iter().flat_map(move |block| {
+        let (scales, packed) = block.split_at(4);
+        (0..64).map(move |index| {
+            let (sub, value) = (index / 16, index % 16);
+            let byte = packed.get(sub * 8 + value % 8).copied().unwrap_or(0);
+            let code = if value < 8 { byte & 15 } else { byte >> 4 };
+            let scale = e4m3(scales.get(sub).copied().unwrap_or(0));
+            (E2M1[usize::from(code)] * scale) * factor
+        })
+    })
 }
 
 /// Decode one native row in order. NVFP4 is `(E2M1 * E4M3 scale) * factor` per weight,
@@ -316,6 +389,7 @@ fn native_weights(kind: Kind, row: &[u8]) -> impl Iterator<Item = f32> + '_ {
 #[cfg(feature = "cuda")]
 pub(crate) struct ExpertRows<'a> {
     tensor: Tensor,
+    map: &'a [u8],
     bytes: &'a [u8],
     #[cfg(target_arch = "x86_64")]
     avx2: bool,
@@ -332,7 +406,14 @@ impl<'a> ExpertRows<'a> {
             .chunks_exact(size))
     }
 
-    pub fn dot(&self, row: &[u8], inputs: &[&[f32]], output: &mut [f32]) {
+    /// The factor of `expert`'s rows, passed to `dot` (1 unless the format keeps it
+    /// outside the rows).
+    pub fn factor(&self, expert: usize) -> Result<f32> {
+        let rows_per_expert = self.tensor.factors.map_or(1, |(_, rows)| rows);
+        self.tensor.factor(self.map, expert * rows_per_expert)
+    }
+
+    pub fn dot(&self, row: &[u8], inputs: &[&[f32]], output: &mut [f32], factor: f32) {
         #[cfg(target_arch = "x86_64")]
         if self.avx2 {
             // Tiles hold at most eight tokens (registers); wider groups run in tiles of
@@ -346,6 +427,11 @@ impl<'a> ExpertRows<'a> {
                             let result = unsafe {
                                 match self.tensor.kind {
                                     Kind::Nv4 => nv4_tile(row, inputs),
+                                    // Applying the factor to each lane sum matches
+                                    // `nv4_tile`, which does the same in `lane_sums`.
+                                    Kind::GgmlNv4 => {
+                                        ggml_nv4_tile(row, inputs).map(|sum| sum * factor)
+                                    }
                                     Kind::Mx8 => mx8_tile(row, inputs),
                                     _ => q8_tile(row, inputs),
                                 }
@@ -369,7 +455,7 @@ impl<'a> ExpertRows<'a> {
             return;
         }
         for (dest, input) in output.iter_mut().zip(inputs) {
-            *dest = self.tensor.dot_row(row, input);
+            *dest = self.tensor.dot_row(row, input, factor);
         }
     }
 }
@@ -473,6 +559,47 @@ unsafe fn nv4_tile<const TOKENS: usize>(row: &[u8], inputs: &[&[f32]; TOKENS]) -
     unsafe { lane_sums(sums, factor) }
 }
 
+/// `GgmlNv4` rows without the expert factor: the same block arithmetic and order as
+/// `nv4_tile` (16 values per scale, low and high eight then summed), so equal weights
+/// give bit-identical sums. Here the low nibbles of a sub-block's eight bytes are its
+/// first eight values and the high nibbles the next eight, so no interleave is needed.
+#[cfg(all(feature = "cuda", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2,f16c")]
+unsafe fn ggml_nv4_tile<const TOKENS: usize>(
+    row: &[u8],
+    inputs: &[&[f32]; TOKENS],
+) -> [f32; TOKENS] {
+    use std::arch::x86_64::*;
+
+    let table = _mm_setr_epi8(0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12);
+    let nibble = _mm_set1_epi8(0x0F);
+    let mut sums = [_mm256_setzero_ps(); TOKENS];
+    let mut inputs = inputs.map(|input| input.as_chunks::<16>().0.iter());
+    for block in row.as_chunks::<36>().0 {
+        let (scales, packed) = block.split_at(4);
+        for (scale, packed) in scales.iter().zip(packed.as_chunks::<8>().0) {
+            let scale = _mm256_set1_ps(E4M3_HALF[usize::from(*scale)]);
+            // SAFETY: The load reads exactly this sub-block's eight packed bytes.
+            let bytes = unsafe { _mm_loadl_epi64(packed.as_ptr().cast()) };
+            let low = _mm_shuffle_epi8(table, _mm_and_si128(bytes, nibble));
+            let high = _mm_shuffle_epi8(table, _mm_and_si128(_mm_srli_epi16(bytes, 4), nibble));
+            let w0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(low));
+            let w1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(high));
+            for (input, sum) in inputs.iter_mut().zip(&mut sums) {
+                if let Some(input) = input.next() {
+                    // SAFETY: Each load stays inside the sub-block's 16 FP32 activations.
+                    let load = |offset| unsafe { _mm256_loadu_ps(input.as_ptr().add(offset)) };
+                    let block =
+                        _mm256_add_ps(_mm256_mul_ps(w0, load(0)), _mm256_mul_ps(w1, load(8)));
+                    *sum = _mm256_add_ps(*sum, _mm256_mul_ps(scale, block));
+                }
+            }
+        }
+    }
+    // SAFETY: AVX2 was detected by the caller.
+    unsafe { lane_sums(sums, 1.0) }
+}
+
 /// MXFP8 rows (see `Kind::Mx8`). Moving an E4M3 byte's sign to bit 15 and its other
 /// seven bits to bits 7..14 gives the FP16 encoding of `value / 256`, subnormals
 /// included, so F16C converts eight values at a time. The factor 256 joins the E8M0
@@ -516,6 +643,30 @@ unsafe fn mx8_tile<const TOKENS: usize>(row: &[u8], inputs: &[&[f32]; TOKENS]) -
     }
     // SAFETY: AVX2 was detected by the caller.
     unsafe { lane_sums(sums, 1.0) }
+}
+
+/// Rewrites checkpoint `Nv4` rows in the `GgmlNv4` layout, dropping the factor.
+#[cfg(all(test, feature = "cuda", target_arch = "x86_64"))]
+pub(crate) fn nv4_rows_to_ggml(rows: &[u8], width: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    for row in rows.chunks_exact(4 + width / 16 * 9) {
+        let blocks: Vec<&[u8; 9]> = row[4..].as_chunks::<9>().0.iter().collect();
+        for group in blocks.as_chunks::<4>().0 {
+            out.extend(group.iter().map(|block| block[0]));
+            for block in group {
+                let nibble = |value: usize| {
+                    let byte = block[1 + value / 2];
+                    if value.is_multiple_of(2) {
+                        byte & 15
+                    } else {
+                        byte >> 4
+                    }
+                };
+                out.extend((0..8).map(|j| nibble(j) | nibble(j + 8) << 4));
+            }
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -631,21 +782,84 @@ mod tests {
             let all: Vec<&[f32]> = inputs.iter().map(Vec::as_slice).collect();
             for row in experts.rows(0..rows).unwrap() {
                 let mut batched = [0.0; 8];
-                experts.dot(row, &all, &mut batched);
+                experts.dot(row, &all, &mut batched, 1.0);
                 for (input, batched) in all.iter().zip(batched) {
                     let mut single = [0.0];
-                    experts.dot(row, &[input], &mut single);
+                    experts.dot(row, &[input], &mut single, 1.0);
                     assert_eq!(
                         single[0].to_bits(),
                         batched.to_bits(),
                         "{kind:?} tile sizes differ"
                     );
-                    let oracle = tensor.dot_row(row, input);
+                    let oracle = tensor.dot_row(row, input, 1.0);
                     assert!(
                         (batched - oracle).abs() <= 1e-5 * oracle.abs().max(1.0),
                         "{kind:?}: {batched} vs oracle {oracle}"
                     );
                 }
+            }
+        }
+    }
+
+    #[cfg(all(feature = "cuda", target_arch = "x86_64"))]
+    #[test]
+    fn ggml_nvfp4_matches_checkpoint_nvfp4_bit_for_bit() {
+        let (width, rows, factor) = (128, 3, 0.37f32);
+        let mut state = 0x1234_5678_u32;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state
+        };
+        let nv4: Vec<u8> = (0..rows)
+            .flat_map(|_| {
+                let mut row = factor.to_le_bytes().to_vec();
+                for _ in 0..width / 16 {
+                    row.push(0x30 + (next() % 16) as u8);
+                    row.extend((0..8).map(|_| next() as u8));
+                }
+                row
+            })
+            .collect();
+        // The same rows in the GGML layout, then one factor (one expert).
+        let mut ggml = nv4_rows_to_ggml(&nv4, width);
+        let scale_offset = ggml.len();
+        ggml.extend(factor.to_le_bytes());
+        let checkpoint = Tensor::new(Kind::Nv4, &[width, rows], 0).unwrap();
+        let scale = Tensor::new(Kind::F32, &[1], scale_offset).unwrap();
+        let tensor = Tensor::new(Kind::GgmlNv4, &[width, rows], 0)
+            .unwrap()
+            .with_factors(scale, 1)
+            .unwrap();
+        let input: Vec<f32> = (0..width)
+            .map(|_| (next() % 2001) as f32 / 1000.0 - 1.0)
+            .collect();
+        let bits = |values: Vec<f32>| values.into_iter().map(f32::to_bits).collect::<Vec<_>>();
+        assert_eq!(
+            bits(tensor.values(&ggml).unwrap()),
+            bits(checkpoint.values(&nv4).unwrap())
+        );
+        assert_eq!(
+            bits(tensor.matvec(&ggml, &input).unwrap()),
+            bits(checkpoint.matvec(&nv4, &input).unwrap())
+        );
+        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("f16c") {
+            let (ours, theirs) = (
+                tensor.expert_rows(&ggml).unwrap(),
+                checkpoint.expert_rows(&nv4).unwrap(),
+            );
+            let factor = ours.factor(0).unwrap();
+            for (left, right) in ours
+                .rows(0..rows)
+                .unwrap()
+                .zip(theirs.rows(0..rows).unwrap())
+            {
+                let (mut a, mut b) = ([0.0; 3], [0.0; 3]);
+                let inputs = [input.as_slice(); 3];
+                ours.dot(left, &inputs, &mut a, factor);
+                theirs.dot(right, &inputs, &mut b, 1.0);
+                assert_eq!(a.map(f32::to_bits), b.map(f32::to_bits));
             }
         }
     }

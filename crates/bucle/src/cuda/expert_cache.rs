@@ -14,7 +14,7 @@ use crate::{
 use super::{
     BATCH, Device, KIND_Q8_REPACKED, Matrix, THREADS, Vector,
     experts::{ExpertWork, Group},
-    grid, repack_expert, repackable,
+    grid, repack_expert, repackable, repacked_len,
 };
 
 const MIB: usize = 1024 * 1024;
@@ -242,8 +242,13 @@ impl ExpertCache {
             let count = layer.router.rows();
             experts_per_layer.push(count);
             ensure!(
-                matches!(layer.gate_up.shape().0, Kind::Q8 | Kind::Nv4 | Kind::Mx8)
-                    && matches!(layer.down.shape().0, Kind::Q8 | Kind::Nv4 | Kind::Mx8),
+                matches!(
+                    layer.gate_up.shape().0,
+                    Kind::Q8 | Kind::Nv4 | Kind::Mx8 | Kind::GgmlNv4
+                ) && matches!(
+                    layer.down.shape().0,
+                    Kind::Q8 | Kind::Nv4 | Kind::Mx8 | Kind::GgmlNv4
+                ),
                 "the CUDA expert cache requires Q8_0, NVFP4 or MXFP8 expert weights"
             );
             ensure!(
@@ -251,8 +256,16 @@ impl ExpertCache {
                 "the CUDA expert cache requires expert widths divisible by 128"
             );
             sizes.push((
-                layer.gate_up.range().len() / count,
-                layer.down.range().len() / count,
+                repacked_len(
+                    layer.gate_up.shape().0,
+                    layer.gate_up.range().len() / count,
+                    2 * layer.expert_width,
+                ),
+                repacked_len(
+                    layer.down.shape().0,
+                    layer.down.range().len() / count,
+                    model.config.width,
+                ),
             ));
             scratch =
                 scratch.max(model.config.width * layer.experts_used * BATCH * size_of::<f32>());
@@ -530,27 +543,36 @@ impl ExpertCache {
         }
         // Repack while copying into pinned staging, so the slot holds the aligned
         // layout the projection kernels read (see `repack_q8` and friends).
+        let (gate_shape, down_shape) = (
+            (model.config.width, 2 * layer.expert_width),
+            (layer.expert_width, model.config.width),
+        );
+        let gate_len = repacked_len(layer.gate_up.shape().0, gate_up.len(), gate_shape.1);
+        let down_len = repacked_len(layer.down.shape().0, down.len(), down_shape.1);
         let gate_kind = repack_expert(
             layer.gate_up.shape().0,
             gate_up,
-            model.config.width,
-            2 * layer.expert_width,
+            gate_shape,
             staging
                 .gate_up
                 .as_mut_slice()?
-                .get_mut(..gate_up.len())
+                .get_mut(..gate_len)
                 .context("gate/up staging size")?,
+            layer
+                .gate_up
+                .expert_rows(model.expert_map())?
+                .factor(expert)?,
         )?;
         let down_kind = repack_expert(
             layer.down.shape().0,
             down,
-            layer.expert_width,
-            model.config.width,
+            down_shape,
             staging
                 .down
                 .as_mut_slice()?
-                .get_mut(..down.len())
+                .get_mut(..down_len)
                 .context("down staging size")?,
+            layer.down.expert_rows(model.expert_map())?.factor(expert)?,
         )?;
 
         // Wait for hits still reading the evicted expert, upload, then mark the slot
@@ -565,15 +587,15 @@ impl ExpertCache {
         let gate_source = staging
             .gate_up
             .as_slice()?
-            .get(..gate_up.len())
+            .get(..gate_len)
             .context("gate/up staging size")?;
         let down_source = staging
             .down
             .as_slice()?
-            .get(..down.len())
+            .get(..down_len)
             .context("down staging size")?;
         ensure!(
-            slot.gate_up.data.len() == gate_up.len() && slot.down.data.len() == down.len(),
+            slot.gate_up.data.len() == gate_len && slot.down.data.len() == down_len,
             "expert size does not match its cache slot class"
         );
         stream.memcpy_htod(gate_source, &mut slot.gate_up.data)?;
@@ -587,7 +609,7 @@ impl ExpertCache {
         slot.down.width = layer.expert_width as u32;
         slot.down.rows = model.config.width as u32;
         self.stats.uploads += 1;
-        self.stats.upload_bytes += gate_up.len() + down.len();
+        self.stats.upload_bytes += gate_len + down_len;
         self.policy.install(admission)
     }
 }

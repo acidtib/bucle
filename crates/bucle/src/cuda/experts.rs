@@ -155,12 +155,13 @@ impl ExpertWork {
                 let inputs = token_inputs.get(..ranks.len()).context("gate input tile")?;
                 let rows = ROW_BLOCK.min(hidden - row);
                 let start = group.expert * 2 * hidden + row;
+                let factor = gate_up.factor(group.expert)?;
                 let gates = gate_up.rows(start..start + rows)?;
                 let ups = gate_up.rows(start + hidden..start + hidden + rows)?;
                 for (output, (gate, up)) in output.chunks_exact_mut(lanes).zip(gates.zip(ups)) {
                     let mut up_values = [0.0; BATCH];
-                    gate_up.dot(gate, inputs, output);
-                    gate_up.dot(up, inputs, &mut up_values);
+                    gate_up.dot(gate, inputs, output, factor);
+                    gate_up.dot(up, inputs, &mut up_values, factor);
                     for (gate, up) in output.iter_mut().zip(up_values).take(inputs.len()) {
                         *gate = situ_value(config, *gate, up);
                     }
@@ -203,11 +204,12 @@ impl ExpertWork {
                     .context("down input tile")?;
                 let rows = ROW_BLOCK.min(width - row);
                 let start = group.expert * width + row;
+                let factor = down.factor(group.expert)?;
                 for (output, row) in output
                     .chunks_exact_mut(lanes)
                     .zip(down.rows(start..start + rows)?)
                 {
-                    down.dot(row, inputs, output);
+                    down.dot(row, inputs, output, factor);
                 }
                 Ok(())
             })?;

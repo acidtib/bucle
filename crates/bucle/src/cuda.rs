@@ -257,11 +257,72 @@ fn repack_mx8(raw: &[u8], width: usize, rows: usize, out: &mut [u8]) -> Result<(
     Ok(())
 }
 
+/// Bytes of an expert matrix once repacked: `GgmlNv4` gains the per-row factor that
+/// `Nv4` rows carry and the device layout expects.
+fn repacked_len(kind: Kind, raw_len: usize, rows: usize) -> usize {
+    match kind {
+        Kind::GgmlNv4 => raw_len + 4 * rows,
+        _ => raw_len,
+    }
+}
+
+/// Rewrite GGML NVFP4 rows (`Kind::GgmlNv4`) in the `nv4r` layout of `repack_nv4`:
+/// values row-major with value `2k` in the low nibble of byte `k`, then one E4M3 scale
+/// byte per 16 values, then `factor` once per row. The codes and scales are the same
+/// bytes, so the device decodes the same weights as for the checkpoint's `Nv4` rows.
+fn repack_ggml_nv4(
+    raw: &[u8],
+    width: usize,
+    rows: usize,
+    out: &mut [u8],
+    factor: f32,
+) -> Result<()> {
+    ensure!(
+        width.is_multiple_of(64)
+            && raw.len() == rows * width / 64 * 36
+            && out.len() == repacked_len(Kind::GgmlNv4, raw.len(), rows),
+        "GGML NVFP4 repack shape mismatch"
+    );
+    let (values, rest) = out.split_at_mut(rows * width / 2);
+    let (scales, factors) = rest.split_at_mut(rows * width / 16);
+    for (block, (values, scales)) in raw.as_chunks::<36>().0.iter().zip(
+        values
+            .as_chunks_mut::<32>()
+            .0
+            .iter_mut()
+            .zip(scales.as_chunks_mut::<4>().0),
+    ) {
+        let (block_scales, packed) = block.split_at(4);
+        scales.copy_from_slice(block_scales);
+        for (sub, packed) in packed.as_chunks::<8>().0.iter().enumerate() {
+            let nibble = |value: usize| {
+                let byte = packed[value % 8];
+                if value < 8 { byte & 15 } else { byte >> 4 }
+            };
+            for pair in 0..8 {
+                values[sub * 8 + pair] = nibble(2 * pair) | nibble(2 * pair + 1) << 4;
+            }
+        }
+    }
+    for row in factors.as_chunks_mut::<4>().0 {
+        row.copy_from_slice(&factor.to_le_bytes());
+    }
+    Ok(())
+}
+
 /// Repack an expert matrix for the device kernels, returning the device layout code.
-fn repack_expert(kind: Kind, raw: &[u8], width: usize, rows: usize, out: &mut [u8]) -> Result<u32> {
+/// `factor` is the expert's factor for `GgmlNv4` and unused otherwise.
+fn repack_expert(
+    kind: Kind,
+    raw: &[u8],
+    (width, rows): (usize, usize),
+    out: &mut [u8],
+    factor: f32,
+) -> Result<u32> {
     match kind {
         Kind::Q8 => repack_q8(raw, width, rows, out).map(|()| KIND_Q8_REPACKED),
         Kind::Nv4 => repack_nv4(raw, width, rows, out).map(|()| KIND_NV4_REPACKED),
+        Kind::GgmlNv4 => repack_ggml_nv4(raw, width, rows, out, factor).map(|()| KIND_NV4_REPACKED),
         Kind::Mx8 => repack_mx8(raw, width, rows, out).map(|()| KIND_MX8_REPACKED),
         _ => anyhow::bail!("unsupported expert format {kind:?}"),
     }
@@ -542,7 +603,7 @@ impl Device {
                 Kind::F16 => 1,
                 Kind::BF16 => 2,
                 Kind::Q8 => 3,
-                Kind::Nv4 | Kind::Mx8 => {
+                Kind::Nv4 | Kind::Mx8 | Kind::GgmlNv4 => {
                     anyhow::bail!("native expert formats are not dense CUDA matrices")
                 }
             },
@@ -2156,7 +2217,7 @@ mod tests {
                 .map(|token| tensor.matvec(&bytes, token))
                 .collect::<Result<Vec<_>>>()?;
             let mut packed = vec![0; bytes.len()];
-            let code = repack_expert(kind, &bytes, width, rows, &mut packed)?;
+            let code = repack_expert(kind, &bytes, (width, rows), &mut packed, 1.0)?;
             let matrix = Matrix {
                 data: device.stream.clone_htod(&packed)?,
                 kind: code,
@@ -2199,6 +2260,26 @@ mod tests {
     }
 
     #[test]
+    fn ggml_nvfp4_repacks_like_checkpoint_nvfp4() -> Result<()> {
+        let (width, rows, factor) = (128, 5, 0.61f32);
+        let mut nv4 = Vec::new();
+        for row in 0..rows {
+            nv4.extend(factor.to_le_bytes());
+            for block in 0..width / 16 {
+                nv4.push(0x30 + ((row + block) % 16) as u8);
+                nv4.extend((0..8).map(|byte| ((row * 37 + block * 11 + byte * 5) % 256) as u8));
+            }
+        }
+        let ggml = crate::tensor::nv4_rows_to_ggml(&nv4, width);
+        let mut expected = vec![0; nv4.len()];
+        repack_expert(Kind::Nv4, &nv4, (width, rows), &mut expected, 1.0)?;
+        let mut actual = vec![0; repacked_len(Kind::GgmlNv4, ggml.len(), rows)];
+        repack_expert(Kind::GgmlNv4, &ggml, (width, rows), &mut actual, factor)?;
+        assert_eq!(actual, expected);
+        Ok(())
+    }
+
+    #[test]
     fn q8_embedding_matvec_matbatch_and_avx2() -> Result<()> {
         let width = 96;
         let rows = 11;
@@ -2226,7 +2307,7 @@ mod tests {
                 .rows(0..rows)?
                 .map(|row| {
                     let mut value = [0.0];
-                    projector.dot(row, &[token], &mut value);
+                    projector.dot(row, &[token], &mut value, 1.0);
                     value[0]
                 })
                 .collect::<Vec<_>>();
