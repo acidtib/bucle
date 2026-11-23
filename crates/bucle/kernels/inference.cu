@@ -144,10 +144,10 @@ extern "C" __global__ void matbatch_wide(const char *weights, const float *input
 
 // Q8_0 repacked at load (kind 4): all int8 values row-major, then one fp16 scale per
 // 32 values. The original 34-byte blocks are only 2-byte aligned, which forced byte
-// loads; here each lane reads 4 contiguous values, so a warp reads 128 contiguous
-// bytes per step, and the unrolled loop keeps several loads in flight. Each lane
-// accumulates in the same order for every tile size, so decode and prefill rows match
-// bit for bit. Requires width % 128 == 0. `stored` is the matrix's full row count, which
+// loads; here each lane reads 8 contiguous values, so a warp reads 256 contiguous
+// bytes per step. Each lane accumulates in the same order for every tile size, so
+// decode and prefill rows match bit for bit. Requires width % 128 == 0 (8-value
+// steps never cross a 32-value scale block). `stored` is the matrix's full row count, which
 // locates the scales; `rows` may be smaller (the LM head skips padded vocabulary rows).
 template <uint tile>
 __device__ void project_q8r(const char *weights, const float *input, float *out,
@@ -160,22 +160,31 @@ __device__ void project_q8r(const char *weights, const float *input, float *out,
     const __half *scales = reinterpret_cast<const __half *>(weights + size_t(stored) * width) +
                            size_t(row_id) * (width / 32);
     float sums[tile] = {};
-    const uint steps = width / 128;
-    #pragma unroll 4
-    for (uint step = 0; step < steps; ++step) {
-        const uint chunk = step * warp + lane;
-        const int packed = __ldg(values + chunk);
-        const float scale = __half2float(__ldg(scales + chunk / 8));
-        const float w0 = static_cast<signed char>(packed);
-        const float w1 = static_cast<signed char>(packed >> 8);
-        const float w2 = static_cast<signed char>(packed >> 16);
-        const float w3 = static_cast<signed char>(packed >> 24);
+    // Each lane reads 8 bytes (8 values) per step: with 4-byte loads the large dense
+    // projections reached only about 160-170 GB/s. Rows of 1,152 values (expert down)
+    // end in a partial step. Every lane keeps the same order for every tile size.
+    const uint chunks = width / 8;
+    const int2 *pairs = reinterpret_cast<const int2 *>(values);
+    #pragma unroll 1
+    for (uint chunk = lane; chunk < chunks; chunk += warp) {
+        const int2 packed = __ldg(pairs + chunk);
+        const float scale = __half2float(__ldg(scales + chunk / 4));
+        const float w0 = static_cast<signed char>(packed.x);
+        const float w1 = static_cast<signed char>(packed.x >> 8);
+        const float w2 = static_cast<signed char>(packed.x >> 16);
+        const float w3 = static_cast<signed char>(packed.x >> 24);
+        const float w4 = static_cast<signed char>(packed.y);
+        const float w5 = static_cast<signed char>(packed.y >> 8);
+        const float w6 = static_cast<signed char>(packed.y >> 16);
+        const float w7 = static_cast<signed char>(packed.y >> 24);
         #pragma unroll
         for (uint i = 0; i < tile; ++i) {
             if (token + i < batch) {
-                const float4 x =
-                    __ldg(reinterpret_cast<const float4 *>(input + size_t(token + i) * width) + chunk);
-                sums[i] += scale * (((w0 * x.x + w1 * x.y) + w2 * x.z) + w3 * x.w);
+                const float4 *x =
+                    reinterpret_cast<const float4 *>(input + size_t(token + i) * width) + 2 * chunk;
+                const float4 a = __ldg(x), c = __ldg(x + 1);
+                sums[i] += scale * ((((w0 * a.x + w1 * a.y) + w2 * a.z) + w3 * a.w) +
+                                    (((w4 * c.x + w5 * c.y) + w6 * c.z) + w7 * c.w));
             }
         }
     }
