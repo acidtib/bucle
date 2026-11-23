@@ -129,7 +129,7 @@ impl Device {
         &self,
         len: usize,
     ) -> Result<PinnedHostSlice<T>> {
-        // Portable, so the second card can copy from it too (`docs/two-gpu-plan.md`).
+        // Portable, so the second card can copy from it too (`docs/milestone-4-report.md`).
         // SAFETY: Use cacheable host memory for CPU reads and initialize it
         // before exposing typed slices.
         let mut buffer = unsafe {

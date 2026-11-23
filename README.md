@@ -146,4 +146,4 @@ consumer, build configuration, or release artifact. Otherwise use a module.
 - `AGENTS.md`: rules for contributors and coding agents.
 - `docs/inkling-2-mini.md`: the architecture spec.
 - `docs/milestone-*-report.md`: what each milestone changed and measured.
-- `docs/two-gpu-plan.md`: the second-GPU expert cache.
+- GitHub issues on `acidtib/bucle`: planned and open work, grouped by milestone.

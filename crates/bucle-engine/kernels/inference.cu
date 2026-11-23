@@ -339,7 +339,7 @@ NATIVE_ENTRY(matbatch_mx8r, project_mx8r, 4)
 
 // Tiled projections for prefill chunks. The batched kernels above reuse each weight
 // for four tokens, so a 64-token chunk reads every matrix 16 times and runs far below
-// the card's FP32 rate (docs/prefill-plan.md). Here a block dequantizes a 64-row x
+// the card's FP32 rate (docs/milestone-6-report.md). Here a block dequantizes a 64-row x
 // 32-column weight tile into shared memory once and multiplies it with a 64-token x
 // 32-column input tile; each thread accumulates 4 rows x 4 tokens. The reduction order
 // differs from the per-row kernels, so prefill rows differ from decode rows by rounding.

@@ -226,7 +226,7 @@ struct Uploader {
     next_staging: usize,
 }
 
-/// A second card that holds only expert slots (`docs/two-gpu-plan.md`). Each visit's
+/// A second card that holds only expert slots (`docs/milestone-4-report.md`). Each visit's
 /// MoE input rows are already on the host for the CPU misses, so they are copied here
 /// directly; no peer access between the cards is needed.
 struct Second {

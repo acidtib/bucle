@@ -13,7 +13,7 @@ The core design rule: **store weights by physical layer, store inference state b
 
 Read before working:
 - `docs/inkling-2-mini.md`: the architecture spec. Treat it as the source of truth, and fix it when it is wrong.
-- The current milestone brief in `docs/` (for example `docs/handoff-milestone-1.md`).
+- The open GitHub issues for the current milestone. Plans live in tickets, not in `docs/`.
 - `docs/papers/`: background papers. Attention Residuals (`2603.15031v1.pdf`) matters most.
 
 ## Writing rules
