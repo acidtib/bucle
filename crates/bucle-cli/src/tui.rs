@@ -1,7 +1,6 @@
 use std::{
     env, io,
     path::Path,
-    process::{Command, Stdio},
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, Sender, TryRecvError},
@@ -864,27 +863,7 @@ fn working_location(path: &Path) -> String {
                 }
             },
         );
-    let branch = Command::new("git")
-        .args(["branch", "--show-current"])
-        .current_dir(path)
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()
-        .filter(|output| output.status.success());
-    let location = branch.map_or_else(
-        || directory.clone(),
-        |output| {
-            let branch = String::from_utf8_lossy(&output.stdout);
-            let branch = branch.trim();
-            if branch.is_empty() {
-                directory.clone()
-            } else {
-                format!("{directory}:{branch}")
-            }
-        },
-    );
-    display_text(&location).replace('\n', " ")
+    display_text(&directory).replace('\n', " ")
 }
 
 fn input_surface(background: Color) -> Block<'static> {
@@ -1034,7 +1013,7 @@ mod tests {
             gpu: "GTX 1080".to_owned(),
             draft: false,
         });
-        view.location = "~/Code/bucle:main".to_owned();
+        view.location = "~/Code/bucle".to_owned();
         for number in 0..10 {
             view.turns.push(Turn {
                 prompt: format!("Prompt {number}"),
@@ -1055,7 +1034,7 @@ mod tests {
         assert_eq!(view.transcript.height, height - 1);
         assert!(after.contains("line one") && after.contains("line two"));
         assert_eq!(before.lines().nth(24), after.lines().nth(24));
-        assert!(after.contains("~/Code/bucle:main") && after.contains("Ctrl+C quit"));
+        assert!(after.contains("~/Code/bucle") && after.contains("Ctrl+C quit"));
         view.scroll = u16::MAX;
         let oldest = contents(&mut view, 104)?;
         assert!(oldest.contains("Prompt 0") && !oldest.contains("Prompt 9"));
@@ -1070,7 +1049,7 @@ mod tests {
             gpu: "GTX 1080".to_owned(),
             draft: false,
         });
-        view.location = "~/Code/bucle:main".to_owned();
+        view.location = "~/Code/bucle".to_owned();
         view.turns.push(Turn {
             prompt: "Hello".to_owned(),
             answer: String::new(),
@@ -1095,9 +1074,7 @@ mod tests {
         assert!(!screen.contains("| generating"));
         assert!(screen.lines().nth(24).is_some_and(|row| {
             row.contains("Esc interrupt")
-                && row
-                    .find("~/Code/bucle:main")
-                    .is_some_and(|column| column >= 76)
+                && row.find("~/Code/bucle").is_some_and(|column| column >= 76)
         }));
         view.update(Update::Done {
             phase: Phase::Done,
@@ -1105,7 +1082,7 @@ mod tests {
         })?;
         let screen = contents(&mut view, 104)?;
         assert!(!screen.contains("Working") && !screen.contains("Esc interrupt"));
-        assert!(!contents(&mut view, 68)?.contains("~/Code/bucle:main"));
+        assert!(!contents(&mut view, 68)?.contains("~/Code/bucle"));
         Ok(())
     }
 
