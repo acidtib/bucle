@@ -154,19 +154,36 @@ impl ExpertBuffers {
     }
 }
 
-/// One prefill chunk's residual stream and block state while its visits run.
-struct ChunkRun {
-    chunk: Chunk,
-    position: usize,
-    rows: Logits,
-    /// Index into `CudaState::expert_buffers`; `buffers` returns there when it ends.
-    buffer_set: usize,
+/// Everything a token carries across a stage boundary: completed block outputs and
+/// the partial stream, plus the message bank and saved prelude during passes 1 and
+/// later. #33 will copy this state between devices.
+struct Carry {
+    stage: usize,
     cur: Hidden,
     blocks: Vec<Hidden>,
     stack: Vector,
     prelude: Option<(Hidden, usize)>,
     bank: Vec<Hidden>,
     bank_stack: Option<Vector>,
+}
+
+impl Carry {
+    fn move_to(&mut self, stage: usize) -> Result<()> {
+        if stage != self.stage {
+            bail!("moving a chunk between stages is not implemented yet (#33)");
+        }
+        Ok(())
+    }
+}
+
+/// One prefill chunk while its visits run.
+struct ChunkRun {
+    chunk: Chunk,
+    position: usize,
+    rows: Logits,
+    carry: Carry,
+    /// Index into the stage's `expert_buffers`, checked out until the chunk ends.
+    buffer_set: usize,
     trace: Option<Vec<Vec<Vec<f32>>>>,
     recorded: Option<Vec<Vec<usize>>>,
     taps: Vec<usize>,
@@ -274,8 +291,6 @@ struct Timing {
     expert: f64,
     expert_phases: ExpertTiming,
     tokens: usize,
-    initial_free: usize,
-    lowest_free: usize,
 }
 
 impl Timing {
@@ -317,36 +332,48 @@ impl Timing {
         }
     }
 
-    fn sample(&mut self, device: &Device) -> Result<()> {
+    fn sample(&self, device: &Device, lowest_free: &mut usize) -> Result<()> {
         if self.enabled {
             let (free, _) = device.stream.context().mem_get_info()?;
-            self.lowest_free = self.lowest_free.min(free);
+            *lowest_free = (*lowest_free).min(free);
         }
         Ok(())
     }
 }
 
+struct Stage {
+    device: Device,
+    /// Indexed by physical layer, with weights only for this stage's layers.
+    layers: Vec<Option<LayerWeights>>,
+    /// Indexed by visit slot, with state only for this stage's layers.
+    slots: Vec<Option<Slot>>,
+    /// One set per prefill chunk in flight.
+    expert_buffers: [Option<ExpertBuffers>; 2],
+    expert_work: ExpertWork,
+    expert_cache: Option<ExpertCache>,
+    initial_free: usize,
+    lowest_free: usize,
+}
+
 pub struct CudaState<'a> {
     model: &'a Model,
-    device: Device,
-    layers: Vec<LayerWeights>,
+    stages: Vec<Stage>,
+    layer_stage: Vec<usize>,
+    // The embedding and its norm live on the first stage's device.
     embedding: Matrix,
     embedding_norm: Vector,
+    // The output head, norm and query live on the last visit's stage.
     output: Matrix,
     output_norm: Vector,
     output_query: Vector,
-    slots: Vec<Slot>,
     position: usize,
     capacity: usize,
     forced_routes: Option<Routes>,
     recorded_routes: Option<Vec<usize>>,
     timing: Timing,
-    /// One set per prefill chunk in flight.
-    expert_buffers: [Option<ExpertBuffers>; 2],
-    expert_work: ExpertWork,
-    expert_cache: Option<ExpertCache>,
     /// While verifying: the chunk's start position and its convolution inputs.
     pending: Option<(usize, PendingRows)>,
+    // The drafter lives on the first stage, which also owns the output head for now.
     drafter: Option<dspark::Dspark>,
     /// The last chunk's drafter taps (tap-major) and its row count.
     features: Option<(Vector, usize)>,
@@ -359,11 +386,16 @@ pub struct CudaState<'a> {
 struct Checkpoint {
     /// None after `reset`: the next sequence overwrites the full-length rows.
     position: Option<usize>,
+    stages: Vec<StageCheckpoint>,
+    drafter: Option<(usize, Vec<f32>)>,
+}
+
+#[derive(Default)]
+struct StageCheckpoint {
     /// (slot, keys, values) for each slot whose ring is shorter than the context.
     rings: Vec<(usize, PinnedHostSlice<f32>, PinnedHostSlice<f32>)>,
     /// (slot, history index, history).
     conv: Vec<(usize, usize, PinnedHostSlice<f32>)>,
-    drafter: Option<(usize, Vec<f32>)>,
 }
 
 impl Device {
@@ -1032,6 +1064,21 @@ impl Device {
 }
 
 impl<'a> CudaState<'a> {
+    fn stage_of(&self, layer: usize) -> Result<usize> {
+        self.layer_stage
+            .get(layer)
+            .copied()
+            .context("missing CUDA stage for physical layer")
+    }
+
+    fn first_device(&self) -> Result<&Device> {
+        Ok(&self
+            .stages
+            .first()
+            .context("missing first CUDA stage")?
+            .device)
+    }
+
     /// VRAM each token of context capacity adds on the engine's device: K/V rows in the
     /// full-attention slots. Sliding-window rings stop growing at the window and belong
     /// to the fixed cost.
@@ -1098,6 +1145,8 @@ impl<'a> CudaState<'a> {
             model.schedule.visits().len() <= 4096,
             "too many visits for CUDA AttnRes scratch"
         );
+        // Every physical layer belongs to stage 0, regardless of how often it is visited.
+        let layer_stage = vec![0; model.layers.len()];
         let device = Device::new(0)?;
         let initial_free = if benchmark {
             device.stream.context().mem_get_info()?.0
@@ -1110,7 +1159,7 @@ impl<'a> CudaState<'a> {
             .iter()
             .enumerate()
             .map(|(index, layer)| {
-                device.layer(map, layer).with_context(|| {
+                device.layer(map, layer).map(Some).with_context(|| {
                     format!("could not upload CUDA weights for physical layer {index}")
                 })
             })
@@ -1136,6 +1185,7 @@ impl<'a> CudaState<'a> {
                         model.layers.get(layer).context("invalid slot layer")?,
                         capacity,
                     )
+                    .map(Some)
                     .with_context(|| {
                         format!("could not allocate CUDA cache slot {slot} for context {capacity}")
                     })
@@ -1146,31 +1196,35 @@ impl<'a> CudaState<'a> {
             .then(|| ExpertCache::new(&device, model, expert_cache_mib))
             .transpose()?;
         device.stream.synchronize()?;
-        let mut timing = Timing {
+        let timing = Timing {
             enabled: benchmark,
-            initial_free,
-            lowest_free: initial_free,
             ..Timing::default()
         };
-        timing.sample(&device)?;
+        let mut lowest_free = initial_free;
+        timing.sample(&device, &mut lowest_free)?;
         Ok(Self {
             model,
-            device,
-            layers,
+            stages: vec![Stage {
+                device,
+                layers,
+                slots,
+                expert_buffers: [None, None],
+                expert_work: ExpertWork::default(),
+                expert_cache,
+                initial_free,
+                lowest_free,
+            }],
+            layer_stage,
             embedding,
             embedding_norm,
             output,
             output_norm,
             output_query,
-            slots,
             position: 0,
             capacity,
             forced_routes: None,
             recorded_routes: None,
             timing,
-            expert_buffers: [None, None],
-            expert_work: ExpertWork::default(),
-            expert_cache,
             pending: None,
             drafter: None,
             features: None,
@@ -1182,17 +1236,23 @@ impl<'a> CudaState<'a> {
     pub fn reset(&mut self) -> Result<()> {
         // K/V rows are overwritten before use and attention cannot read past the new position.
         // Convolution, in contrast, reads its short history even at the start of a sequence.
-        for slot in &mut self.slots {
-            for history in &mut slot.conv {
-                if !history.is_empty() {
-                    self.device.stream.memset_zeros(history)?;
+        for stage in &mut self.stages {
+            for slot in stage.slots.iter_mut().flatten() {
+                for history in &mut slot.conv {
+                    if !history.is_empty() {
+                        stage.device.stream.memset_zeros(history)?;
+                    }
                 }
             }
         }
         self.position = 0;
         self.pending = None;
         self.features = None;
-        if let Some(cache) = &mut self.expert_cache {
+        for cache in self
+            .stages
+            .iter_mut()
+            .filter_map(|stage| stage.expert_cache.as_mut())
+        {
             cache.restart_at(0);
         }
         if let Some(drafter) = &mut self.drafter {
@@ -1212,43 +1272,57 @@ impl<'a> CudaState<'a> {
     pub fn checkpoint(&mut self) -> Result<()> {
         ensure!(self.pending.is_none(), "checkpoint while verifying");
         if self.checkpoint.is_none() {
-            let mut rings = Vec::new();
-            let mut conv = Vec::new();
-            for (index, slot) in self.slots.iter().enumerate() {
-                if slot.capacity < self.capacity {
-                    rings.push((
-                        index,
-                        self.device.pinned(slot.keys.len())?,
-                        self.device.pinned(slot.values.len())?,
-                    ));
-                }
-                for (history_index, history) in slot.conv.iter().enumerate() {
-                    if !history.is_empty() {
-                        conv.push((index, history_index, self.device.pinned(history.len())?));
+            let mut stages = Vec::with_capacity(self.stages.len());
+            for stage in &self.stages {
+                let mut saved = StageCheckpoint::default();
+                for (index, slot) in stage.slots.iter().enumerate() {
+                    let Some(slot) = slot else { continue };
+                    if slot.capacity < self.capacity {
+                        saved.rings.push((
+                            index,
+                            stage.device.pinned(slot.keys.len())?,
+                            stage.device.pinned(slot.values.len())?,
+                        ));
+                    }
+                    for (history_index, history) in slot.conv.iter().enumerate() {
+                        if !history.is_empty() {
+                            saved.conv.push((
+                                index,
+                                history_index,
+                                stage.device.pinned(history.len())?,
+                            ));
+                        }
                     }
                 }
+                stages.push(saved);
             }
             self.checkpoint = Some(Checkpoint {
                 position: None,
-                rings,
-                conv,
+                stages,
                 drafter: None,
             });
         }
         let checkpoint = self.checkpoint.as_mut().context("checkpoint buffers")?;
-        let stream = &self.device.stream;
-        for (index, keys, values) in &mut checkpoint.rings {
-            let slot = self.slots.get(*index).context("checkpoint slot")?;
-            stream.memcpy_dtoh(&slot.keys, keys)?;
-            stream.memcpy_dtoh(&slot.values, values)?;
-        }
-        for (index, history_index, saved) in &mut checkpoint.conv {
-            let history = self
-                .slots
-                .get(*index)
-                .and_then(|slot| slot.conv.get(*history_index))
-                .context("checkpoint convolution history")?;
-            stream.memcpy_dtoh(history, saved)?;
+        for (stage, saved) in self.stages.iter().zip(&mut checkpoint.stages) {
+            let stream = &stage.device.stream;
+            for (index, keys, values) in &mut saved.rings {
+                let slot = stage
+                    .slots
+                    .get(*index)
+                    .and_then(Option::as_ref)
+                    .context("checkpoint slot")?;
+                stream.memcpy_dtoh(&slot.keys, keys)?;
+                stream.memcpy_dtoh(&slot.values, values)?;
+            }
+            for (index, history_index, saved) in &mut saved.conv {
+                let history = stage
+                    .slots
+                    .get(*index)
+                    .and_then(Option::as_ref)
+                    .and_then(|slot| slot.conv.get(*history_index))
+                    .context("checkpoint convolution history")?;
+                stream.memcpy_dtoh(history, saved)?;
+            }
         }
         checkpoint.drafter = self.drafter.as_ref().map(dspark::Dspark::saved);
         checkpoint.position = Some(self.position);
@@ -1274,24 +1348,35 @@ impl<'a> CudaState<'a> {
             self.recorded_routes.is_none(),
             "rewind while recording routes"
         );
-        let stream = &self.device.stream;
-        for (index, keys, values) in &checkpoint.rings {
-            let slot = self.slots.get_mut(*index).context("checkpoint slot")?;
-            stream.memcpy_htod(keys, &mut slot.keys)?;
-            stream.memcpy_htod(values, &mut slot.values)?;
-        }
-        for (index, history_index, saved) in &checkpoint.conv {
-            let history = self
-                .slots
-                .get_mut(*index)
-                .and_then(|slot| slot.conv.get_mut(*history_index))
-                .context("checkpoint convolution history")?;
-            stream.memcpy_htod(saved, history)?;
+        for (stage, saved) in self.stages.iter_mut().zip(&checkpoint.stages) {
+            let stream = &stage.device.stream;
+            for (index, keys, values) in &saved.rings {
+                let slot = stage
+                    .slots
+                    .get_mut(*index)
+                    .and_then(Option::as_mut)
+                    .context("checkpoint slot")?;
+                stream.memcpy_htod(keys, &mut slot.keys)?;
+                stream.memcpy_htod(values, &mut slot.values)?;
+            }
+            for (index, history_index, saved) in &saved.conv {
+                let history = stage
+                    .slots
+                    .get_mut(*index)
+                    .and_then(Option::as_mut)
+                    .and_then(|slot| slot.conv.get_mut(*history_index))
+                    .context("checkpoint convolution history")?;
+                stream.memcpy_htod(saved, history)?;
+            }
         }
         if let (Some(drafter), Some(saved)) = (&mut self.drafter, &checkpoint.drafter) {
             drafter.restore(saved);
         }
-        if let Some(cache) = &mut self.expert_cache {
+        for cache in self
+            .stages
+            .iter_mut()
+            .filter_map(|stage| stage.expert_cache.as_mut())
+        {
             cache.restart_at(position);
         }
         self.position = position;
@@ -1326,7 +1411,7 @@ impl<'a> CudaState<'a> {
             "attach the drafter before the first token"
         );
         self.drafter = Some(dspark::Dspark::load(
-            &self.device,
+            self.first_device()?,
             self.model,
             path,
             self.capacity + PREFILL_CHUNK,
@@ -1344,7 +1429,12 @@ impl<'a> CudaState<'a> {
         else {
             return Ok(());
         };
-        drafter.extend(&self.device, &features, (stride, rows, self.position))
+        let device = &self
+            .stages
+            .first()
+            .context("missing first CUDA stage")?
+            .device;
+        drafter.extend(device, &features, (stride, rows, self.position))
     }
 
     /// Up to `count` DSpark drafts after `anchor`, the next token to verify.
@@ -1352,21 +1442,16 @@ impl<'a> CudaState<'a> {
         let Some(drafter) = &self.drafter else {
             bail!("no DSpark drafter attached");
         };
+        let device = self.first_device()?;
         let width = self.model.config.width as u32;
-        let raw = self.device.gather(&self.embedding, &[anchor])?;
-        let embedded = self.device.norm(
+        let raw = device.gather(&self.embedding, &[anchor])?;
+        let embedded = device.norm(
             &raw,
             Some(&self.embedding_norm),
             (width, 1),
             self.model.config.epsilon,
         )?;
-        drafter.draft(
-            &self.device,
-            self.model,
-            (&embedded, &self.output),
-            anchor,
-            count,
-        )
+        drafter.draft(device, self.model, (&embedded, &self.output), anchor, count)
     }
 
     /// Keeps the first `accepted` tokens of the last `verify`.
@@ -1379,13 +1464,25 @@ impl<'a> CudaState<'a> {
         let kernel = self.model.config.kernel as u32;
         let (position, count) = (start as u32, accepted as u32);
         for (slot, index, input) in &rows {
-            let history = self
+            let layer = *self
+                .model
+                .schedule
+                .physical_by_slot()
+                .get(*slot)
+                .context("pending convolution slot")?;
+            let stage_index = self.stage_of(layer)?;
+            let stage = self
+                .stages
+                .get_mut(stage_index)
+                .context("missing CUDA stage")?;
+            let history = stage
                 .slots
                 .get_mut(*slot)
+                .and_then(Option::as_mut)
                 .and_then(|slot| slot.conv.get_mut(*index))
                 .context("pending convolution history")?;
             let channels = (input.len() / (self.position - start)) as u32;
-            let device = &self.device;
+            let device = &stage.device;
             launch!(
                 device,
                 conv_commit,
@@ -1514,7 +1611,11 @@ impl<'a> CudaState<'a> {
     ) -> Result<ChunkRun> {
         let model = self.model;
         let config = &model.config;
-        let device = &self.device;
+        let stage = self
+            .stages
+            .first_mut()
+            .context("missing first CUDA stage")?;
+        let device = &stage.device;
         let batch = ids.len();
         let chunk = Chunk {
             position: position as u32,
@@ -1548,7 +1649,7 @@ impl<'a> CudaState<'a> {
             .map(|layer| layer.experts_used)
             .max()
             .context("model has no layers")?;
-        let slot = self
+        let slot = stage
             .expert_buffers
             .get_mut(buffer_set)
             .context("expert buffer set")?;
@@ -1561,7 +1662,7 @@ impl<'a> CudaState<'a> {
                 config.width,
                 top,
                 batch,
-                self.expert_cache.is_some(),
+                stage.expert_cache.is_some(),
             )?,
         };
         Ok(ChunkRun {
@@ -1569,12 +1670,15 @@ impl<'a> CudaState<'a> {
             position,
             rows,
             buffer_set,
-            cur,
-            blocks: Vec::new(),
-            stack,
-            prelude: None,
-            bank: Vec::new(),
-            bank_stack: None,
+            carry: Carry {
+                stage: 0,
+                cur,
+                blocks: Vec::new(),
+                stack,
+                prelude: None,
+                bank: Vec::new(),
+                bank_stack: None,
+            },
             trace: trace.then(|| vec![Vec::new(); batch]),
             recorded: self
                 .recorded_routes
@@ -1592,8 +1696,6 @@ impl<'a> CudaState<'a> {
     fn visit_dense(&mut self, run: &mut ChunkRun, visit_index: usize) -> Result<()> {
         let model = self.model;
         let config = &model.config;
-        let device = &self.device;
-        let timing = &mut self.timing;
         let chunk = run.chunk;
         let position = run.position;
         let batch = chunk.batch as usize;
@@ -1605,29 +1707,41 @@ impl<'a> CudaState<'a> {
             .visits()
             .get(visit_index)
             .context("invalid visit")?;
+        let stage_index = self.stage_of(visit.layer)?;
+        let carry = &mut run.carry;
+        carry.move_to(stage_index)?;
+        let stage = self
+            .stages
+            .get_mut(stage_index)
+            .context("missing CUDA stage")?;
+        let device = &stage.device;
+        let timing = &mut self.timing;
         let layer = model
             .layers
             .get(visit.layer)
             .context("invalid physical layer")?;
-        let weights = self
+        let weights = stage
             .layers
             .get(visit.layer)
+            .and_then(Option::as_ref)
             .context("missing CUDA weights")?;
-        let slot = self
+        let slot = stage
             .slots
             .get_mut(visit.slot)
+            .and_then(Option::as_mut)
             .context("invalid cache slot")?;
         let dense_begin = timing.event(device)?;
         if visit.layer == model.schedule.start {
             if visit.pass == 0 {
-                run.prelude = Some((run.cur.clone(), run.blocks.len()));
+                carry.prelude = Some((carry.cur.clone(), carry.blocks.len()));
             } else {
-                let (prelude, count) = run.prelude.as_ref().context("missing prelude")?;
-                run.bank = run.blocks.drain(*count..).skip(1).collect();
-                run.bank
-                    .push(std::mem::replace(&mut run.cur, prelude.clone()));
+                let (prelude, count) = carry.prelude.as_ref().context("missing prelude")?;
+                carry.bank = carry.blocks.drain(*count..).skip(1).collect();
+                carry
+                    .bank
+                    .push(std::mem::replace(&mut carry.cur, prelude.clone()));
                 // The bank is fixed for the whole pass, so pack it once.
-                run.bank_stack = Some(device.pack(&run.bank, len)?);
+                carry.bank_stack = Some(device.pack(&carry.bank, len)?);
             }
         }
         // Taps read the residual stream entering the visit (after the loop reset).
@@ -1635,7 +1749,7 @@ impl<'a> CudaState<'a> {
             device,
             &run.taps,
             visit_index,
-            &run.cur,
+            &carry.cur,
             &mut run.features,
             len,
         )?;
@@ -1644,10 +1758,10 @@ impl<'a> CudaState<'a> {
                 .messages
                 .as_ref()
                 .map(|(queries, controllers)| {
-                    let stack = run.bank_stack.as_ref().context("missing message bank")?;
+                    let stack = carry.bank_stack.as_ref().context("missing message bank")?;
                     let sources = Sources {
                         stack,
-                        blocks: run.bank.len(),
+                        blocks: carry.bank.len(),
                         partial: None,
                     };
                     Ok::<_, anyhow::Error>((sources, queries, controllers))
@@ -1670,15 +1784,15 @@ impl<'a> CudaState<'a> {
             )?))
         };
         let attn_sources = weights.attention_query.as_ref().map(|_| Sources {
-            stack: &run.stack,
-            blocks: run.blocks.len(),
-            partial: Some(&run.cur),
+            stack: &carry.stack,
+            blocks: carry.blocks.len(),
+            partial: Some(&carry.cur),
         });
         let shared = match (&weights.attention_query, &attn_sources) {
             (Some(query), Some(sources)) if layer.sliding => {
                 Arc::new(device.mix(*sources, (query, 0), width, chunk.batch)?)
             }
-            _ => run.cur.clone(),
+            _ => carry.cur.clone(),
         };
         let input = |stream: usize, norm: &Vector| -> Result<Vector> {
             let base = match (&weights.attention_query, &attn_sources) {
@@ -1879,21 +1993,22 @@ impl<'a> CudaState<'a> {
             rows.push((visit.slot, 2, device.copy(&projected)?));
         }
         if visit.layer.is_multiple_of(config.block) {
-            let index = run.blocks.len();
-            let mut view = run
+            let index = carry.blocks.len();
+            let mut view = carry
                 .stack
                 .try_slice_mut(index * len..(index + 1) * len)
                 .context("mix block stack is too small")?;
-            device.stream.memcpy_dtod(run.cur.as_ref(), &mut view)?;
-            run.blocks
-                .push(std::mem::replace(&mut run.cur, Arc::new(attention)));
+            device.stream.memcpy_dtod(carry.cur.as_ref(), &mut view)?;
+            carry
+                .blocks
+                .push(std::mem::replace(&mut carry.cur, Arc::new(attention)));
         } else {
-            run.cur = Arc::new(device.pointwise(&run.cur, &attention, false)?);
+            carry.cur = Arc::new(device.pointwise(&carry.cur, &attention, false)?);
         }
         let sources = Sources {
-            stack: &run.stack,
-            blocks: run.blocks.len(),
-            partial: Some(&run.cur),
+            stack: &carry.stack,
+            blocks: carry.blocks.len(),
+            partial: Some(&carry.cur),
         };
         let mlp = device.mix(sources, (&weights.mlp_query, 0), width, chunk.batch)?;
         let controlled = control(&mlp, 3)?;
@@ -1988,13 +2103,19 @@ impl<'a> CudaState<'a> {
     fn visit_launch(&mut self, run: &mut ChunkRun, visit_index: usize) -> Result<()> {
         let model = self.model;
         let config = &model.config;
-        let device = &self.device;
-        let timing = &mut self.timing;
         let visit = model
             .schedule
             .visits()
             .get(visit_index)
             .context("invalid visit")?;
+        let stage_index = self.stage_of(visit.layer)?;
+        run.carry.move_to(stage_index)?;
+        let stage = self
+            .stages
+            .get_mut(stage_index)
+            .context("missing CUDA stage")?;
+        let device = &stage.device;
+        let timing = &mut self.timing;
         let layer = model
             .layers
             .get(visit.layer)
@@ -2012,10 +2133,10 @@ impl<'a> CudaState<'a> {
             .as_slice()?
             .get(..routes)
             .context("expert route buffer")?;
-        let work = &mut self.expert_work;
+        let work = &mut stage.expert_work;
         work.group(choices);
         handoff.events.hit_begin = timing.event(device)?;
-        (handoff.admissions, handoff.hits) = match (&mut self.expert_cache, &mut buffers.hits) {
+        (handoff.admissions, handoff.hits) = match (&mut stage.expert_cache, &mut buffers.hits) {
             (Some(cache), Some(buffers)) => cache.launch_hits(
                 device,
                 buffers,
@@ -2052,6 +2173,12 @@ impl<'a> CudaState<'a> {
             .visits()
             .get(visit_index)
             .context("invalid visit")?;
+        let stage_index = self.stage_of(visit.layer)?;
+        run.carry.move_to(stage_index)?;
+        let stage = self
+            .stages
+            .get_mut(stage_index)
+            .context("missing CUDA stage")?;
         let layer = model
             .layers
             .get(visit.layer)
@@ -2064,16 +2191,16 @@ impl<'a> CudaState<'a> {
             return compute_experts(
                 model,
                 layer,
-                &mut self.expert_work,
-                self.expert_cache.as_mut(),
+                &mut stage.expert_work,
+                stage.expert_cache.as_mut(),
                 admissions,
                 inputs,
                 profile.then_some(&mut self.timing.expert_phases),
             );
         };
         // The dense phase uses none of these, so lend them to the expert thread.
-        let mut work = std::mem::take(&mut self.expert_work);
-        let mut cache = self.expert_cache.take();
+        let mut work = std::mem::take(&mut stage.expert_work);
+        let mut cache = stage.expert_cache.take();
         let mut phases = std::mem::take(&mut self.timing.expert_phases);
         let (computed, queued) = std::thread::scope(|scope| {
             let experts = scope.spawn(|| {
@@ -2090,8 +2217,12 @@ impl<'a> CudaState<'a> {
             let queued = self.visit_dense(other, other_visit);
             (experts.join(), queued)
         });
-        self.expert_work = work;
-        self.expert_cache = cache;
+        let stage = self
+            .stages
+            .get_mut(stage_index)
+            .context("missing CUDA stage")?;
+        stage.expert_work = work;
+        stage.expert_cache = cache;
         self.timing.expert_phases = phases;
         computed.map_err(|_| anyhow::anyhow!("expert thread panicked"))??;
         queued
@@ -2102,25 +2233,34 @@ impl<'a> CudaState<'a> {
     fn visit_post(&mut self, run: &mut ChunkRun, visit_index: usize) -> Result<()> {
         let model = self.model;
         let config = &model.config;
-        let device = &self.device;
-        let timing = &mut self.timing;
         let chunk = run.chunk;
         let visit = model
             .schedule
             .visits()
             .get(visit_index)
             .context("invalid visit")?;
+        let stage_index = self.stage_of(visit.layer)?;
+        let carry = &mut run.carry;
+        carry.move_to(stage_index)?;
+        let stage = self
+            .stages
+            .get_mut(stage_index)
+            .context("missing CUDA stage")?;
+        let device = &stage.device;
+        let timing = &mut self.timing;
         let layer = model
             .layers
             .get(visit.layer)
             .context("invalid physical layer")?;
-        let weights = self
+        let weights = stage
             .layers
             .get(visit.layer)
+            .and_then(Option::as_ref)
             .context("missing CUDA weights")?;
-        let slot = self
+        let slot = stage
             .slots
             .get_mut(visit.slot)
+            .and_then(Option::as_mut)
             .context("invalid cache slot")?;
         let top = layer.experts_used;
         let routes = top * chunk.batch as usize;
@@ -2134,7 +2274,7 @@ impl<'a> CudaState<'a> {
             .map(|buffers| buffers.output())
             .transpose()?;
         let second_wait = Instant::now();
-        let second_output = self
+        let second_output = stage
             .expert_cache
             .as_ref()
             .map(ExpertCache::second_output)
@@ -2147,7 +2287,7 @@ impl<'a> CudaState<'a> {
             .get(..routes)
             .context("expert weight buffer")?;
         let destination = buffers.output.as_mut_slice()?;
-        self.expert_work.merge(
+        stage.expert_work.merge(
             config.width,
             top,
             scales,
@@ -2192,33 +2332,44 @@ impl<'a> CudaState<'a> {
         if let Some((_, rows)) = &mut self.pending {
             rows.push((visit.slot, 3, device.copy(&buffers.device_output)?));
         }
-        run.cur = Arc::new(device.pointwise(&run.cur, &mlp_out, false)?);
+        carry.cur = Arc::new(device.pointwise(&carry.cur, &mlp_out, false)?);
         handoff.events.dense_end = timing.event(device)?;
         if timing.enabled {
             timing.pending.push(handoff.events);
         }
         if let Some(trace) = &mut run.trace {
-            let rows = device.stream.clone_dtoh(&*run.cur)?;
+            let rows = device.stream.clone_dtoh(&*carry.cur)?;
             for (dest, row) in trace.iter_mut().zip(rows.chunks_exact(config.width)) {
                 dest.push(row.to_vec());
             }
         }
-        timing.sample(device)
+        timing.sample(device, &mut stage.lowest_free)
     }
 
     /// The output mix and logits of a chunk whose visits have all run.
-    fn finish_chunk(&mut self, run: ChunkRun, output: &mut Output) -> Result<()> {
+    fn finish_chunk(&mut self, mut run: ChunkRun, output: &mut Output) -> Result<()> {
         let model = self.model;
         let config = &model.config;
-        let device = &self.device;
+        let last = model
+            .schedule
+            .visits()
+            .last()
+            .context("missing final visit")?;
+        let stage_index = self.stage_of(last.layer)?;
+        run.carry.move_to(stage_index)?;
+        let stage = self
+            .stages
+            .get_mut(stage_index)
+            .context("missing CUDA stage")?;
+        let device = &stage.device;
         let timing = &mut self.timing;
         let ChunkRun {
             chunk,
             rows,
             buffer_set,
-            cur,
-            blocks,
-            stack,
+            carry: Carry {
+                cur, blocks, stack, ..
+            },
             trace,
             recorded,
             taps,
@@ -2229,7 +2380,7 @@ impl<'a> CudaState<'a> {
         let width = config.width as u32;
         let batch = chunk.batch as usize;
         let len = config.width * batch;
-        if let Some(slot) = self.expert_buffers.get_mut(buffer_set) {
+        if let Some(slot) = stage.expert_buffers.get_mut(buffer_set) {
             *slot = Some(buffers);
         }
         if let (Some(dest), Some(rows)) = (&mut self.recorded_routes, recorded) {
@@ -2294,7 +2445,7 @@ impl<'a> CudaState<'a> {
                 let end = timing.event(device)?;
                 timing.dense += Timing::seconds(&start, &end)?;
             }
-            timing.sample(device)?;
+            timing.sample(device, &mut stage.lowest_free)?;
         }
         self.features = features.map(|features| (features, batch));
         timing.resolve()
@@ -2308,13 +2459,15 @@ impl<'a> CudaState<'a> {
         use std::io::Write;
 
         let mut output = std::io::stdout().lock();
+        let incremental_vram: usize = self
+            .stages
+            .iter()
+            .map(|stage| stage.initial_free.saturating_sub(stage.lowest_free))
+            .sum();
         writeln!(
             output,
             "peak incremental VRAM (sampled): {:.1} MiB",
-            self.timing
-                .initial_free
-                .saturating_sub(self.timing.lowest_free) as f64
-                / (1024.0 * 1024.0)
+            incremental_vram as f64 / (1024.0 * 1024.0)
         )?;
         writeln!(output, "{phase} profile ({} tokens):", self.timing.tokens)?;
         let phases = &self.timing.expert_phases;
@@ -2353,7 +2506,11 @@ impl<'a> CudaState<'a> {
         writeln!(output, "dense GPU: {:.3} s", self.timing.dense)?;
         writeln!(output, "attention GPU: {:.3} s", self.timing.attention)?;
         writeln!(output, "expert wall: {:.3} s", self.timing.expert)?;
-        if let Some(cache) = &self.expert_cache {
+        for cache in self
+            .stages
+            .iter()
+            .filter_map(|stage| stage.expert_cache.as_ref())
+        {
             let stats = &cache.stats;
             writeln!(
                 output,
@@ -2388,13 +2545,15 @@ impl<'a> CudaState<'a> {
 
     pub fn report_phase(&mut self, phase: &str) -> Result<()> {
         self.write_report(phase)?;
-        if let Some(cache) = &mut self.expert_cache {
+        for cache in self
+            .stages
+            .iter_mut()
+            .filter_map(|stage| stage.expert_cache.as_mut())
+        {
             cache.stats = Default::default();
         }
         self.timing = Timing {
             enabled: self.timing.enabled,
-            initial_free: self.timing.initial_free,
-            lowest_free: self.timing.lowest_free,
             ..Timing::default()
         };
         Ok(())
