@@ -61,3 +61,68 @@ fn reset_with_a_warm_expert_cache() -> Result<()> {
     assert!(state.decode(13225)?.iter().all(|logit| logit.is_finite()));
     Ok(())
 }
+
+#[test]
+#[ignore = "requires the Inkling 2 Mini GGUF and a CUDA device"]
+fn rewind_restores_byte_identical_logits() -> Result<()> {
+    let path = std::env::var_os("BUCLE_TEST_MODEL").context("set BUCLE_TEST_MODEL to the GGUF")?;
+    let model = Model::load(path)?;
+    // Past the sliding ring (window + 63 rows, window 1,024 in the spec), so the tokens
+    // after the checkpoint overwrite ring rows that the rewound sequence still attends to.
+    let window = 1024;
+    let capacity = window + 200;
+    let mut state = CudaState::new(&model, capacity, false)?;
+    let has_drafter = if let Some(path) = std::env::var_os("BUCLE_TEST_DRAFT") {
+        state.attach_drafter(path.as_ref())?;
+        true
+    } else {
+        false
+    };
+    let tokens = |count: usize, seed: usize| -> Vec<usize> {
+        (0..count)
+            .map(|index| 100 + (index * 7919 + seed) % 50_000)
+            .collect()
+    };
+    let prompt = tokens(window + 76, 1);
+    let abandoned = tokens(80, 2);
+    let resumed = tokens(8, 3);
+    // Only the last row matters; whole-prompt logit rows would take gigabytes.
+    let prefill = |state: &mut CudaState<'_>, ids: &[usize]| -> Result<Vec<Vec<f32>>> {
+        let mut rows = Vec::new();
+        for chunk in ids.chunks(64) {
+            rows = state.prefill(chunk)?;
+        }
+        Ok(rows)
+    };
+
+    prefill(&mut state, &prompt)?;
+    let fresh = state.prefill(&resumed)?;
+    let fresh_drafts = has_drafter.then(|| state.draft(198, 3)).transpose()?;
+
+    state.reset()?;
+    assert!(state.checkpoint_position().is_none());
+    prefill(&mut state, &prompt)?;
+    state.checkpoint()?;
+    for _ in 0..2 {
+        prefill(&mut state, &abandoned)?;
+        state.verify(&[198, 47])?;
+        state.commit(1)?;
+        state.rewind()?;
+        assert_eq!(state.checkpoint_position(), Some(prompt.len()));
+        let rewound = state.prefill(&resumed)?;
+        for (index, (expected, actual)) in fresh.iter().zip(&rewound).enumerate() {
+            assert!(
+                expected
+                    .iter()
+                    .zip(actual)
+                    .all(|(left, right)| left.to_bits() == right.to_bits()),
+                "logits differ after rewind at resumed position {index}"
+            );
+        }
+        if let Some(drafts) = &fresh_drafts {
+            assert_eq!(drafts, &state.draft(198, 3)?);
+        }
+        state.rewind()?;
+    }
+    Ok(())
+}

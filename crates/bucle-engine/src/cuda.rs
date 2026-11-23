@@ -244,6 +244,20 @@ pub struct CudaState<'a> {
     drafter: Option<dspark::Dspark>,
     /// The last chunk's drafter taps (tap-major) and its row count.
     features: Option<(Vector, usize)>,
+    checkpoint: Option<Checkpoint>,
+}
+
+/// Host copies of the state that tokens after `position` overwrite. Full-length K/V
+/// caches keep every row below `position`; sliding rings and convolution histories do
+/// not. The buffers are allocated on the first checkpoint and reused.
+struct Checkpoint {
+    /// None after `reset`: the next sequence overwrites the full-length rows.
+    position: Option<usize>,
+    /// (slot, keys, values) for each slot whose ring is shorter than the context.
+    rings: Vec<(usize, PinnedHostSlice<f32>, PinnedHostSlice<f32>)>,
+    /// (slot, history index, history).
+    conv: Vec<(usize, usize, PinnedHostSlice<f32>)>,
+    drafter: Option<(usize, Vec<f32>)>,
 }
 
 impl Device {
@@ -967,6 +981,7 @@ impl<'a> CudaState<'a> {
             pending: None,
             drafter: None,
             features: None,
+            checkpoint: None,
         })
     }
 
@@ -985,7 +1000,7 @@ impl<'a> CudaState<'a> {
         self.pending = None;
         self.features = None;
         if let Some(cache) = &mut self.expert_cache {
-            cache.reset_sequence();
+            cache.restart_at(0);
         }
         if let Some(drafter) = &mut self.drafter {
             drafter.context = 0;
@@ -993,6 +1008,102 @@ impl<'a> CudaState<'a> {
         if let Some(routes) = &mut self.recorded_routes {
             routes.clear();
         }
+        if let Some(checkpoint) = &mut self.checkpoint {
+            checkpoint.position = None;
+        }
+        Ok(())
+    }
+
+    /// Saves the state at the current position for `rewind`, replacing any earlier
+    /// checkpoint.
+    pub fn checkpoint(&mut self) -> Result<()> {
+        ensure!(self.pending.is_none(), "checkpoint while verifying");
+        if self.checkpoint.is_none() {
+            let mut rings = Vec::new();
+            let mut conv = Vec::new();
+            for (index, slot) in self.slots.iter().enumerate() {
+                if slot.capacity < self.capacity {
+                    rings.push((
+                        index,
+                        self.device.pinned(slot.keys.len())?,
+                        self.device.pinned(slot.values.len())?,
+                    ));
+                }
+                for (history_index, history) in slot.conv.iter().enumerate() {
+                    if !history.is_empty() {
+                        conv.push((index, history_index, self.device.pinned(history.len())?));
+                    }
+                }
+            }
+            self.checkpoint = Some(Checkpoint {
+                position: None,
+                rings,
+                conv,
+                drafter: None,
+            });
+        }
+        let checkpoint = self.checkpoint.as_mut().context("checkpoint buffers")?;
+        let stream = &self.device.stream;
+        for (index, keys, values) in &mut checkpoint.rings {
+            let slot = self.slots.get(*index).context("checkpoint slot")?;
+            stream.memcpy_dtoh(&slot.keys, keys)?;
+            stream.memcpy_dtoh(&slot.values, values)?;
+        }
+        for (index, history_index, saved) in &mut checkpoint.conv {
+            let history = self
+                .slots
+                .get(*index)
+                .and_then(|slot| slot.conv.get(*history_index))
+                .context("checkpoint convolution history")?;
+            stream.memcpy_dtoh(history, saved)?;
+        }
+        checkpoint.drafter = self.drafter.as_ref().map(dspark::Dspark::saved);
+        checkpoint.position = Some(self.position);
+        Ok(())
+    }
+
+    /// The position `rewind` returns to, if a checkpoint is valid.
+    pub fn checkpoint_position(&self) -> Option<usize> {
+        self.checkpoint
+            .as_ref()
+            .and_then(|checkpoint| checkpoint.position)
+    }
+
+    /// Returns to the last checkpoint without reloading weights or evicting cached
+    /// experts. The checkpoint stays valid, so the sequence can return to it again.
+    pub fn rewind(&mut self) -> Result<()> {
+        let checkpoint = self
+            .checkpoint
+            .as_ref()
+            .context("rewind without a checkpoint")?;
+        let position = checkpoint.position.context("checkpoint cleared by reset")?;
+        ensure!(
+            self.recorded_routes.is_none(),
+            "rewind while recording routes"
+        );
+        let stream = &self.device.stream;
+        for (index, keys, values) in &checkpoint.rings {
+            let slot = self.slots.get_mut(*index).context("checkpoint slot")?;
+            stream.memcpy_htod(keys, &mut slot.keys)?;
+            stream.memcpy_htod(values, &mut slot.values)?;
+        }
+        for (index, history_index, saved) in &checkpoint.conv {
+            let history = self
+                .slots
+                .get_mut(*index)
+                .and_then(|slot| slot.conv.get_mut(*history_index))
+                .context("checkpoint convolution history")?;
+            stream.memcpy_htod(saved, history)?;
+        }
+        if let (Some(drafter), Some(saved)) = (&mut self.drafter, &checkpoint.drafter) {
+            drafter.restore(saved);
+        }
+        if let Some(cache) = &mut self.expert_cache {
+            cache.restart_at(position);
+        }
+        self.position = position;
+        self.pending = None;
+        self.features = None;
         Ok(())
     }
 

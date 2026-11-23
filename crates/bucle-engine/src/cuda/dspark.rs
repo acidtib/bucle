@@ -300,6 +300,17 @@ impl Dspark {
         Ok(())
     }
 
+    /// The committed length and recurrent conditioning, for `CudaState::checkpoint`.
+    /// Context keys and values are positional, so rows below the length stay valid.
+    pub(super) fn saved(&self) -> (usize, Vec<f32>) {
+        (self.context, self.feature.clone())
+    }
+
+    pub(super) fn restore(&mut self, (context, feature): &(usize, Vec<f32>)) {
+        self.context = *context;
+        self.feature.clone_from(feature);
+    }
+
     /// Adds `rows` committed tokens at `position` from the target's taps (`features`,
     /// tap-major with `stride` rows per tap).
     pub fn extend(

@@ -232,9 +232,10 @@ pub(super) struct ExpertCache {
 }
 
 impl ExpertCache {
-    pub(super) fn reset_sequence(&mut self) {
-        // Positions restart at zero, but the warm experts and their counts survive.
-        self.policy.epoch = 0;
+    pub(super) fn restart_at(&mut self, position: usize) {
+        // The sequence continues from an earlier position, but the warm experts and
+        // their counts survive.
+        self.policy.epoch = position / AGE_INTERVAL;
     }
 
     /// `budgets_mib` is the slot budget on the engine's device and, when nonzero, on the

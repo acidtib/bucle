@@ -14,6 +14,9 @@ pub(crate) struct Prepared<'a> {
     sampler: Sampler,
     max_tokens: usize,
     stream: TextStream<'a>,
+    // API clients re-render the conversation and may drop earlier reasoning; terminal
+    // turns always extend the cache, so they skip the checkpoint copy (about 55 ms).
+    checkpoint: bool,
 }
 
 impl Prepared<'_> {
@@ -62,6 +65,10 @@ pub(crate) struct Session<'model> {
     // If logits is None, an earlier generation failed and the cache cannot be reused.
     cached: Vec<usize>,
     logits: Option<Vec<f32>>,
+    // The last prompt's final logits, at the engine checkpoint taken after its prefill.
+    // Clients that drop earlier reasoning diverge inside the previous reply, so the
+    // next prompt rewinds here instead of re-prefilling the whole conversation.
+    prompt_logits: Option<Vec<f32>>,
 }
 
 impl<'model> Session<'model> {
@@ -80,6 +87,7 @@ impl<'model> Session<'model> {
             use_draft,
             cached: Vec::new(),
             logits: None,
+            prompt_logits: None,
         }
     }
 
@@ -92,7 +100,7 @@ impl<'model> Session<'model> {
     ) -> Result<Prepared<'a>> {
         let rendered = self.template.render(messages, tools, effort)?;
         let ids = self.tokenizer.encode(&rendered, true)?;
-        self.prepare_ids(ids, options)
+        self.prepare_ids(ids, options, true)
     }
 
     pub fn prepare_terminal_turn<'a>(
@@ -104,7 +112,9 @@ impl<'model> Session<'model> {
     ) -> Result<Prepared<'a>> {
         let user = json!([{"role": "user", "content": text}]);
         if self.cached.is_empty() {
-            return self.prepare(&user, None, Some(effort), options);
+            let rendered = self.template.render(&user, None, Some(effort))?;
+            let ids = self.tokenizer.encode(&rendered, true)?;
+            return self.prepare_ids(ids, options, false);
         }
         let effort_message = self.template.render(&json!([]), None, Some(effort))?;
         let rendered = self.template.render(&user, None, Some(effort))?;
@@ -122,10 +132,15 @@ impl<'model> Session<'model> {
             ids.push(self.tokenizer.end_of_turn());
         }
         ids.extend(self.tokenizer.encode(suffix, true)?);
-        self.prepare_ids(ids, options)
+        self.prepare_ids(ids, options, false)
     }
 
-    fn prepare_ids<'a>(&self, ids: Vec<usize>, options: &'a Options) -> Result<Prepared<'a>> {
+    fn prepare_ids<'a>(
+        &self,
+        ids: Vec<usize>,
+        options: &'a Options,
+        checkpoint: bool,
+    ) -> Result<Prepared<'a>> {
         ensure!(options.max_tokens > 0, "max_tokens must be positive");
         ensure!(
             !ids.is_empty() && ids.len() < self.capacity,
@@ -138,6 +153,7 @@ impl<'model> Session<'model> {
             ids,
             sampler: Sampler::new(options.sampling)?,
             stream: TextStream::new(&options.stops)?,
+            checkpoint,
         })
     }
 
@@ -169,17 +185,32 @@ impl<'model> Session<'model> {
             mut sampler,
             max_tokens,
             stream,
+            checkpoint,
         } = prepared;
         let prior = self.logits.take();
-        let reuse = prior.is_some() && ids.starts_with(&self.cached);
-        let prefix = if reuse {
-            self.cached.len()
-        } else {
-            self.state.reset()?;
-            0
+        let saved = self.prompt_logits.take();
+        let common = ids
+            .iter()
+            .zip(&self.cached)
+            .take_while(|(left, right)| left == right)
+            .count();
+        // Extend the cached sequence when the prompt continues it, else return to the
+        // last prompt's checkpoint when the prompt diverges only after it.
+        let (prefix, known) = match (prior, saved, self.state.checkpoint_position()) {
+            (Some(prior), _, _) if common == self.cached.len() => {
+                (common, (ids.len() == common).then_some(prior))
+            }
+            (_, Some(saved), Some(position)) if common >= position => {
+                self.state.rewind()?;
+                (position, (ids.len() == position).then_some(saved))
+            }
+            _ => {
+                self.state.reset()?;
+                (0, None)
+            }
         };
-        let mut logits = if reuse && ids.len() == prefix {
-            prior.context("missing prefix logits")?
+        let mut logits = if let Some(logits) = known {
+            logits
         } else {
             // Bound host memory: the engine returns an entire logit row for every
             // prefill token, while generation only needs the final row.
@@ -193,6 +224,12 @@ impl<'model> Session<'model> {
             }
             last.context("missing prefill logits")?
         };
+        if checkpoint && self.state.checkpoint_position() != Some(ids.len()) {
+            self.state.checkpoint()?;
+        }
+        // Only logits that match the engine checkpoint may stand in for a rewound prefill.
+        let prompt_logits =
+            (self.state.checkpoint_position() == Some(ids.len())).then(|| logits.clone());
         self.cached = ids;
 
         let end = self.tokenizer.end_of_turn();
@@ -253,6 +290,7 @@ impl<'model> Session<'model> {
         output.flush(Channel::Reasoning, &mut emit)?;
         output.flush(Channel::Answer, &mut emit)?;
         self.logits = Some(logits);
+        self.prompt_logits = prompt_logits;
         Ok(Completion {
             answer: output.answer_text,
             reasoning: output.reasoning_text,
@@ -403,6 +441,92 @@ mod tests {
             assert!(relative_l2 < 1e-4, "cached and fresh logits differ");
             session.logits = Some(logits);
             messages.push(completion.message());
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires the Inkling 2 Mini GGUF and a CUDA device"]
+    fn dropped_reasoning_rewinds_to_the_prompt() -> Result<()> {
+        let path = std::env::var_os("BUCLE_TEST_MODEL").context("set BUCLE_TEST_MODEL")?;
+        let model = Model::load(&path)?;
+        let tokenizer = Tokenizer::load(&path)?;
+        let template = ChatTemplate::new(tokenizer.chat_template())?;
+        // Longer than the sliding ring, so checkpoints include the rings. The engine's
+        // rewind test covers rows overwritten after the checkpoint.
+        let capacity = 2048;
+        let mut state = CudaState::with_expert_cache(&model, capacity, false, (2048, 0))?;
+        let draft = std::env::var_os("BUCLE_TEST_DRAFT");
+        if let Some(path) = &draft {
+            state.attach_drafter(path.as_ref())?;
+        }
+        let mut session = Session::new(state, tokenizer, template, capacity, draft.is_some());
+        let options = Options {
+            max_tokens: 160,
+            sampling: Sampling::default(),
+            stops: Vec::new(),
+        };
+        let effort = json!("high");
+        let mut messages = vec![json!({"role": "user", "content": "Name three primary colors."})];
+        for turn in 0..3 {
+            let prepared = session.prepare(&json!(messages), None, Some(&effort), &options)?;
+            let ids = prepared.ids.clone();
+            let mut input = 0;
+            let completion = session.generate_observed(
+                prepared,
+                || false,
+                |event| {
+                    if let GenerationEvent::Decoding { input: count, .. } = event {
+                        input = count;
+                    }
+                    Ok(())
+                },
+            )?;
+            eprintln!(
+                "turn {turn}: prefilled {input} of {} prompt tokens, generated {}",
+                ids.len(),
+                completion.generated
+            );
+            assert!(!completion.reasoning.is_empty(), "expected reasoning");
+            if turn > 0 {
+                assert!(input < ids.len() / 2, "the prompt was not reused");
+            }
+            let actual = session
+                .cached
+                .get(ids.len()..)
+                .context("generation IDs")?
+                .to_vec();
+            let resumed = session.logits.take().context("cached logits")?;
+            // Replay from scratch and leave the session as generation would have:
+            // checkpoint at the prompt, positioned after the reply.
+            session.state.reset()?;
+            let mut logits = Vec::new();
+            for chunk in ids.chunks(64) {
+                logits = session
+                    .state
+                    .prefill(chunk)?
+                    .pop()
+                    .context("prefill logits")?;
+            }
+            session.state.checkpoint()?;
+            session.prompt_logits = Some(logits.clone());
+            for &id in &actual {
+                assert_eq!(Sampler::argmax(&logits)?, id);
+                logits = session.state.decode(id)?;
+            }
+            let diff: f64 = logits
+                .iter()
+                .zip(&resumed)
+                .map(|(&left, &right)| (f64::from(left) - f64::from(right)).powi(2))
+                .sum();
+            let norm: f64 = logits.iter().map(|&value| f64::from(value).powi(2)).sum();
+            let relative_l2 = (diff / norm).sqrt();
+            eprintln!("cached vs fresh last logit row: relative L2 {relative_l2:.3e}");
+            assert!(relative_l2 < 1e-4, "cached and fresh logits differ");
+            session.logits = Some(logits);
+            // Like most clients, send the reply back without its reasoning.
+            messages.push(json!({"role": "assistant", "content": completion.answer}));
+            messages.push(json!({"role": "user", "content": "Now name one more."}));
         }
         Ok(())
     }
