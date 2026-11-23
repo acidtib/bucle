@@ -1439,6 +1439,32 @@ impl<'a> CudaState<'a> {
         })
     }
 
+    /// Starts a fresh sequence without reloading weights or evicting cached experts.
+    pub fn reset(&mut self) -> Result<()> {
+        // K/V rows are overwritten before use and attention cannot read past the new position.
+        // Convolution, in contrast, reads its short history even at the start of a sequence.
+        for slot in &mut self.slots {
+            for history in &mut slot.conv {
+                if !history.is_empty() {
+                    self.device.stream.memset_zeros(history)?;
+                }
+            }
+        }
+        self.position = 0;
+        self.pending = None;
+        self.features = None;
+        if let Some(cache) = &mut self.expert_cache {
+            cache.reset_sequence();
+        }
+        if let Some(drafter) = &mut self.drafter {
+            drafter.context = 0;
+        }
+        if let Some(routes) = &mut self.recorded_routes {
+            routes.clear();
+        }
+        Ok(())
+    }
+
     /// Runs `ids` (the next token, then draft tokens) without committing the short
     /// convolution histories, and returns one logit row per token. `commit` must follow.
     /// Keys and values for rejected tokens stay in the ring past the committed position,

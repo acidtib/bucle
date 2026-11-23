@@ -100,8 +100,7 @@ impl Policy {
         };
         let class_slots = self.class_slots.get(class).context("cache slot class")?;
         let epoch = position / AGE_INTERVAL;
-        if epoch != self.epoch {
-            let shift = epoch - self.epoch;
+        if let Some(shift) = epoch.checked_sub(self.epoch).filter(|&shift| shift != 0) {
             for count in self.frequency.iter_mut().flatten() {
                 *count = count.checked_shr(shift as u32).unwrap_or_default();
             }
@@ -232,6 +231,11 @@ pub(super) struct ExpertCache {
 }
 
 impl ExpertCache {
+    pub(super) fn reset_sequence(&mut self) {
+        // Positions restart at zero, but the warm experts and their counts survive.
+        self.policy.epoch = 0;
+    }
+
     /// `budgets_mib` is the slot budget on the engine's device and, when nonzero, on the
     /// second card (CUDA device 1).
     pub fn new(device: &Device, model: &Model, budgets_mib: (usize, usize)) -> Result<Self> {
