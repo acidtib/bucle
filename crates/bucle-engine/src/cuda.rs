@@ -1819,7 +1819,7 @@ impl<'a> CudaState<'a> {
                     buffers,
                     (&mlp, inputs),
                     work,
-                    config,
+                    (config, Some((model, layer))),
                     (visit.layer, position, top, chunk.tiled()),
                 )?,
                 _ => (Vec::new(), false),
@@ -2051,12 +2051,14 @@ impl<'a> CudaState<'a> {
             let stats = &cache.stats;
             writeln!(
                 output,
-                "expert cache: {:.2}% hits ({}/{}), {} uploads ({:.2} GiB)",
+                "expert cache: {:.2}% hits ({}/{}), {} uploads ({:.2} GiB), {} staged ({} routes)",
                 100.0 * stats.hits as f64 / stats.routes.max(1) as f64,
                 stats.hits,
                 stats.routes,
                 stats.uploads,
-                stats.upload_bytes as f64 / (1u64 << 30) as f64
+                stats.upload_bytes as f64 / (1u64 << 30) as f64,
+                stats.staged,
+                stats.staged_routes
             )?;
             if cache.has_second() {
                 writeln!(output, "second GPU hits: {}", stats.second_hits)?;

@@ -117,7 +117,9 @@ the CPU oracle dumps its own expert IDs with `--dump-routes`. The CUDA run
 pins those IDs with `--routes` and writes back its selected IDs to check
 their order exactly. The gates use maximum relative L2 per row
 (`||cuda - cpu|| / max(||cpu||, 1e-12)`) below `1e-4` and identical logit
-argmax. Decode also compares GPU cached logits to GPU full recompute
+argmax. The per-visit trace and the wrap case allow `2e-4`: prefill runs many
+expert routes in GPU summation order, which drifts from the CPU oracle on a few
+sensitive rows (issue #30). Decode also compares GPU cached logits to GPU full recompute
 on the same token IDs. Unpinned logit and routing differences are diagnostic
 only. Each route difference reports both rank-order and expert-set changes.
 

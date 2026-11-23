@@ -28,6 +28,14 @@ const STAGING_BUFFERS: usize = 2;
 /// one: more only churns the cache there (`tools/compare/simulate_cache.py` reproduces
 /// these counts exactly).
 const PREFILL_ADMISSIONS: usize = 32;
+/// Staging slots on the second card for one visit's missed experts in a prefill chunk.
+/// Experts with at least `STAGE_MIN_ROUTES` routes in the chunk run there instead of on
+/// the CPU. Staging every miss would copy 128 GiB on opencode's 8,451-token prompt. On
+/// its first 4,096 tokens, thresholds of 16 to 32 prefilled in 41.6-42.0 s against 44.3 s
+/// at 8 and 45.9 s without staging; lower thresholds spend more on copies than they save
+/// in CPU work (docs/milestone-6-report.md).
+const STAGED_SLOTS: usize = 32;
+const STAGE_MIN_ROUTES: usize = 24;
 type Key = (usize, usize);
 
 struct Resident {
@@ -62,6 +70,9 @@ pub(super) struct CacheStats {
     pub routes: usize,
     pub uploads: usize,
     pub upload_bytes: usize,
+    /// Missed experts staged to the second card for one visit, and their routes.
+    pub staged: usize,
+    pub staged_routes: usize,
 }
 
 impl Policy {
@@ -228,6 +239,13 @@ struct Second {
 pub(super) struct ExpertCache {
     policy: Policy,
     slots: Vec<Slot>,
+    /// Slot indices on the second card outside the policy, for prefill misses.
+    staged: Vec<usize>,
+    /// What each staging slot holds, `(physical layer, expert)`, and when it was last
+    /// used. Weights belong to the physical layer, so a later pass over the same layer
+    /// reuses a staged expert that is still held without copying it again.
+    staged_keys: Vec<Option<(Key, usize)>>,
+    stage_clock: usize,
     uploaders: Vec<Uploader>,
     second: Option<Second>,
     pub stats: CacheStats,
@@ -303,6 +321,7 @@ impl ExpertCache {
             .then(|| Device::new(1).context("could not open CUDA device 1 for the expert cache"))
             .transpose()?;
         let mut slots = Vec::new();
+        let mut staged = Vec::new();
         let mut format_slots = vec![Vec::new(); formats.len()];
         let mut uploaders = Vec::new();
         for (index, budget_mib) in [budgets_mib.0, budgets_mib.1].into_iter().enumerate() {
@@ -313,9 +332,15 @@ impl ExpertCache {
                     None => continue,
                 },
             };
-            let budget = budget_mib
+            let mut budget = budget_mib
                 .checked_mul(MIB)
                 .context("expert cache budget is too large")?;
+            let (largest_gate, largest_down) = formats
+                .iter()
+                .fold((0, 0), |(gate, down), &(g, d)| (gate.max(g), down.max(d)));
+            if index == 1 {
+                budget = budget.saturating_sub(STAGED_SLOTS * (largest_gate + largest_down));
+            }
             // Earlier devices already hold some experts, so a later device never gets
             // more slots of a format than the format has experts left.
             let mut counts = Vec::new();
@@ -360,9 +385,29 @@ impl ExpertCache {
                     });
                 }
             }
-            let (gate_bytes, down_bytes) = formats
-                .iter()
-                .fold((0, 0), |(gate, down), &(g, d)| (gate.max(g), down.max(d)));
+            let (gate_bytes, down_bytes) = (largest_gate, largest_down);
+            if index == 1 {
+                for _ in 0..STAGED_SLOTS {
+                    staged.push(slots.len());
+                    let matrix = |bytes| -> Result<Matrix> {
+                        Ok(Matrix {
+                            data: target
+                                .buffer(bytes)
+                                .context("could not allocate CUDA expert staging slots")?,
+                            kind: KIND_Q8_REPACKED,
+                            width: 0,
+                            rows: 0,
+                        })
+                    };
+                    slots.push(Slot {
+                        device: index,
+                        gate_up: matrix(gate_bytes)?,
+                        down: matrix(down_bytes)?,
+                        ready: None,
+                        released: None,
+                    });
+                }
+            }
             let staging = (0..STAGING_BUFFERS)
                 .map(|_| {
                     Ok(Staging {
@@ -423,6 +468,9 @@ impl ExpertCache {
         Ok(Self {
             policy: Policy::new(experts_per_layer, classes, class_slots),
             slots,
+            staged_keys: vec![None; staged.len()],
+            staged,
+            stage_clock: 0,
             uploaders,
             second,
             stats: CacheStats::default(),
@@ -438,7 +486,7 @@ impl ExpertCache {
         buffers: &mut HitBuffers,
         (input, host_input): (&Vector, &[f32]),
         work: &mut ExpertWork,
-        config: &Config,
+        (config, staging): (&Config, Option<(&Model, &Layer)>),
         visit: (usize, usize, usize, bool),
     ) -> Result<(Vec<Admission>, bool)> {
         let (layer, position, top, tiled) = visit;
@@ -450,6 +498,9 @@ impl ExpertCache {
             / top;
         let limit = if tokens > 1 { PREFILL_ADMISSIONS } else { 1 };
         let admissions = self.policy.plan(layer, position, &mut work.groups, limit)?;
+        if let (true, Some((model, weights))) = (tiled, staging) {
+            self.stage(model, (layer, weights), work)?;
+        }
         let mut hits = [0; 2];
         for group in &mut work.groups {
             if let Some(index) = group.cache_slot {
@@ -525,7 +576,92 @@ impl ExpertCache {
     }
 
     fn upload(&mut self, model: &Model, layer: &Layer, admission: Admission) -> Result<()> {
-        let expert = admission.key.1;
+        let bytes = self.copy_expert(model, layer, admission.slot, admission.key.1)?;
+        self.stats.uploads += 1;
+        self.stats.upload_bytes += bytes;
+        self.policy.install(admission)
+    }
+
+    /// Runs this visit's missed experts on the second card instead of the CPU: any
+    /// already staged for this physical layer, and the most-routed others with at least
+    /// `STAGE_MIN_ROUTES` routes, copied into the least recently used staging slots.
+    fn stage(
+        &mut self,
+        model: &Model,
+        (layer_index, layer): (usize, &Layer),
+        work: &mut ExpertWork,
+    ) -> Result<()> {
+        if self.staged.is_empty() {
+            return Ok(());
+        }
+        self.stage_clock += 1;
+        let clock = self.stage_clock;
+        let mut candidates = Vec::new();
+        for (index, group) in work.groups.iter_mut().enumerate() {
+            if group.cache_slot.is_some() {
+                continue;
+            }
+            let key = (layer_index, group.expert);
+            let found = self
+                .staged_keys
+                .iter()
+                .position(|entry| entry.is_some_and(|(held, _)| held == key));
+            if let Some(position) = found {
+                group.cache_slot = self.staged.get(position).copied();
+                if let Some(entry) = self.staged_keys.get_mut(position) {
+                    *entry = Some((key, clock));
+                }
+                self.stats.staged_routes += group.routes.len();
+            } else if group.routes.len() >= STAGE_MIN_ROUTES {
+                candidates.push(index);
+            }
+        }
+        // Stable, so equal counts keep group (expert) order and staging is deterministic.
+        candidates.sort_by_key(|&index| {
+            std::cmp::Reverse(work.groups.get(index).map_or(0, |group| group.routes.len()))
+        });
+        for index in candidates {
+            // Never evict a slot this visit already uses.
+            let Some(position) = (0..self.staged_keys.len())
+                .filter(|&position| {
+                    self.staged_keys
+                        .get(position)
+                        .is_some_and(|entry| entry.is_none_or(|(_, used)| used != clock))
+                })
+                .min_by_key(|&position| {
+                    self.staged_keys
+                        .get(position)
+                        .copied()
+                        .flatten()
+                        .map_or(0, |(_, used)| used)
+                })
+            else {
+                break;
+            };
+            let slot = *self.staged.get(position).context("staging slot")?;
+            let group = work.groups.get_mut(index).context("staged expert group")?;
+            let expert = group.expert;
+            let routes = group.routes.len();
+            group.cache_slot = Some(slot);
+            self.copy_expert(model, layer, slot, expert)?;
+            if let Some(entry) = self.staged_keys.get_mut(position) {
+                *entry = Some(((layer_index, expert), clock));
+            }
+            self.stats.staged += 1;
+            self.stats.staged_routes += routes;
+        }
+        Ok(())
+    }
+
+    /// Repacks one expert into pinned staging and copies it into `slot` on that slot's
+    /// upload stream; the slot's `ready` event orders the hits after it. Returns bytes.
+    fn copy_expert(
+        &mut self,
+        model: &Model,
+        layer: &Layer,
+        slot_index: usize,
+        expert: usize,
+    ) -> Result<usize> {
         let gate_up =
             layer
                 .gate_up
@@ -535,7 +671,7 @@ impl ExpertCache {
             .expert_bytes(model.expert_map(), expert, model.config.width)?;
         let slot = self
             .slots
-            .get_mut(admission.slot)
+            .get_mut(slot_index)
             .context("CUDA expert upload slot")?;
         let uploader = self
             .uploaders
@@ -602,12 +738,23 @@ impl ExpertCache {
             .as_slice()?
             .get(..down_len)
             .context("down staging size")?;
-        ensure!(
-            slot.gate_up.data.len() == gate_len && slot.down.data.len() == down_len,
-            "expert size does not match its cache slot class"
-        );
-        stream.memcpy_htod(gate_source, &mut slot.gate_up.data)?;
-        stream.memcpy_htod(down_source, &mut slot.down.data)?;
+        // Cache slots fit their class exactly; staging slots fit the largest format.
+        stream.memcpy_htod(
+            gate_source,
+            &mut slot
+                .gate_up
+                .data
+                .try_slice_mut(..gate_len)
+                .context("expert larger than its slot")?,
+        )?;
+        stream.memcpy_htod(
+            down_source,
+            &mut slot
+                .down
+                .data
+                .try_slice_mut(..down_len)
+                .context("expert larger than its slot")?,
+        )?;
         slot.ready = Some(stream.record_event(None)?);
         staging.uploaded = Some(stream.record_event(Some(CUevent_flags::CU_EVENT_BLOCKING_SYNC))?);
         slot.gate_up.kind = gate_kind;
@@ -616,9 +763,7 @@ impl ExpertCache {
         slot.gate_up.rows = (2 * layer.expert_width) as u32;
         slot.down.width = layer.expert_width as u32;
         slot.down.rows = model.config.width as u32;
-        self.stats.uploads += 1;
-        self.stats.upload_bytes += gate_len + down_len;
-        self.policy.install(admission)
+        Ok(gate_len + down_len)
     }
 }
 
@@ -1042,6 +1187,9 @@ mod tests {
                 ready: None,
                 released: None,
             }],
+            staged: Vec::new(),
+            staged_keys: Vec::new(),
+            stage_clock: 0,
             uploaders: Vec::new(),
             second: None,
             stats: CacheStats::default(),
@@ -1057,7 +1205,7 @@ mod tests {
             &mut hits,
             (&input, &inputs),
             &mut work,
-            &config,
+            (&config, None),
             (0, 0, top, false),
         )?;
         assert!(mixed);

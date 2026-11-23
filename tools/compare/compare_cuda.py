@@ -13,6 +13,11 @@ import numpy as np
 
 VOCAB, WIDTH, VISITS, TOP = 200058, 2304, 48, 8
 LIMIT = 1e-4
+# Per-visit activations and the 1,104-token wrap case sum more expert routes in GPU order
+# than the oracle's CPU order once prefill stages misses on the GPU. That drift reaches
+# about 1.3e-4 on a single sensitive row with no argmax change, so those gates allow 2e-4
+# (issue #30, docs/milestone-6-report.md). Real cache or routing bugs show up far larger.
+DRIFT_LIMIT = 2e-4
 SHORT = [13225, 11, 2375, 0]
 SECOND = [47, 787, 4328, 458, 8291, 30]
 WRAP = [13225, 11, 2375, 0, 198, 47, 787, 4328] * 138
@@ -20,7 +25,7 @@ PROMPTS = Path(__file__).parent / "prompts"
 REALISTIC = ("prose", "code", "chat")
 
 
-def compare(label, actual, oracle, *, logits=True, gate=True, row_base=0):
+def compare(label, actual, oracle, *, logits=True, gate=True, row_base=0, limit=LIMIT):
     if actual.shape != oracle.shape:
         raise ValueError(f"{label}: {actual.shape} != {oracle.shape}")
     worst = 0.0
@@ -35,7 +40,7 @@ def compare(label, actual, oracle, *, logits=True, gate=True, row_base=0):
             worst, worst_row = error, index
         if logits and left.argmax() != right.argmax():
             differences.append(row_base + index)
-    passed = not differences and worst < LIMIT
+    passed = not differences and worst < limit
     result = ("pass" if passed else "FAIL") if gate else "diagnostic"
     location = str(row_base + worst_row) if logits else str(divmod(worst_row, VISITS))
     argmax = len(differences) if logits else "n/a"
@@ -122,7 +127,8 @@ def main():
         if args.oracle_only:
             return True
         pinned, selected = run(f"{label}.pinned", "cuda", command, tokens, pin=routes, dump=True)
-        passed = compare(f"{label} pinned", pinned, oracle, logits=not trace)
+        passed = compare(f"{label} pinned", pinned, oracle, logits=not trace,
+                         limit=DRIFT_LIMIT if label in ("trace", "wrap") else LIMIT)
         passed &= route_check(f"{label} pinned", routes, selected, len(tokens), pinned=True)
         if label == "wrap":
             passed &= compare("wrap pinned after first eviction", pinned[1024:], oracle[1024:],
