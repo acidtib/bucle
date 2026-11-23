@@ -75,6 +75,24 @@ These apply to everything you write: code, comments, docs, commit messages, PR d
   costs, and wait for the human to agree.
 - Supporting more models is a non-goal unless they are looped transformers.
 
+## Working with this project
+
+- **Tickets and state.** GitHub issues on `acidtib/bucle` are the ticket system, grouped by milestone.
+  File new work as an issue and close it when the change lands. The current milestone report in `docs/`
+  (for example `docs/milestone-4-report.md`) records what was measured and why; read it before starting.
+- **Decide technical next steps yourself.** Pick the next step toward the goal in `README.md` and proceed.
+  Ask the human only about pushing, quality trade-offs (for example a lower dense precision), dependencies,
+  downloads, system settings and hardware.
+- **Keep updates short.** Report new results, failures or questions in a line or two. No recap after every step.
+- **Do not idle on slow checks.** The FP32 CPU oracle is slow (about a second per token). Prefer byte-identity
+  checks (`cmp` against the previous build's dumps) when a change should not alter numerics, reuse saved oracle
+  dumps (`compare_cuda.py --reuse-cpu`), and run the short cases by default. Run long cases (wrap, prose, code)
+  for risky numerics changes or at milestone ends, in the background, and keep working meanwhile.
+- **Benchmark carefully.** `cargo test` does not rebuild the `bucle` binary, and `cargo build --release`
+  without `--features cuda` replaces it with a CPU-only build: benchmark after
+  `RUSTFLAGS="-C target-cpu=native" cargo build --release --features cuda`. Compare builds back to back,
+  unprofiled (`bench --profile` slows runs). Do not share a GPU between a benchmark and a gate run.
+
 ## Verification before you report done
 
 Run these, and report the actual output if anything fails:
