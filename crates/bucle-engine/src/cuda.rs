@@ -245,6 +245,7 @@ struct ExpertTiming {
     idle: f64,
     gpu_hits: f64,
     hit_wait: f64,
+    second_hit_wait: f64,
 }
 
 /// One visit's GPU timestamps, resolved after the forward pass: reading an event's
@@ -2132,13 +2133,14 @@ impl<'a> CudaState<'a> {
             .filter(|_| handoff.hits)
             .map(|buffers| buffers.output())
             .transpose()?;
-        let merge_begin = Instant::now();
+        let second_wait = Instant::now();
         let second_output = self
             .expert_cache
             .as_ref()
             .map(ExpertCache::second_output)
             .transpose()?
             .flatten();
+        let merge_begin = Instant::now();
         let scales = buffers
             .weights
             .as_slice()?
@@ -2156,7 +2158,9 @@ impl<'a> CudaState<'a> {
         if timing.enabled {
             timing.expert_phases.merge_workers +=
                 merge_end.duration_since(merge_begin).as_secs_f64();
-            timing.expert_phases.hit_wait += merge_begin.duration_since(hit_wait).as_secs_f64();
+            timing.expert_phases.hit_wait += second_wait.duration_since(hit_wait).as_secs_f64();
+            timing.expert_phases.second_hit_wait +=
+                merge_begin.duration_since(second_wait).as_secs_f64();
             timing.expert += merge_end.duration_since(handoff.expert_begin).as_secs_f64();
         }
         if let Some(recorded) = &mut run.recorded {
@@ -2370,6 +2374,13 @@ impl<'a> CudaState<'a> {
                 "GPU expert hit window: {:.3} s, host wait: {:.3} s",
                 phases.gpu_hits, phases.hit_wait
             )?;
+            if cache.has_second() {
+                writeln!(
+                    output,
+                    "second GPU host wait: {:.3} s",
+                    phases.second_hit_wait
+                )?;
+            }
         }
         writeln!(output, "transfers: {:.3} s", self.timing.transfers)?;
         Ok(())

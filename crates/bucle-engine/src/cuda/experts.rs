@@ -1,6 +1,6 @@
 use std::{ops::Range, time::Instant};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use rayon::prelude::*;
 
 use crate::{forward::situ_value, model::Config, tensor::ExpertRows};
@@ -8,6 +8,9 @@ use crate::{forward::situ_value, model::Config, tensor::ExpertRows};
 use super::ExpertTiming;
 
 const ROW_BLOCK: usize = 32;
+/// Decode and other tiny visits merge serially: rayon's dispatch costs more than
+/// the merge when the visit holds only a row or two.
+const MERGE_PARALLEL_MIN_TOKENS: usize = 4;
 
 pub(super) struct ExpertWeights<'a> {
     pub gate_up: ExpertRows<'a>,
@@ -227,38 +230,75 @@ impl ExpertWork {
         gpu_outputs: [Option<&[f32]>; 2],
         output: &mut [f32],
     ) -> Result<()> {
-        let stride = width.next_multiple_of(ROW_BLOCK);
-        for (token, (dest, (ranks, scales))) in output
-            .chunks_exact_mut(width)
-            .zip(self.ranks.chunks_exact(top).zip(scales.chunks_exact(top)))
+        // `output` has room for every route row, but only `top` routes per token
+        // are merged; the token count is the shortest of the three inputs.
+        let tokens = (output.len() / width)
+            .min(self.ranks.len() / top)
+            .min(scales.len() / top);
+        if tokens < MERGE_PARALLEL_MIN_TOKENS {
+            for (token, (dest, (ranks, scales))) in output
+                .chunks_exact_mut(width)
+                .zip(self.ranks.chunks_exact(top).zip(scales.chunks_exact(top)))
+                .enumerate()
+            {
+                self.merge_token(token, top, ranks, scales, gpu_outputs, dest)?;
+            }
+            return Ok(());
+        }
+        // Each task owns whole output rows, so a token zeroes and accumulates its
+        // routes in the same order as the serial loop. Rows are independent, so
+        // the split cannot reorder any FP32 additions.
+        output
+            .par_chunks_mut(width)
             .enumerate()
-        {
-            dest.fill(0.0);
-            // Route rank controls the FP32 accumulation order across both devices.
-            for (rank, (&source, &scale)) in ranks.iter().zip(scales).enumerate() {
-                match source {
-                    RouteOutput::Cpu(group, lane) => {
-                        let lanes = self.lanes;
-                        let start = group * stride * lanes;
-                        let values = self
-                            .cpu_output
-                            .get(start..start + width * lanes)
-                            .context("expert output")?;
-                        for (dest, value) in dest.iter_mut().zip(values.chunks_exact(lanes)) {
-                            *dest += value.get(lane).context("expert output lane")? * scale;
-                        }
+            .zip(self.ranks.par_chunks(top))
+            .zip(scales.par_chunks(top))
+            .try_for_each(|(((token, dest), ranks), scales)| {
+                self.merge_token(token, top, ranks, scales, gpu_outputs, dest)
+            })
+    }
+
+    fn merge_token(
+        &self,
+        token: usize,
+        top: usize,
+        ranks: &[RouteOutput],
+        scales: &[f32],
+        gpu_outputs: [Option<&[f32]>; 2],
+        dest: &mut [f32],
+    ) -> Result<()> {
+        let width = dest.len();
+        let stride = width.next_multiple_of(ROW_BLOCK);
+        dest.fill(0.0);
+        // Route rank controls the FP32 accumulation order across both devices.
+        for (rank, (&source, &scale)) in ranks.iter().zip(scales).enumerate() {
+            match source {
+                RouteOutput::Cpu(group, lane) => {
+                    let lanes = self.lanes;
+                    ensure!(lane < lanes, "expert output lane {lane} outside {lanes}");
+                    let start = group * stride * lanes;
+                    let values = self
+                        .cpu_output
+                        .get(start..start + width * lanes)
+                        .context("expert output")?;
+                    // `lanes` values per element, element-major. The checked range
+                    // and lane bound make this read exactly one value per element.
+                    for (dest, value) in
+                        dest.iter_mut().zip(values.iter().skip(lane).step_by(lanes))
+                    {
+                        *dest += value * scale;
                     }
-                    RouteOutput::Gpu(device) => {
-                        let start = (token * top + rank) * width;
-                        let values = gpu_outputs
-                            .get(device)
-                            .copied()
-                            .flatten()
-                            .and_then(|values| values.get(start..start + width))
-                            .context("GPU expert output")?;
-                        for (dest, value) in dest.iter_mut().zip(values) {
-                            *dest += value * scale;
-                        }
+                }
+                RouteOutput::Gpu(device) => {
+                    let start = (token * top + rank) * width;
+                    let values = gpu_outputs
+                        .get(device)
+                        .copied()
+                        .flatten()
+                        .and_then(|values| values.get(start..start + width))
+                        .context("GPU expert output")?;
+                    for (dest, value) in dest.iter_mut().zip(values) {
+                        *dest += value * scale;
                     }
                 }
             }
@@ -286,6 +326,113 @@ mod tests {
             })
             .collect::<Result<Vec<_>>>()?;
         assert_eq!(groups, [(1, vec![3, 4]), (3, vec![1, 2]), (5, vec![0, 5])]);
+        Ok(())
+    }
+
+    fn serial_reference(
+        work: &ExpertWork,
+        width: usize,
+        top: usize,
+        scales: &[f32],
+        gpu_outputs: [Option<&[f32]>; 2],
+        tokens: usize,
+    ) -> Vec<f32> {
+        let stride = width.next_multiple_of(ROW_BLOCK);
+        let mut output = vec![0.0; tokens * width];
+        for (token, dest) in output.chunks_exact_mut(width).enumerate() {
+            dest.fill(0.0);
+            let ranks = &work.ranks[token * top..(token + 1) * top];
+            let token_scales = &scales[token * top..(token + 1) * top];
+            for (rank, (&source, &scale)) in ranks.iter().zip(token_scales).enumerate() {
+                match source {
+                    RouteOutput::Cpu(group, lane) => {
+                        for (element, dest) in dest.iter_mut().enumerate() {
+                            let value = work.cpu_output
+                                [group * stride * work.lanes + element * work.lanes + lane];
+                            *dest += value * scale;
+                        }
+                    }
+                    RouteOutput::Gpu(device) => {
+                        let values = gpu_outputs[device].expect("test GPU output");
+                        let start = (token * top + rank) * width;
+                        for (dest, value) in dest.iter_mut().zip(&values[start..start + width]) {
+                            *dest += value * scale;
+                        }
+                    }
+                }
+            }
+        }
+        output
+    }
+
+    #[test]
+    fn merge_matches_serial_reference_bit_for_bit() -> Result<()> {
+        // `width` is not a multiple of `ROW_BLOCK`, so the padded lane layout is
+        // exercised. Every token mixes CPU and GPU routes in an unsorted order.
+        let width: usize = 37;
+        let top: usize = 4;
+        let lanes: usize = 3;
+        let batch: usize = 9;
+        let route_scales = [0.5, -1.25, 0.75, 2.0];
+        let mut ranks = Vec::new();
+        let mut scales = Vec::new();
+        for token in 0..batch {
+            ranks.extend(match token % 2 {
+                0 => [
+                    RouteOutput::Cpu(0, 0),
+                    RouteOutput::Gpu(0),
+                    RouteOutput::Cpu(1, 1),
+                    RouteOutput::Gpu(1),
+                ],
+                _ => [
+                    RouteOutput::Gpu(1),
+                    RouteOutput::Cpu(1, 2),
+                    RouteOutput::Cpu(0, 1),
+                    RouteOutput::Gpu(0),
+                ],
+            });
+            scales.extend(route_scales);
+        }
+        let cpu_output: Vec<f32> = (0..2 * width.next_multiple_of(ROW_BLOCK) * lanes)
+            .map(|index| (index % 31) as f32 - 15.0)
+            .collect();
+        let first_device: Vec<f32> = (0..batch * top * width)
+            .map(|index| (index % 17) as f32 * 0.5 - 3.0)
+            .collect();
+        let second_device: Vec<f32> = (0..batch * top * width)
+            .map(|index| ((index * 7) % 23) as f32 - 11.0)
+            .collect();
+        let work = ExpertWork {
+            ranks,
+            lanes,
+            cpu_output,
+            ..Default::default()
+        };
+        let gpu_outputs = [
+            Some(first_device.as_slice()),
+            Some(second_device.as_slice()),
+        ];
+        let expected = serial_reference(&work, width, top, &scales, gpu_outputs, batch);
+        for tokens in [
+            1,
+            MERGE_PARALLEL_MIN_TOKENS - 1,
+            MERGE_PARALLEL_MIN_TOKENS,
+            batch,
+        ] {
+            let mut output = vec![0.0; tokens * width];
+            work.merge(width, top, &scales, gpu_outputs, &mut output)?;
+            for (actual, expected) in output.iter().zip(&expected[..tokens * width]) {
+                assert_eq!(actual.to_bits(), expected.to_bits());
+            }
+        }
+        // The caller hands `merge` room for every route row, not just one row
+        // per token. Only the rows of the merged tokens may be written.
+        let mut padded = vec![f32::NAN; top * batch * width];
+        work.merge(width, top, &scales, gpu_outputs, &mut padded)?;
+        for (actual, expected) in padded[..batch * width].iter().zip(&expected) {
+            assert_eq!(actual.to_bits(), expected.to_bits());
+        }
+        assert!(padded[batch * width..].iter().all(|value| value.is_nan()));
         Ok(())
     }
 }
