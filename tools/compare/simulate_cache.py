@@ -16,7 +16,7 @@ from collections import defaultdict
 
 import numpy as np
 
-BATCH = 64
+BATCH = 256  # The engine's PREFILL_CHUNK (crates/bucle-engine/src/cuda.rs).
 AGE_INTERVAL = 128
 TOP = 8
 EXPERTS = 128
@@ -35,7 +35,12 @@ FORMATS = {
 
 
 class Policy:
-    """Mirror of `Policy` (plan and install), including its tie rules."""
+    """Mirror of `Policy` (plan and install), including its tie rules.
+
+    `recent` ages every AGE_INTERVAL positions and ranks decode visits, which drift
+    away from the prompt. `total` is never aged and ranks prefill visits: a prefill
+    chunk is a slice of the whole prompt, so earlier chunks predict the next one.
+    """
 
     def __init__(self, sizes, budget, admissions=1):
         self.admissions = admissions
@@ -56,35 +61,38 @@ class Policy:
         self.classes = [self.class_of.get(size) for size in sizes]
         self.resident = [None] * start  # (key, last_visit)
         self.lookup = {}
-        self.frequency = [[0] * EXPERTS for _ in sizes]
+        self.recent = [[0] * EXPERTS for _ in sizes]
+        self.total = [[0] * EXPERTS for _ in sizes]
         self.visit = 0
         self.epoch = 0
 
-    def plan(self, layer, position, groups):
+    def plan(self, layer, position, prefill, groups):
         """groups: (expert, routes) sorted by expert. Returns (hits, admissions)."""
         self.visit += 1
         cls = self.classes[layer]
         if cls is None:
             return 0, []
         epoch = position // AGE_INTERVAL
-        if epoch != self.epoch:
+        if epoch > self.epoch:
             shift = epoch - self.epoch
-            for row in self.frequency:
+            for row in self.recent:
                 for index, count in enumerate(row):
                     row[index] = count >> shift if shift < 64 else 0
             self.epoch = epoch
-        counts = self.frequency[layer]
+        recent = self.recent[layer]
+        total = self.total[layer]
         hits = 0
         candidates = []
         for expert, routes in groups:
-            counts[expert] += routes
+            recent[expert] += routes
+            total[expert] += routes
             slot = self.lookup.get((layer, expert))
             if slot is not None:
                 hits += routes
                 key, _ = self.resident[slot]
                 self.resident[slot] = (key, self.visit)
             else:
-                candidates.append((counts[expert], expert))
+                candidates.append((total[expert] if prefill else recent[expert], expert))
         # The engine keeps the first expert with the highest count; a stable sort on
         # descending count gives the same first choice.
         candidates.sort(key=lambda candidate: -candidate[0])
@@ -105,7 +113,7 @@ class Policy:
                 (rlayer, rexpert), last = self.resident[slot]
                 if last == self.visit:
                     continue
-                priority = (self.frequency[rlayer][rexpert], last)
+                priority = ((self.total if prefill else self.recent)[rlayer][rexpert], last)
                 if victim is None or priority < victim[0]:
                     victim = (priority, slot)
             if victim is not None and count > victim[0][0]:
@@ -138,7 +146,7 @@ def simulate(routes, prefill, sizes, budget, admissions, decode_admissions):
             for expert in routes[begin:end, visit].ravel():
                 counts[int(expert)] += 1
             groups = sorted(counts.items())
-            hits, admitted = policy.plan(layer, begin, groups)
+            hits, admitted = policy.plan(layer, begin, end - begin > 1, groups)
             phase[0] += hits
             phase[1] += (end - begin) * TOP
             for admission in admitted:

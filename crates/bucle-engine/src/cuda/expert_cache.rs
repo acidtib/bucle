@@ -58,7 +58,20 @@ struct Policy {
     class_slots: Vec<Vec<usize>>,
     resident: Vec<Option<Resident>>,
     lookup: HashMap<Key, usize>,
-    frequency: Vec<Vec<usize>>,
+    /// Routes per expert in the current aging window, halved every `AGE_INTERVAL`
+    /// positions. Decode drifts away from the prompt's experts, so decode visits rank
+    /// candidates and victims by this table.
+    recent: Vec<Vec<usize>>,
+    /// Routes per expert since the cache was built, never aged. A prefill chunk is a
+    /// slice of the whole prompt, so an expert hot in earlier chunks is likely hot in
+    /// the next one, and prefill ranks by this table instead. On the first 4,096 tokens
+    /// of opencode's request (caches 3,072 / 6,912 MiB, alternating builds) it cut
+    /// prefill from 24.78 / 24.85 s to 22.25 / 22.29 s, while decode went from
+    /// 18.94 / 18.86 to 18.45 / 18.47 tokens/s over 128 steps. At 2,048 prompt tokens
+    /// with 512 decode steps, prefill went from 13.28 / 13.28 s to 12.19 / 12.19 s and
+    /// decode from 26.16 / 26.07 s to 26.46 / 26.35 s: the decode cost is the one-time
+    /// move from the prompt's experts to the reply's, not a steady-state loss.
+    total: Vec<Vec<usize>>,
     visit: usize,
     epoch: usize,
 }
@@ -82,26 +95,32 @@ impl Policy {
         class_slots: Vec<Vec<usize>>,
     ) -> Self {
         let slots = class_slots.iter().map(Vec::len).sum();
+        let (recent, total) = experts_per_layer
+            .into_iter()
+            .map(|count| (vec![0; count], vec![0; count]))
+            .unzip();
         Self {
             classes,
             class_slots,
             resident: (0..slots).map(|_| None).collect(),
             lookup: HashMap::with_capacity(slots),
-            frequency: experts_per_layer
-                .into_iter()
-                .map(|count| vec![0; count])
-                .collect(),
+            recent,
+            total,
             visit: 0,
             epoch: 0,
         }
     }
 
     /// Marks this visit's hits and picks up to `limit` misses to upload, most frequent
-    /// first (earliest group on ties, as for a single admission).
+    /// first (earliest group on ties, as for a single admission). `prefill` ranks by
+    /// counts over the whole run instead of the aging window: a prefill chunk is a
+    /// slice of the whole prompt, so prompt-wide counts predict the next chunk, while
+    /// decode drifts away from the prompt and keeps the recent counts.
     fn plan(
         &mut self,
         layer: usize,
         position: usize,
+        prefill: bool,
         groups: &mut [Group],
         limit: usize,
     ) -> Result<Vec<Admission>> {
@@ -115,16 +134,23 @@ impl Policy {
         let class_slots = self.class_slots.get(class).context("cache slot class")?;
         let epoch = position / AGE_INTERVAL;
         if let Some(shift) = epoch.checked_sub(self.epoch).filter(|&shift| shift != 0) {
-            for count in self.frequency.iter_mut().flatten() {
+            for count in self.recent.iter_mut().flatten() {
                 *count = count.checked_shr(shift as u32).unwrap_or_default();
             }
             self.epoch = epoch;
         }
-        let counts = self.frequency.get_mut(layer).context("cache layer")?;
+        let recent_counts = self.recent.get_mut(layer).context("cache layer")?;
+        let total_counts = self.total.get_mut(layer).context("cache layer")?;
         let mut candidates = Vec::new();
         for group in groups {
-            let count = counts.get_mut(group.expert).context("cache expert")?;
-            *count += group.routes.len();
+            let routes = group.routes.len();
+            let recent = recent_counts
+                .get_mut(group.expert)
+                .context("cache expert")?;
+            *recent += routes;
+            let total = total_counts.get_mut(group.expert).context("cache expert")?;
+            *total += routes;
+            let count = if prefill { *total } else { *recent };
             let slot = self.lookup.get(&(layer, group.expert)).copied();
             group.cache_slot = slot;
             if let Some(slot) = slot {
@@ -134,7 +160,7 @@ impl Policy {
                     .context("cache residency")?
                     .last_visit = self.visit;
             } else {
-                candidates.push((*count, group.expert));
+                candidates.push((count, group.expert));
             }
         }
         // Stable, so equal counts keep group order.
@@ -163,8 +189,8 @@ impl Policy {
                 if resident.last_visit == self.visit || taken(slot) {
                     continue;
                 }
-                let frequency = self
-                    .frequency
+                let scores = if prefill { &self.total } else { &self.recent };
+                let frequency = scores
                     .get(resident.key.0)
                     .and_then(|row| row.get(resident.key.1))
                     .context("resident expert frequency")?;
@@ -497,7 +523,9 @@ impl ExpertCache {
             .sum::<usize>()
             / top;
         let limit = if tokens > 1 { PREFILL_ADMISSIONS } else { 1 };
-        let admissions = self.policy.plan(layer, position, &mut work.groups, limit)?;
+        let admissions = self
+            .policy
+            .plan(layer, position, tokens > 1, &mut work.groups, limit)?;
         if let (true, Some((model, weights))) = (tiled, staging) {
             self.stage(model, (layer, weights), work)?;
         }
@@ -1010,23 +1038,60 @@ mod tests {
             cache_device: 0,
         }];
         let admission = policy
-            .plan(0, 0, &mut group, 1)?
+            .plan(0, 0, false, &mut group, 1)?
             .pop()
             .context("initial admission")?;
         policy.install(admission)?;
-        assert!(policy.plan(0, 0, &mut group, 1)?.is_empty());
+        assert!(policy.plan(0, 0, false, &mut group, 1)?.is_empty());
         assert_eq!(group[0].cache_slot, Some(0));
-        assert!(policy.plan(1, 0, &mut group, 1)?.is_empty());
+        assert!(policy.plan(1, 0, false, &mut group, 1)?.is_empty());
         assert_eq!(group[0].cache_slot, None);
         group[0].routes = 0..3;
         let admission = policy
-            .plan(1, 1, &mut group, 1)?
+            .plan(1, 1, false, &mut group, 1)?
             .pop()
             .context("eviction")?;
         policy.install(admission)?;
         group[0].routes = 0..1;
-        assert!(policy.plan(0, 1, &mut group, 1)?.is_empty());
+        assert!(policy.plan(0, 1, false, &mut group, 1)?.is_empty());
         assert_eq!(group[0].cache_slot, None);
+        Ok(())
+    }
+
+    #[test]
+    fn prefill_keeps_prompt_experts_that_decode_would_evict() -> Result<()> {
+        let mut policy = Policy::new([2], vec![Some(0)], vec![vec![0]]);
+        let group = |expert, routes: Range<usize>| Group {
+            expert,
+            routes,
+            cache_slot: None,
+            cache_device: 0,
+        };
+        // Expert 0 is hot across the prompt, then six aging intervals clear its recent
+        // count while its total stays.
+        let mut groups = [group(0, 0..32)];
+        let admission = policy
+            .plan(0, 0, true, &mut groups, 1)?
+            .pop()
+            .context("initial admission")?;
+        policy.install(admission)?;
+        let mut aging = [];
+        policy.plan(0, 6 * AGE_INTERVAL, true, &mut aging, 1)?;
+        // A newcomer with fewer total routes cannot evict it in prefill.
+        let mut groups = [group(1, 0..2)];
+        assert!(
+            policy
+                .plan(0, 6 * AGE_INTERVAL, true, &mut groups, 1)?
+                .is_empty()
+        );
+        assert_eq!(groups[0].cache_slot, None);
+        // In decode the same newcomer beats the resident's aged recent count.
+        let admission = policy
+            .plan(0, 6 * AGE_INTERVAL, false, &mut groups, 1)?
+            .pop()
+            .context("decode eviction")?;
+        assert_eq!(admission.key, (0, 1));
+        assert_eq!(admission.slot, 0);
         Ok(())
     }
 
@@ -1040,7 +1105,7 @@ mod tests {
             cache_device: 0,
         };
         let mut groups = [group(0, 0..1), group(1, 1..4), group(2, 4..6)];
-        let admissions = policy.plan(0, 0, &mut groups, 2)?;
+        let admissions = policy.plan(0, 0, false, &mut groups, 2)?;
         let keys: Vec<_> = admissions.iter().map(|admission| admission.key).collect();
         assert_eq!(keys, [(0, 1), (0, 2)]);
         assert_eq!(admissions[0].slot, 0);
@@ -1056,7 +1121,7 @@ mod tests {
             group(3, 2..6),
             group(0, 6..8),
         ];
-        let admissions = policy.plan(0, 0, &mut groups, 4)?;
+        let admissions = policy.plan(0, 0, false, &mut groups, 4)?;
         let keys: Vec<_> = admissions
             .iter()
             .map(|admission| (admission.key, admission.slot))
@@ -1084,7 +1149,7 @@ mod tests {
         for (layer, expert, slot) in [(0, 0, 0), (1, 0, 2), (0, 1, 1)] {
             let mut groups = group(expert, 0..1);
             let admission = policy
-                .plan(layer, 0, &mut groups, 1)?
+                .plan(layer, 0, false, &mut groups, 1)?
                 .pop()
                 .context("fill")?;
             assert_eq!(admission.slot, slot);
@@ -1093,16 +1158,16 @@ mod tests {
         // Class 1 is full: a hotter layer 1 expert evicts slot 2, never a class 0 slot.
         let mut groups = group(1, 0..3);
         let admission = policy
-            .plan(1, 0, &mut groups, 1)?
+            .plan(1, 0, false, &mut groups, 1)?
             .pop()
             .context("eviction")?;
         assert_eq!(admission.slot, 2);
         policy.install(admission)?;
         let mut groups = group(0, 0..1);
-        policy.plan(0, 0, &mut groups, 1)?;
+        policy.plan(0, 0, false, &mut groups, 1)?;
         assert_eq!(groups[0].cache_slot, Some(0));
         let mut groups = group(0, 0..4);
-        assert!(policy.plan(2, 0, &mut groups, 1)?.is_empty());
+        assert!(policy.plan(2, 0, false, &mut groups, 1)?.is_empty());
         assert_eq!(groups[0].cache_slot, None);
         Ok(())
     }
