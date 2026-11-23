@@ -42,7 +42,9 @@ unsafe impl DeviceRepr for Projections {}
 /// decode used 24 blocks on 20 SMs and grew about 4 ms per token at 240 tokens.
 const ATTEND_SPLIT: u32 = 32;
 /// `tiled_queries` in the kernel: queries per prefill attention block.
-const TILED_QUERIES: u32 = 12;
+const TILED_QUERIES: u32 = 24;
+/// `tiled_relative` in the kernel: the relative-bias width the tiled kernel stages.
+const TILED_RELATIVE: u32 = 16;
 /// Chunks up to this many tokens (decode, speculative verification) split attention by
 /// key range instead of tiling queries: a 4-token chunk would give the tiled kernel only
 /// one block per KV head.
@@ -903,7 +905,11 @@ impl Device {
         let [q, relative, sinks, table, keys, values] = inputs;
         let [width, heads, kv_heads, rel_width, extent, capacity, window] = shape;
         let group = heads / kv_heads;
-        if batch > SPLIT_BATCH && width == THREADS && group <= TILED_QUERIES {
+        if batch > SPLIT_BATCH
+            && width == THREADS
+            && rel_width == TILED_RELATIVE
+            && group <= TILED_QUERIES
+        {
             // A prefill chunk: tile queries so each key and value row is read once per
             // block instead of once per (token, head).
             let tokens = TILED_QUERIES / group;
@@ -3003,11 +3009,17 @@ mod tests {
         let Some(device) = device()? else {
             return Ok(());
         };
-        // Narrow heads take the split kernel; 128-wide heads with several tokens take
-        // the tiled prefill kernel (two tiles of four tokens, the second partial).
+        // Narrow heads, a relative width other than 16 and chunks of up to `SPLIT_BATCH`
+        // tokens take the split kernel.
         check_attention(&device, (12, 6, 2, 9, 13, 39, 37), 3, 42)?;
         check_attention(&device, (128, 6, 2, 9, 13, 43, 37), 7, 42)?;
-        check_attention(&device, (128, 6, 2, 9, 13, 64, 64), 5, 3)
+        check_attention(&device, (128, 6, 2, 9, 13, 64, 64), 5, 3)?;
+        // The tiled prefill kernel: two blocks of eight tokens (the second partial) over
+        // a wrapped ring, one at the start of the sequence, and a GQA 3:1 window of
+        // several key tiles whose distances pass the bias extent.
+        check_attention(&device, (128, 6, 2, 16, 13, 43, 31), 13, 42)?;
+        check_attention(&device, (128, 6, 2, 16, 13, 64, 64), 11, 3)?;
+        check_attention(&device, (128, 24, 8, 16, 40, 140, 120), 21, 150)
     }
 
     fn check_attention(

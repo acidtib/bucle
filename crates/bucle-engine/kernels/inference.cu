@@ -759,110 +759,178 @@ extern "C" __global__ void attend(const float *q, const float *relative, const f
     if (threadIdx.x < width) state[threadIdx.x] = result;
 }
 
-// Prefill attention with queries tiled: one 128-thread block per (KV head, `tokens`
-// consecutive tokens) handles those tokens' query heads of that KV head (GQA), and
-// loads each 32-key tile of keys and values into shared memory once for all of them.
-// One block per (token, head) read every key and value row 64 x 3 times per chunk.
-// Each query keeps its own online softmax starting from the sink, as in `attend`, but
-// visits keys in position tiles shared by the block, so sums are ordered differently.
-// Requires width == blockDim.x == 128 and heads / kv_heads * tokens <= tiled_queries.
-constexpr uint tiled_queries = 12;
+// Prefill attention, flash style: one 128-thread block per (KV head, `tokens`
+// consecutive tokens) takes those tokens' query heads of that KV head (GQA), up to
+// `tiled_queries` rows, and walks the keys in 32-key tiles held in shared memory. Each
+// warp owns `warp_queries` query rows and gives each lane one key of the tile, so one
+// swizzled load of a key serves six queries and the queries are shared-memory
+// broadcasts. The previous kernel took 12 rows (4 tokens) per block, reloaded the whole
+// window for every four tokens and scored one (query, key) pair per thread from padded
+// rows; sliding visits ran at about 3% of FP32 peak (issue #38). The relative-bias rows
+// a tile pair needs are staged in shared memory too.
+// Each query keeps its own online softmax starting from the sink, as in `attend`, and
+// accumulates its dot products, butterfly reductions and value sums in the same order
+// as before; only the tile boundaries, which start at the block's lowest key, moved.
+// Requires width == blockDim.x == 128, rel_width == tiled_relative and
+// heads / kv_heads * tokens <= tiled_queries.
+constexpr uint tiled_queries = 24;
 constexpr uint tiled_keys = 32;
-constexpr uint tiled_stride = 129; // pads rows so a column read spreads over banks
-// The softmax step gives each key of a tile one lane of a warp.
+constexpr uint tiled_relative = 16;
+constexpr uint warp_queries = tiled_queries / 4;
+// Distances one (query block, key tile) pair spans: tokens - 1 + tiled_keys.
+constexpr uint tiled_distances = tiled_queries + tiled_keys - 1;
+// One key per lane, and a 128-wide head is one float4 per lane.
 static_assert(tiled_keys == warp, "one key per lane");
+
 extern "C" __global__ void attend_tiled(const float *q, const float *relative, const float *sinks,
                                         const float *table, const float *keys,
                                         const float *values, float *out, uint width, uint heads,
                                         uint kv_heads, uint rel_width, uint extent, uint capacity,
                                         uint window, uint position, uint batch, uint tokens) {
-    __shared__ float q_tile[tiled_queries * tiled_stride];
-    __shared__ float k_tile[tiled_keys * tiled_stride];
-    __shared__ float v_tile[tiled_keys * 128];
-    __shared__ float weights[tiled_queries * tiled_keys];
-    __shared__ float maximum[tiled_queries], sum[tiled_queries], carry[tiled_queries];
+    // Keys, then the same tile's values. Key rows are swizzled by float4 (column ^ row % 8)
+    // so the eight lanes of a quarter warp read eight different bank groups.
+    __shared__ float4 kv_tile[tiled_keys * 32];
+    __shared__ float4 q_tile[tiled_queries * 32];
+    __shared__ float4 r_tile[tiled_queries * (tiled_relative / 4)];
+    // Bias table rows by distance, swizzled by float4 (column ^ (row / 2) % 4): lanes read
+    // consecutive rows, and 16-float rows put every other row on the same banks.
+    __shared__ float4 t_tile[tiled_distances * (tiled_relative / 4)];
     const uint kv_head = blockIdx.x;
     const uint group = heads / kv_heads;
     const uint first = blockIdx.y * tokens;
-    const uint count = min(tokens, batch - first) * group;
+    const uint here = min(tokens, batch - first);
+    const uint count = here * group;
     const float scale = 1.0f / sqrtf(float(width));
+    const uint lane = threadIdx.x % warp;
+    const uint base_query = threadIdx.x / warp * warp_queries;
     // Query n of the block: token first + n / group, head kv_head * group + n % group.
 #define query_row(n) (size_t(first + (n) / group) * heads + kv_head * group + (n) % group)
-    for (uint n = 0; n < count; ++n)
-        q_tile[n * tiled_stride + threadIdx.x] = q[query_row(n) * width + threadIdx.x];
-    if (threadIdx.x < count) {
-        maximum[threadIdx.x] = 0.0f;
-        sum[threadIdx.x] = 1.0f;
+    const float4 *q4 = reinterpret_cast<const float4 *>(q);
+    const float4 *k4 = reinterpret_cast<const float4 *>(keys);
+    const float4 *v4 = reinterpret_cast<const float4 *>(values);
+    const float4 *table4 = reinterpret_cast<const float4 *>(table);
+    for (uint i = threadIdx.x; i < count * 32; i += blockDim.x)
+        q_tile[i] = q4[query_row(i / 32) * 32 + i % 32];
+    for (uint i = threadIdx.x; i < count * tiled_relative; i += blockDim.x)
+        reinterpret_cast<float *>(r_tile)[i] =
+            relative[query_row(i / tiled_relative) * rel_width + i % tiled_relative];
+    float maximum[warp_queries], sum[warp_queries], sink[warp_queries];
+    float4 result[warp_queries];
+    #pragma unroll
+    for (uint j = 0; j < warp_queries; ++j) {
+        const uint n = base_query + j;
+        maximum[j] = 0.0f;
+        sum[j] = 1.0f;
+        sink[j] = n < count ? sinks[query_row(n)] : 0.0f;
+        result[j] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     }
-    float result[tiled_queries] = {};
-    const uint last_pos = position + first + count / group - 1;
     const uint first_pos = position + first;
+    const uint last_pos = first_pos + here - 1;
     const uint lowest = first_pos + 1 - min(first_pos + 1, window);
-    __syncthreads();
     for (uint start = lowest; start <= last_pos; start += tiled_keys) {
         const uint keys_here = min(tiled_keys, last_pos + 1 - start);
-        for (uint k = 0; k < keys_here; ++k) {
-            const size_t kv = (size_t((start + k) % capacity) * kv_heads + kv_head) * width;
-            k_tile[k * tiled_stride + threadIdx.x] = keys[kv + threadIdx.x];
-            v_tile[k * 128 + threadIdx.x] = values[kv + threadIdx.x];
+        for (uint i = threadIdx.x; i < keys_here * 32; i += blockDim.x) {
+            const uint k = i / 32, c = i % 32;
+            const size_t kv = (size_t((start + k) % capacity) * kv_heads + kv_head) * 32;
+            kv_tile[k * 32 + (c ^ (k % 8))] = k4[kv + c];
+        }
+        // Row t holds distance first_pos + t - (start + tiled_keys - 1); rows outside
+        // [0, extent) only meet masked or zero-bias pairs.
+        const int base = int(first_pos) - int(start) - int(tiled_keys - 1);
+        for (uint i = threadIdx.x; i < (here + tiled_keys - 1) * 4; i += blockDim.x) {
+            const uint t = i / 4, c = i % 4;
+            const int distance = base + int(t);
+            t_tile[t * 4 + (c ^ (t / 2 % 4))] = distance >= 0 && uint(distance) < extent
+                                                    ? table4[size_t(distance) * 4 + c]
+                                                    : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         }
         __syncthreads();
-        for (uint pair = threadIdx.x; pair < count * tiled_keys; pair += blockDim.x) {
-            const uint n = pair / tiled_keys, k = pair % tiled_keys;
-            const uint pos = position + first + n / group;
-            const uint key = start + k;
-            float logit = -INFINITY;
-            if (k < keys_here && key <= pos && pos - key < min(pos + 1, window)) {
-                const uint distance = pos - key;
-                float dot = 0;
-                for (uint i = 0; i < width; ++i)
-                    dot += q_tile[n * tiled_stride + i] * k_tile[k * tiled_stride + i];
-                float bias = 0;
-                const size_t row = query_row(n);
-                if (distance < extent)
-                    for (uint i = 0; i < rel_width; ++i)
-                        bias += relative[row * rel_width + i] * table[size_t(distance) * rel_width + i];
-                logit = dot * scale + (bias - sinks[row]);
+        float dot[warp_queries] = {};
+        for (uint c = 0; c < 32; ++c) {
+            const float4 k = kv_tile[lane * 32 + (c ^ (lane % 8))];
+            #pragma unroll
+            for (uint j = 0; j < warp_queries; ++j) {
+                const float4 query = q_tile[(base_query + j) * 32 + c];
+                dot[j] += query.x * k.x;
+                dot[j] += query.y * k.y;
+                dot[j] += query.z * k.z;
+                dot[j] += query.w * k.w;
             }
-            weights[n * tiled_keys + k] = logit;
         }
-        __syncthreads();
-        // One warp per query at a time, a lane per key.
-        const uint lane = threadIdx.x % warp;
-        for (uint n = threadIdx.x / warp; n < count; n += blockDim.x / warp) {
-            const float logit = weights[n * tiled_keys + lane];
+        const uint key = start + lane;
+        float weight[warp_queries], carry[warp_queries];
+        #pragma unroll
+        for (uint j = 0; j < warp_queries; ++j) {
+            const uint n = base_query + j;
+            const uint token = n / group;
+            const uint pos = first_pos + token;
+            float logit = -INFINITY;
+            if (n < count && lane < keys_here && key <= pos && pos - key < min(pos + 1, window)) {
+                const uint distance = pos - key;
+                float bias = 0;
+                if (distance < extent) {
+                    const uint t = token + tiled_keys - 1 - lane;
+                    #pragma unroll
+                    for (uint c = 0; c < tiled_relative / 4; ++c) {
+                        const float4 r = r_tile[n * (tiled_relative / 4) + c];
+                        const float4 row = t_tile[t * 4 + (c ^ (t / 2 % 4))];
+                        bias += r.x * row.x;
+                        bias += r.y * row.y;
+                        bias += r.z * row.z;
+                        bias += r.w * row.w;
+                    }
+                }
+                logit = dot[j] * scale + (bias - sink[j]);
+            }
             float next = logit;
             for (uint offset = warp / 2; offset; offset /= 2)
                 next = fmaxf(next, __shfl_xor_sync(0xffffffff, next, offset));
-            next = fmaxf(next, maximum[n]);
-            const float weight = expf(logit - next);
-            float total = weight;
+            next = fmaxf(next, maximum[j]);
+            weight[j] = expf(logit - next);
+            float total = weight[j];
             for (uint offset = warp / 2; offset; offset /= 2)
                 total += __shfl_xor_sync(0xffffffff, total, offset);
-            weights[n * tiled_keys + lane] = weight;
-            __syncwarp();
-            if (lane == 0) {
-                const float factor = expf(maximum[n] - next);
-                carry[n] = factor;
-                sum[n] = sum[n] * factor + total;
-                maximum[n] = next;
-            }
+            carry[j] = expf(maximum[j] - next);
+            sum[j] = sum[j] * carry[j] + total;
+            maximum[j] = next;
+        }
+        __syncthreads();
+        for (uint i = threadIdx.x; i < keys_here * 32; i += blockDim.x) {
+            const uint k = i / 32, c = i % 32;
+            const size_t kv = (size_t((start + k) % capacity) * kv_heads + kv_head) * 32;
+            kv_tile[k * 32 + c] = v4[kv + c];
         }
         __syncthreads();
         #pragma unroll
-        for (uint n = 0; n < tiled_queries; ++n) {
-            if (n < count) {
-                float value = result[n] * carry[n];
-                for (uint k = 0; k < keys_here; ++k)
-                    value += weights[n * tiled_keys + k] * v_tile[k * 128 + threadIdx.x];
-                result[n] = value;
+        for (uint j = 0; j < warp_queries; ++j) {
+            result[j].x *= carry[j];
+            result[j].y *= carry[j];
+            result[j].z *= carry[j];
+            result[j].w *= carry[j];
+        }
+        for (uint k = 0; k < keys_here; ++k) {
+            const float4 v = kv_tile[k * 32 + lane];
+            #pragma unroll
+            for (uint j = 0; j < warp_queries; ++j) {
+                const float p = __shfl_sync(0xffffffff, weight[j], k);
+                result[j].x += p * v.x;
+                result[j].y += p * v.y;
+                result[j].z += p * v.z;
+                result[j].w += p * v.w;
             }
         }
         __syncthreads();
     }
+    float4 *out4 = reinterpret_cast<float4 *>(out);
     #pragma unroll
-    for (uint n = 0; n < tiled_queries; ++n)
-        if (n < count) out[query_row(n) * width + threadIdx.x] = result[n] * (1.0f / sum[n]);
+    for (uint j = 0; j < warp_queries; ++j) {
+        const uint n = base_query + j;
+        if (n < count) {
+            const float inverse = 1.0f / sum[j];
+            out4[query_row(n) * 32 + lane] = make_float4(result[j].x * inverse, result[j].y * inverse,
+                                                         result[j].z * inverse, result[j].w * inverse);
+        }
+    }
 #undef query_row
 }
 
