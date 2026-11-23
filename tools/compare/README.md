@@ -82,6 +82,23 @@ For the FP32-activation diagnostic, run the helpers built against the stock
 build with `LD_LIBRARY_PATH` pointing at the FP32 build's `bin`, which holds
 only the patched `libggml-base` and `libggml-cpu`.
 
+## Logit quality for 8-bit activations
+
+`compare_logits_quality.py` is the measurement for issue #29, the decision on
+8-bit prefill activations for `dp4a`. It compares two `--binary` logit dumps of
+the same shape and reports mean and maximum KL divergence
+(`KL(softmax(reference) || softmax(candidate))`, nats), top-1 agreement, mean
+top-5 overlap, and maximum relative L2 per row. Rows are read in blocks, so a
+dump of several GB does not need to fit in memory.
+
+```sh
+python3 tools/compare/compare_logits_quality.py reference.f32 candidate.f32 \
+  --vocab 200058 --rows 0:128 --json compare-output/logit-quality.json
+```
+
+`--rows START:END` limits the comparison to a row range (END exclusive), and
+`--json` also writes the numbers.
+
 ## Pascal CUDA acceptance
 
 Build with CUDA 12.x (`nvcc` on `PATH`, or set `NVCC` to its path).
