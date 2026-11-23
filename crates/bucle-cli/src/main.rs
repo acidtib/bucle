@@ -129,6 +129,7 @@ trait Inference {
     fn take_routes(&mut self) -> Vec<usize>;
     fn trace(&mut self, ids: &[usize]) -> Result<Vec<Vec<Vec<f32>>>>;
     fn prefill(&mut self, ids: &[usize]) -> Result<Vec<Vec<f32>>>;
+    fn prefill_last(&mut self, ids: &[usize]) -> Result<Vec<f32>>;
     fn decode(&mut self, id: usize) -> Result<Vec<f32>>;
     fn report_phase(&mut self, phase: &str) -> Result<()>;
     fn verify(&mut self, ids: &[usize]) -> Result<Vec<Vec<f32>>>;
@@ -137,7 +138,7 @@ trait Inference {
 }
 
 macro_rules! inference {
-    ($state:ty, $profile:expr, $verify:expr, $commit:expr, $draft:expr) => {
+    ($state:ty, $prefill_last:expr, $profile:expr, $verify:expr, $commit:expr, $draft:expr) => {
         impl Inference for $state {
             fn force_routes(&mut self, ids: &[i32]) -> Result<()> {
                 self.force_routes(ids)
@@ -153,6 +154,9 @@ macro_rules! inference {
             }
             fn prefill(&mut self, ids: &[usize]) -> Result<Vec<Vec<f32>>> {
                 self.prefill(ids)
+            }
+            fn prefill_last(&mut self, ids: &[usize]) -> Result<Vec<f32>> {
+                ($prefill_last)(self, ids)
             }
             fn decode(&mut self, id: usize) -> Result<Vec<f32>> {
                 self.decode(id)
@@ -175,6 +179,8 @@ macro_rules! inference {
 
 inference!(
     State<'_>,
+    // The CPU state projects every row anyway; keep the last one for bench.
+    |state: &mut State<'_>, ids: &[usize]| { state.prefill(ids)?.pop().context("empty prefill") },
     |_: &mut State<'_>, _| Ok(()),
     |_: &mut State<'_>, _: &[usize]| bail!("--speculate requires --device cuda"),
     |_: &mut State<'_>, _| bail!("--speculate requires --device cuda"),
@@ -183,6 +189,7 @@ inference!(
 #[cfg(feature = "cuda")]
 inference!(
     bucle_engine::cuda::CudaState<'_>,
+    bucle_engine::cuda::CudaState::prefill_last,
     bucle_engine::cuda::CudaState::report_phase,
     bucle_engine::cuda::CudaState::verify,
     bucle_engine::cuda::CudaState::commit,
@@ -357,7 +364,13 @@ fn run(command: &Command, input: &Input, state: &mut impl Inference) -> Result<(
         let bench = matches!(command, Command::Bench { .. });
         let profile = matches!(command, Command::Bench { profile: true, .. });
         let start = std::time::Instant::now();
-        let mut rows = state.prefill(&input.tokens)?;
+        // Bench only needs the row that starts decode. Asking for the last row lets
+        // the CUDA prefill skip the output head for the other rows, as serve does.
+        let mut rows = if bench {
+            vec![state.prefill_last(&input.tokens)?]
+        } else {
+            state.prefill(&input.tokens)?
+        };
         let prefill = start.elapsed().as_secs_f64();
         if !bench {
             for row in &rows {
