@@ -337,6 +337,134 @@ NATIVE_ENTRY(matbatch_nv4r, project_nv4r, 4)
 NATIVE_ENTRY(matvec_mx8r, project_mx8r, 1)
 NATIVE_ENTRY(matbatch_mx8r, project_mx8r, 4)
 
+// Tiled projections for prefill chunks. The batched kernels above reuse each weight
+// for four tokens, so a 64-token chunk reads every matrix 16 times and runs far below
+// the card's FP32 rate (docs/prefill-plan.md). Here a block dequantizes a 64-row x
+// 32-column weight tile into shared memory once and multiplies it with a 64-token x
+// 32-column input tile; each thread accumulates 4 rows x 4 tokens. The reduction order
+// differs from the per-row kernels, so prefill rows differ from decode rows by rounding.
+// Decode and speculative verification keep the per-row kernels and stay bit-identical
+// to each other. Requires width % 32 == 0.
+constexpr uint tile_rows = 64, tile_tokens = 64, tile_depth = 32, tile_threads = 256;
+// Padding keeps float4 rows 16-byte aligned.
+constexpr uint tile_pitch = 68;
+enum : uint { format_q8 = 0, format_nv4 = 1, format_mx8 = 2 };
+
+// Eight dequantized weights of `row` starting at `column` (a multiple of 8). NVFP4's
+// per-row factor is applied to the finished sums instead.
+template <uint format>
+__device__ void tile_weights(const char *weights, uint width, uint stored, uint row,
+                             uint column, float *w) {
+    if (format == format_q8) {
+        const int2 packed = __ldg(reinterpret_cast<const int2 *>(weights + size_t(row) * width + column));
+        const __half *scales = reinterpret_cast<const __half *>(weights + size_t(stored) * width);
+        const float scale = __half2float(__ldg(scales + size_t(row) * (width / 32) + column / 32));
+        #pragma unroll
+        for (uint j = 0; j < 4; ++j) {
+            w[j] = scale * static_cast<signed char>(packed.x >> (8 * j));
+            w[4 + j] = scale * static_cast<signed char>(packed.y >> (8 * j));
+        }
+    } else if (format == format_nv4) {
+        const uint packed = __ldg(reinterpret_cast<const uint *>(weights + size_t(row) * (width / 2) + column / 2));
+        const unsigned char *scales = reinterpret_cast<const unsigned char *>(weights) + size_t(stored) * (width / 2);
+        const float scale = e4m3_over_256(__ldg(scales + size_t(row) * (width / 16) + column / 16)) *
+                            (256.0f * 16384.0f);
+        #pragma unroll
+        for (uint j = 0; j < 8; ++j) {
+            const uint code = packed >> (4 * j);
+            w[j] = scale * __half2float(__ushort_as_half(
+                               static_cast<unsigned short>(((code & 0x7u) << 9) | ((code & 0x8u) << 12))));
+        }
+    } else {
+        const uint2 packed = __ldg(reinterpret_cast<const uint2 *>(weights + size_t(row) * width + column));
+        const unsigned char *scales = reinterpret_cast<const unsigned char *>(weights) + size_t(stored) * width;
+        const float scale = __uint_as_float((uint(__ldg(scales + size_t(row) * (width / 32) + column / 32)) + 8u) << 23);
+        #pragma unroll
+        for (uint j = 0; j < 4; ++j) {
+            w[j] = scale * e4m3_over_256((packed.x >> (8 * j)) & 0xFFu);
+            w[4 + j] = scale * e4m3_over_256((packed.y >> (8 * j)) & 0xFFu);
+        }
+    }
+}
+
+template <uint format>
+__device__ void project_tiled(const char *weights, const float *input, float *out, uint width,
+                              uint stored, uint rows, uint batch, float cap) {
+    __shared__ __align__(16) float tile_w[tile_depth][tile_pitch];
+    __shared__ __align__(16) float tile_x[tile_depth][tile_pitch];
+    const uint row_base = blockIdx.x * tile_rows, token_base = blockIdx.y * tile_tokens;
+    if (row_base >= rows || token_base >= batch) return;
+    const uint t = threadIdx.x;
+    // Loads: thread t fills 8 depth entries of one weight row and one input token.
+    const uint load_line = t / 4, load_depth = (t % 4) * 8;
+    // Compute: thread t owns rows 4 * (t / 16) + i and tokens 4 * (t % 16) + j.
+    const uint row_group = t / 16, token_group = t % 16;
+    float sums[4][4] = {};
+    for (uint depth = 0; depth < width; depth += tile_depth) {
+        float w[8] = {};
+        const uint row = row_base + load_line;
+        if (row < rows) tile_weights<format>(weights, width, stored, row, depth + load_depth, w);
+        float x[8] = {};
+        const uint token = token_base + load_line;
+        if (token < batch) {
+            const float4 *source = reinterpret_cast<const float4 *>(input + size_t(token) * width + depth + load_depth);
+            const float4 a = __ldg(source), b = __ldg(source + 1);
+            x[0] = a.x; x[1] = a.y; x[2] = a.z; x[3] = a.w;
+            x[4] = b.x; x[5] = b.y; x[6] = b.z; x[7] = b.w;
+        }
+        #pragma unroll
+        for (uint j = 0; j < 8; ++j) {
+            tile_w[load_depth + j][load_line] = w[j];
+            tile_x[load_depth + j][load_line] = x[j];
+        }
+        __syncthreads();
+        #pragma unroll 8
+        for (uint k = 0; k < tile_depth; ++k) {
+            const float4 a = reinterpret_cast<const float4 *>(tile_w[k])[row_group];
+            const float4 b = reinterpret_cast<const float4 *>(tile_x[k])[token_group];
+            const float wr[4] = {a.x, a.y, a.z, a.w}, xr[4] = {b.x, b.y, b.z, b.w};
+            #pragma unroll
+            for (uint i = 0; i < 4; ++i)
+                #pragma unroll
+                for (uint j = 0; j < 4; ++j) sums[i][j] += wr[i] * xr[j];
+        }
+        __syncthreads();
+    }
+    #pragma unroll
+    for (uint i = 0; i < 4; ++i) {
+        const uint row = row_base + row_group * 4 + i;
+        if (row >= rows) continue;
+        const float factor =
+            format == format_nv4
+                ? __ldg(reinterpret_cast<const float *>(weights + size_t(stored) * (width / 2 + width / 16)) + row)
+                : 1.0f;
+        #pragma unroll
+        for (uint j = 0; j < 4; ++j) {
+            const uint token = token_base + token_group * 4 + j;
+            if (token >= batch) continue;
+            const float sum = sums[i][j] * factor;
+            out[size_t(token) * rows + row] = cap == 0 ? sum : cap * tanhf(sum / cap);
+        }
+    }
+}
+
+#define TILED_ENTRY(name, format)                                                               \
+    extern "C" __global__ void name(const char *weights, const float *input, float *out,     \
+                                    uint width, uint stored, uint rows, uint batch,          \
+                                    float cap) {                                             \
+        project_tiled<format>(weights, input, out, width, stored, rows, batch, cap);         \
+    }
+TILED_ENTRY(tiled_q8r, format_q8)
+TILED_ENTRY(tiled_nv4r, format_nv4)
+TILED_ENTRY(tiled_mx8r, format_mx8)
+
+extern "C" __global__ void tiled_multi_q8r(Projections projections, const float *input,
+                                           uint width, uint batch) {
+    const uint z = blockIdx.z;
+    project_tiled<format_q8>(projections.weights[z], input, projections.out[z], width,
+                             projections.stored[z], projections.stored[z], batch, 0.0f);
+}
+
 // One cached expert's share of a grouped launch: its slot and its run of packed routes.
 // The host writes it as two u64s, the pointer then `start | count << 32`.
 struct ExpertTask {
@@ -362,6 +490,19 @@ GROUPED_ENTRY(experts_nv4r, project_nv4r, 1)
 GROUPED_ENTRY(experts_batch_nv4r, project_nv4r, 4)
 GROUPED_ENTRY(experts_mx8r, project_mx8r, 1)
 GROUPED_ENTRY(experts_batch_mx8r, project_mx8r, 4)
+
+// Grouped tiled experts: blockIdx.y walks 64-token tiles of each expert's run.
+#define GROUPED_TILED_ENTRY(name, format)                                                       \
+    extern "C" __global__ void name(const ExpertTask *tasks, const float *input, float *out, \
+                                    uint width, uint rows) {                                 \
+        const ExpertTask task = tasks[blockIdx.z];                                           \
+        project_tiled<format>(task.weights, input + size_t(task.start) * width,              \
+                              out + size_t(task.start) * rows, width, rows, rows, task.count, \
+                              0.0f);                                                         \
+    }
+GROUPED_TILED_ENTRY(experts_tiled_q8r, format_q8)
+GROUPED_TILED_ENTRY(experts_tiled_nv4r, format_nv4)
+GROUPED_TILED_ENTRY(experts_tiled_mx8r, format_mx8)
 
 extern "C" __global__ void normalize(const float *input, const float *weight, float *out,
                                      uint width, uint heads, uint has_weight, uint clip,

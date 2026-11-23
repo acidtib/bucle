@@ -437,9 +437,9 @@ impl ExpertCache {
         (input, host_input): (&Vector, &[f32]),
         work: &mut ExpertWork,
         config: &Config,
-        visit: (usize, usize, usize),
+        visit: (usize, usize, usize, bool),
     ) -> Result<(Vec<Admission>, bool)> {
-        let (layer, position, top) = visit;
+        let (layer, position, top, tiled) = visit;
         let tokens = work
             .groups
             .iter()
@@ -479,7 +479,7 @@ impl ExpertCache {
                     &mut second.buffers,
                     &second.input,
                     config,
-                    top,
+                    (top, tiled),
                 )?;
             }
         }
@@ -492,7 +492,7 @@ impl ExpertCache {
                 buffers,
                 input,
                 config,
-                top,
+                (top, tiled),
             )?;
         }
         Ok((admissions, hits[0] > 0))
@@ -631,15 +631,16 @@ fn launch_device_hits(
     buffers: &mut HitBuffers,
     input: &Vector,
     config: &Config,
-    top: usize,
+    (top, tiled): (usize, bool),
 ) -> Result<()> {
     let ranks = buffers.ranks.as_mut_slice()?;
     let mut packed = 0;
-    let mut gate_tasks = Vec::new();
-    let mut down_tasks = Vec::new();
+    // Tasks for the tiled kernels first (prefill experts with enough rows to fill a
+    // tile), then the per-row ones; each set is one launch per stage.
+    let mut tasks = [Vec::new(), Vec::new()];
+    let mut widest = [0u32; 2];
     let mut used = Vec::new();
     let mut kind = None;
-    let mut widest = 0;
     for group in &work.groups {
         let Some(index) = group.cache_slot else {
             continue;
@@ -666,11 +667,11 @@ fn launch_device_hits(
         let run = packed as u64 | (count as u64) << 32;
         let (gate_pointer, _) = slot.gate_up.data.device_ptr(&device.stream);
         let (down_pointer, _) = slot.down.data.device_ptr(&device.stream);
-        gate_tasks.extend([gate_pointer, run]);
-        down_tasks.extend([down_pointer, run]);
+        let set = usize::from(!(tiled && count as u32 >= super::TILED_MIN_BATCH));
+        tasks[set].push((gate_pointer, down_pointer, run));
+        widest[set] = widest[set].max(count as u32);
         used.push(index);
         packed += count;
-        widest = widest.max(count as u32);
     }
     let (gate_kind, down_kind) = kind.context("cache hits without a slot")?;
     let first = slots
@@ -689,11 +690,25 @@ fn launch_device_hits(
     device
         .stream
         .memcpy_htod(ranks, &mut buffers.device_ranks)?;
-    gate_tasks.extend(down_tasks);
-    let tasks = device.stream.clone_htod(&gate_tasks)?;
+    let ordered = || tasks.iter().flatten();
+    let words: Vec<u64> = ordered()
+        .flat_map(|&(gate, _, run)| [gate, run])
+        .chain(ordered().flat_map(|&(_, down, run)| [down, run]))
+        .collect();
+    let words = device.stream.clone_htod(&words)?;
     let task_words = 2 * experts as usize;
-    let gate_view = tasks.slice(..task_words);
-    let down_view = tasks.slice(task_words..);
+    let tiled_words = 2 * tasks[0].len();
+    // (start, end) word ranges and launch shapes of the tiled and per-row sets.
+    let sets = [
+        (0, tiled_words, widest[0], tasks[0].len() as u32, true),
+        (
+            tiled_words,
+            task_words,
+            widest[1],
+            tasks[1].len() as u32,
+            false,
+        ),
+    ];
 
     let mut gathered = device.buffer(width as usize * packed as usize)?;
     let offset = 0u32;
@@ -708,14 +723,18 @@ fn launch_device_hits(
         &width,
         &top
     );
-    let gates = device.experts(
-        gate_kind,
-        &gate_view,
-        &gathered,
-        (width, gate_rows),
-        (widest, experts),
-        packed,
-    )?;
+    let mut gates = device.buffer(gate_rows as usize * packed as usize)?;
+    for (start, end, set_widest, set_experts, set_tiled) in sets {
+        device.experts(
+            gate_kind,
+            &words.slice(start..end),
+            &gathered,
+            &mut gates,
+            (width, gate_rows),
+            (set_widest, set_experts),
+            set_tiled,
+        )?;
+    }
     let mut active = device.buffer(hidden as usize * packed as usize)?;
     launch!(
         device,
@@ -727,14 +746,18 @@ fn launch_device_hits(
         &config.beta,
         &config.linear_beta
     );
-    let values = device.experts(
-        down_kind,
-        &down_view,
-        &active,
-        (hidden, width),
-        (widest, experts),
-        packed,
-    )?;
+    let mut values = device.buffer(width as usize * packed as usize)?;
+    for (start, end, set_widest, set_experts, set_tiled) in sets {
+        device.experts(
+            down_kind,
+            &words.slice(task_words + start..task_words + end),
+            &active,
+            &mut values,
+            (hidden, width),
+            (set_widest, set_experts),
+            set_tiled,
+        )?;
+    }
     launch!(
         device,
         expert_scatter,
@@ -1033,7 +1056,7 @@ mod tests {
             (&input, &inputs),
             &mut work,
             &config,
-            (0, 0, top),
+            (0, 0, top, false),
         )?;
         assert!(mixed);
         assert_eq!(cache.stats.hits, batch);

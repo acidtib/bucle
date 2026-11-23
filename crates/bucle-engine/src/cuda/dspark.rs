@@ -338,7 +338,7 @@ impl Dspark {
             let [k, v] = <[Vector; 2]>::try_from(device.mats(
                 &[&layer.context_k, &layer.context_v],
                 &context,
-                batch,
+                (batch, false),
             )?)
             .map_err(|_| anyhow::anyhow!("DSpark context projections"))?;
             let mut k = device.norm(
@@ -420,7 +420,7 @@ impl Dspark {
             let [q, k, v] = <[Vector; 3]>::try_from(device.mats(
                 &[&layer.q, &layer.k, &layer.v],
                 &normed,
-                batch,
+                (batch, false),
             )?)
             .map_err(|_| anyhow::anyhow!("DSpark block projections"))?;
             let mut q = device.norm(
@@ -481,7 +481,7 @@ impl Dspark {
                 .arg(&splits);
             // SAFETY: `partial` holds `splits` states per query; every split has keys.
             unsafe { args.launch(grid(self.heads, batch, 0)) }.context("draft combine")?;
-            let projected = device.mat(&layer.out, &attention, batch)?;
+            let projected = device.mat(&layer.out, &attention, (batch, false))?;
             x = device.pointwise(&x, &projected, false)?;
             let normed = device.norm(
                 &x,
@@ -489,16 +489,19 @@ impl Dspark {
                 (width as u32, batch),
                 self.epsilon,
             )?;
-            let [gate, up] =
-                <[Vector; 2]>::try_from(device.mats(&[&layer.gate, &layer.up], &normed, batch)?)
-                    .map_err(|_| anyhow::anyhow!("DSpark feed-forward projections"))?;
+            let [gate, up] = <[Vector; 2]>::try_from(device.mats(
+                &[&layer.gate, &layer.up],
+                &normed,
+                (batch, false),
+            )?)
+            .map_err(|_| anyhow::anyhow!("DSpark feed-forward projections"))?;
             let len = gate.len();
             let mut activated = device.buffer(len)?;
             let mut args = device.stream.launch_builder(&device.swiglu);
             args.arg(&gate).arg(&up).arg(&mut activated).arg(&len);
             // SAFETY: all three buffers hold `len` values.
             unsafe { args.launch(grid((len as u32).div_ceil(THREADS), 1, 0)) }.context("swiglu")?;
-            let down = device.mat(&layer.down, &activated, batch)?;
+            let down = device.mat(&layer.down, &activated, (batch, false))?;
             x = device.pointwise(&x, &down, false)?;
         }
         let x = device.norm(&x, Some(&self.norm), (width as u32, batch), self.epsilon)?;
@@ -513,7 +516,7 @@ impl Dspark {
         let mut hidden = device.buffer(drafts * width)?;
         device.stream.memcpy_dtod(&masks, &mut hidden)?;
         let vocab = model.config.vocab as u32;
-        let logits = device.project(output, &hidden, drafts as u32, vocab, 0.0)?;
+        let logits = device.project(output, &hidden, (drafts as u32, false), vocab, 0.0)?;
         let logits = device.stream.clone_dtoh(&logits)?;
         let hidden = device.stream.clone_dtoh(&hidden)?;
 
@@ -532,9 +535,10 @@ impl Dspark {
             input.extend(hidden);
             input.extend(&self.feature);
             let input = device.stream.clone_htod(&input)?;
-            let gates = device
-                .stream
-                .clone_dtoh(&device.mat(&self.joint, &input, 1)?)?;
+            let gates =
+                device
+                    .stream
+                    .clone_dtoh(&device.mat(&self.joint, &input, (1, false))?)?;
             let rank = self.rank;
             let mut latent = Vec::with_capacity(rank);
             for i in 0..rank {
@@ -546,10 +550,11 @@ impl Dspark {
             // Corrected logits are output . (hidden + hidden_out(latent)); score the
             // top base-logit candidates with it.
             let latent_gpu = device.stream.clone_htod(&latent)?;
-            let correction =
-                device
-                    .stream
-                    .clone_dtoh(&device.mat(&self.hidden_out, &latent_gpu, 1)?)?;
+            let correction = device.stream.clone_dtoh(&device.mat(
+                &self.hidden_out,
+                &latent_gpu,
+                (1, false),
+            )?)?;
             let corrected: Vec<f32> = hidden
                 .iter()
                 .zip(&correction)

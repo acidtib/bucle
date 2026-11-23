@@ -96,6 +96,22 @@ struct Chunk {
     keep_history: bool,
 }
 
+/// The smallest batch that uses the tiled projections. Below it a 64x64 tile wastes
+/// most of its work, and decode (one token) must keep the per-row kernels.
+const TILED_MIN_BATCH: u32 = 16;
+const TILE_ROWS: u32 = 64;
+const TILE_TOKENS: u32 = 64;
+const TILE_THREADS: u32 = 256;
+
+impl Chunk {
+    /// Prefill chunks use the tiled projections. Verification chunks never do, so
+    /// their rows stay bit-identical to decode and greedy speculation matches plain
+    /// greedy decoding.
+    fn tiled(&self) -> bool {
+        self.keep_history && self.batch >= TILED_MIN_BATCH
+    }
+}
+
 /// A verification chunk's convolution inputs, for `CudaState::commit`: slot, which of
 /// the slot's four convolutions, and that convolution's input rows.
 type PendingRows = Vec<(usize, usize, Vector)>;
@@ -326,12 +342,39 @@ impl Device {
         &self,
         matrix: &Matrix,
         input: &Vector,
-        batch: u32,
+        (batch, tiled): (u32, bool),
         rows: u32,
         cap: f32,
     ) -> Result<Vector> {
         let mut out = self.buffer(rows as usize * batch as usize)?;
         let blocks = rows.div_ceil(THREADS / 32);
+        let tiled_kernel = match matrix.kind {
+            KIND_Q8_REPACKED => Some(&self.tiled_q8r),
+            KIND_NV4_REPACKED => Some(&self.tiled_nv4r),
+            KIND_MX8_REPACKED => Some(&self.tiled_mx8r),
+            _ => None,
+        }
+        .filter(|_| tiled && batch >= TILED_MIN_BATCH && matrix.width.is_multiple_of(32));
+        if let Some(kernel) = tiled_kernel {
+            let mut args = self.stream.launch_builder(kernel);
+            args.arg(&matrix.data)
+                .arg(input)
+                .arg(&mut out)
+                .arg(&matrix.width)
+                .arg(&matrix.rows)
+                .arg(&rows)
+                .arg(&batch)
+                .arg(&cap);
+            let config = LaunchConfig {
+                grid_dim: (rows.div_ceil(TILE_ROWS), batch.div_ceil(TILE_TOKENS), 1),
+                block_dim: (TILE_THREADS, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            // SAFETY: matches the tiled kernels' signature (the repacked projections'),
+            // with live buffers sized for `rows` outputs per token and width % 32 == 0.
+            unsafe { args.launch(config) }.context("tiled projection")?;
+            return Ok(out);
+        }
         let repacked = match matrix.kind {
             KIND_Q8_REPACKED => Some((&self.matvec_q8r, &self.matbatch_q8r)),
             KIND_NV4_REPACKED => Some((&self.matvec_nv4r, &self.matbatch_nv4r)),
@@ -430,46 +473,77 @@ impl Device {
     /// Grouped projection for all cached experts of one visit (`ExpertTask` in the
     /// kernels): `tasks` holds two words per expert, `packed` input rows in total, at
     /// most `widest` per expert. Each expert's rows match a `project` call on its slot.
+    /// `tiled` selects the tiled kernels, for tasks of at least `TILED_MIN_BATCH` rows.
+    #[allow(clippy::too_many_arguments)]
     fn experts(
         &self,
         kind: u32,
         tasks: &CudaView<u64>,
         input: &Vector,
+        out: &mut Vector,
         (width, rows): (u32, u32),
         (widest, experts): (u32, u32),
-        packed: u32,
-    ) -> Result<Vector> {
-        let mut out = self.buffer(rows as usize * packed as usize)?;
-        let (single, batched) = match kind {
-            KIND_Q8_REPACKED => (&self.experts_q8r, &self.experts_batch_q8r),
-            KIND_NV4_REPACKED => (&self.experts_nv4r, &self.experts_batch_nv4r),
-            KIND_MX8_REPACKED => (&self.experts_mx8r, &self.experts_batch_mx8r),
+        tiled: bool,
+    ) -> Result<()> {
+        if experts == 0 {
+            return Ok(());
+        }
+        let (single, batched, tiled_kernel) = match kind {
+            KIND_Q8_REPACKED => (
+                &self.experts_q8r,
+                &self.experts_batch_q8r,
+                &self.experts_tiled_q8r,
+            ),
+            KIND_NV4_REPACKED => (
+                &self.experts_nv4r,
+                &self.experts_batch_nv4r,
+                &self.experts_tiled_nv4r,
+            ),
+            KIND_MX8_REPACKED => (
+                &self.experts_mx8r,
+                &self.experts_batch_mx8r,
+                &self.experts_tiled_mx8r,
+            ),
             _ => bail!("cached experts must use a repacked format"),
         };
-        let (kernel, tile) = if widest == 1 {
-            (single, 1)
+        let (kernel, config) = if tiled {
+            ensure!(
+                width.is_multiple_of(32),
+                "tiled experts need width % 32 == 0"
+            );
+            let config = LaunchConfig {
+                grid_dim: (
+                    rows.div_ceil(TILE_ROWS),
+                    widest.div_ceil(TILE_TOKENS),
+                    experts,
+                ),
+                block_dim: (TILE_THREADS, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            (tiled_kernel, config)
         } else {
-            (batched, 4)
+            let (kernel, tile) = if widest == 1 {
+                (single, 1)
+            } else {
+                (batched, 4)
+            };
+            let config = LaunchConfig {
+                grid_dim: (rows.div_ceil(THREADS / 32), widest.div_ceil(tile), experts),
+                block_dim: (THREADS, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            (kernel, config)
         };
         let mut args = self.stream.launch_builder(kernel);
-        args.arg(tasks)
-            .arg(input)
-            .arg(&mut out)
-            .arg(&width)
-            .arg(&rows);
-        let config = LaunchConfig {
-            grid_dim: (rows.div_ceil(THREADS / 32), widest.div_ceil(tile), experts),
-            block_dim: (THREADS, 1, 1),
-            shared_mem_bytes: 0,
-        };
+        args.arg(tasks).arg(input).arg(out).arg(&width).arg(&rows);
         // SAFETY: matches the grouped kernels' signature. Every task points at a live
         // slot of this format holding `rows` rows of `width`, and its run of packed rows
         // lies inside `input` and `out`.
         unsafe { args.launch(config) }.context("grouped expert projection")?;
-        Ok(out)
+        Ok(())
     }
 
-    fn mat(&self, matrix: &Matrix, input: &Vector, batch: u32) -> Result<Vector> {
+    fn mat(&self, matrix: &Matrix, input: &Vector, batch: (u32, bool)) -> Result<Vector> {
         self.project(matrix, input, batch, matrix.rows, 0.0)
     }
 
@@ -477,7 +551,12 @@ impl Device {
     /// share a launch: about half of a decode visit's projections are small (sinks 24
     /// rows, dynamic convolution 32, relative 384), and a launch costs about 6 us however
     /// little it reads. Outputs are bit-identical to `mat`.
-    fn mats(&self, matrices: &[&Matrix], input: &Vector, batch: u32) -> Result<Vec<Vector>> {
+    fn mats(
+        &self,
+        matrices: &[&Matrix],
+        input: &Vector,
+        (batch, tiled): (u32, bool),
+    ) -> Result<Vec<Vector>> {
         let shared = matrices.first().is_some_and(|first| {
             matrices.len() <= MAX_PROJECTIONS
                 && matrices
@@ -487,7 +566,7 @@ impl Device {
         if !shared {
             return matrices
                 .iter()
-                .map(|matrix| self.mat(matrix, input, batch))
+                .map(|matrix| self.mat(matrix, input, (batch, tiled)))
                 .collect();
         }
         let mut outputs = matrices
@@ -504,7 +583,12 @@ impl Device {
             projections.stored[index] = matrix.rows;
             most_rows = most_rows.max(matrix.rows);
         }
-        let (kernel, tile) = if batch == 1 {
+        let tiled = tiled
+            && batch >= TILED_MIN_BATCH
+            && matrices.iter().all(|m| m.width.is_multiple_of(32));
+        let (kernel, tile) = if tiled {
+            (&self.tiled_multi_q8r, TILE_TOKENS)
+        } else if batch == 1 {
             (&self.matvec_multi_q8r, 1)
         } else {
             (&self.matbatch_multi_q8r, 4)
@@ -512,13 +596,14 @@ impl Device {
         let width = matrices.first().map_or(0, |matrix| matrix.width);
         let mut args = self.stream.launch_builder(kernel);
         args.arg(&projections).arg(input).arg(&width).arg(&batch);
+        let (row_blocks, threads) = if tiled {
+            (most_rows.div_ceil(TILE_ROWS), TILE_THREADS)
+        } else {
+            (most_rows.div_ceil(THREADS / 32), THREADS)
+        };
         let config = LaunchConfig {
-            grid_dim: (
-                most_rows.div_ceil(THREADS / 32),
-                batch.div_ceil(tile),
-                matrices.len() as u32,
-            ),
-            block_dim: (THREADS, 1, 1),
+            grid_dim: (row_blocks, batch.div_ceil(tile), matrices.len() as u32),
+            block_dim: (threads, 1, 1),
             shared_mem_bytes: 0,
         };
         // SAFETY: matches `Projections` and the multi-projection kernels; every pointer
@@ -675,8 +760,8 @@ impl Device {
             &mut pair,
             &width
         );
-        let hidden = self.mat(&controller.down, &pair, batch)?;
-        let gain_forget = self.mat(&controller.gain_forget, &hidden, batch)?;
+        let hidden = self.mat(&controller.down, &pair, (batch, false))?;
+        let gain_forget = self.mat(&controller.gain_forget, &hidden, (batch, false))?;
         let mut out = self.buffer(len)?;
         launch!(
             self,
@@ -1487,7 +1572,11 @@ impl<'a> CudaState<'a> {
             }
             let mut outputs = Vec::new();
             for (input, matrices) in &groups {
-                outputs.push(device.mats(matrices, input, chunk.batch)?.into_iter());
+                outputs.push(
+                    device
+                        .mats(matrices, input, (chunk.batch, chunk.tiled()))?
+                        .into_iter(),
+                );
             }
             let mut take = |group: usize| -> Result<Vector> {
                 outputs
@@ -1606,7 +1695,8 @@ impl<'a> CudaState<'a> {
             let attention_end = timing.event(device)?;
 
             let gated = device.pointwise(&attention, &gating, true)?;
-            let projected = device.mat(&weights.attention_out, &gated, chunk.batch)?;
+            let projected =
+                device.mat(&weights.attention_out, &gated, (chunk.batch, chunk.tiled()))?;
             let attention = device.conv(
                 &projected,
                 conv_attention,
@@ -1641,7 +1731,7 @@ impl<'a> CudaState<'a> {
                 (width, chunk.batch),
                 config.epsilon,
             )?;
-            let logits = device.mat(&weights.router, &mlp, chunk.batch)?;
+            let logits = device.mat(&weights.router, &mlp, (chunk.batch, chunk.tiled()))?;
             let top = layer.experts_used;
             let forced = self
                 .forced_routes
@@ -1723,7 +1813,7 @@ impl<'a> CudaState<'a> {
                     (&mlp, inputs),
                     work,
                     config,
-                    (visit.layer, position, top),
+                    (visit.layer, position, top, chunk.tiled()),
                 )?,
                 _ => (Vec::new(), false),
             };
@@ -1875,7 +1965,7 @@ impl<'a> CudaState<'a> {
                 let logits = device.project(
                     &self.output,
                     &hidden,
-                    count,
+                    (count, false),
                     config.vocab as u32,
                     config.softcap,
                 )?;
@@ -2093,15 +2183,16 @@ mod tests {
         let matrix = device.matrix(&bytes, tensor)?;
         assert_eq!(matrix.kind, KIND_Q8_REPACKED);
         let all = device.stream.clone_htod(&input)?;
-        let batched = device
-            .stream
-            .clone_dtoh(&device.mat(&matrix, &all, batch as u32)?)?;
+        let batched =
+            device
+                .stream
+                .clone_dtoh(&device.mat(&matrix, &all, (batch as u32, false))?)?;
         near(&batched, &expected.concat());
         for (token, row) in input.chunks_exact(width).zip(batched.chunks_exact(rows)) {
             let single = device.stream.clone_htod(token)?;
             let decoded = device
                 .stream
-                .clone_dtoh(&device.mat(&matrix, &single, 1)?)?;
+                .clone_dtoh(&device.mat(&matrix, &single, (1, false))?)?;
             assert_eq!(
                 decoded.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
                 row.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
@@ -2110,7 +2201,7 @@ mod tests {
         }
         // Projecting fewer rows than are stored, as the LM head does for padded vocabulary.
         let first = device.stream.clone_htod(&input[..width])?;
-        let partial = device.project(&matrix, &first, 1, rows as u32 - 5, 0.0)?;
+        let partial = device.project(&matrix, &first, (1, false), rows as u32 - 5, 0.0)?;
         near(
             &device.stream.clone_dtoh(&partial)?,
             &expected[0][..rows - 5],
@@ -2175,9 +2266,10 @@ mod tests {
                 rows: rows as u32,
             };
             let all = device.stream.clone_htod(&input)?;
-            let batched = device
-                .stream
-                .clone_dtoh(&device.mat(&matrix, &all, batch as u32)?)?;
+            let batched =
+                device
+                    .stream
+                    .clone_dtoh(&device.mat(&matrix, &all, (batch as u32, false))?)?;
             // Reordered FP32 sums: bound the error by each row's sum of absolute products.
             let weights = tensor.values(&bytes)?;
             for (token, (row, expected)) in input
@@ -2196,14 +2288,121 @@ mod tests {
             }
             for (token, row) in input.chunks_exact(width).zip(batched.chunks_exact(rows)) {
                 let single = device.stream.clone_htod(token)?;
-                let decoded = device
-                    .stream
-                    .clone_dtoh(&device.mat(&matrix, &single, 1)?)?;
+                let decoded =
+                    device
+                        .stream
+                        .clone_dtoh(&device.mat(&matrix, &single, (1, false))?)?;
                 assert_eq!(
                     decoded.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
                     row.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
                     "{kind:?}: decode and prefill rows must match bit for bit"
                 );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn tiled_projections_match_cpu() -> Result<()> {
+        // 70 rows and 70 tokens leave partial 64-row and 64-token tiles; 1,152 is the
+        // expert width, a multiple of the 32-column tile depth but not of 64.
+        let width = 1152;
+        let rows = 70;
+        let batch = 70;
+        let values = samples(41, rows * width);
+        let q8: Vec<u8> = values
+            .as_chunks::<32>()
+            .0
+            .iter()
+            .flat_map(|block| {
+                let scale = f16::from_f32(block[0] * 0.01);
+                scale
+                    .to_le_bytes()
+                    .into_iter()
+                    .chain(block.iter().map(|x| (x * 127.0) as i8 as u8))
+            })
+            .collect();
+        let native = |kind: Kind| -> Vec<u8> {
+            values
+                .chunks_exact(width)
+                .enumerate()
+                .flat_map(|(row, row_values)| {
+                    let mut out = Vec::new();
+                    if matches!(kind, Kind::Nv4) {
+                        out.extend((0.5f32 + row as f32 * 0.1).to_le_bytes());
+                        for block in row_values.as_chunks::<16>().0 {
+                            out.push(0x30 + (block[0].abs() * 15.0) as u8 % 16);
+                            out.extend(block.as_chunks::<2>().0.iter().map(|pair| {
+                                let code = |x: f32| {
+                                    ((x.abs() * 7.0) as u8 & 7) | if x < 0.0 { 8 } else { 0 }
+                                };
+                                code(pair[0]) | (code(pair[1]) << 4)
+                            }));
+                        }
+                    } else {
+                        for block in row_values.as_chunks::<32>().0 {
+                            out.push(124 + (block[0].abs() * 6.0) as u8);
+                            out.extend(block.iter().map(|x| {
+                                ((x.abs() * 120.0) as u8 & 0x7E) | if *x < 0.0 { 0x80 } else { 0 }
+                            }));
+                        }
+                    }
+                    out
+                })
+                .collect()
+        };
+        let input = samples(43, batch * width);
+        let Some(device) = device()? else {
+            return Ok(());
+        };
+        let all = device.stream.clone_htod(&input)?;
+        for kind in [Kind::Q8, Kind::Nv4, Kind::Mx8] {
+            let bytes = if matches!(kind, Kind::Q8) {
+                q8.clone()
+            } else {
+                native(kind)
+            };
+            let tensor = Tensor::new(kind, &[width, rows], 0)?;
+            let matrix = if matches!(kind, Kind::Q8) {
+                device.matrix(&bytes, tensor)?
+            } else {
+                let mut packed = vec![0; bytes.len()];
+                let code = repack_expert(kind, &bytes, (width, rows), &mut packed, 1.0)?;
+                Matrix {
+                    data: device.stream.clone_htod(&packed)?,
+                    kind: code,
+                    width: width as u32,
+                    rows: rows as u32,
+                }
+            };
+            let tiled =
+                device
+                    .stream
+                    .clone_dtoh(&device.mat(&matrix, &all, (batch as u32, true))?)?;
+            let weights = tensor.values(&bytes)?;
+            for (token, row) in input.chunks_exact(width).zip(tiled.chunks_exact(rows)) {
+                let expected = tensor.matvec(&bytes, token)?;
+                for ((&actual, &expected), weights) in
+                    row.iter().zip(&expected).zip(weights.chunks_exact(width))
+                {
+                    let scale: f32 = weights.iter().zip(token).map(|(w, x)| (w * x).abs()).sum();
+                    assert!(
+                        (actual - expected).abs() <= 1e-6 * scale.max(1.0),
+                        "{kind:?}: {actual} vs {expected} (sum of |terms| {scale})"
+                    );
+                }
+            }
+            if matches!(kind, Kind::Q8) {
+                // The grouped launch runs the same tiled body.
+                let grouped = device.mats(&[&matrix, &matrix], &all, (batch as u32, true))?;
+                for output in &grouped {
+                    let output = device.stream.clone_dtoh(output)?;
+                    assert_eq!(
+                        output.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                        tiled.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                        "grouped and single tiled launches must match"
+                    );
+                }
             }
         }
         Ok(())
@@ -2278,12 +2477,12 @@ mod tests {
         near(
             &device
                 .stream
-                .clone_dtoh(&device.mat(&matrix, &single, 1)?)?,
+                .clone_dtoh(&device.mat(&matrix, &single, (1, false))?)?,
             &expected[0],
         );
         let batch = device.stream.clone_htod(&input)?;
         let cap = 3.0;
-        let actual = device.project(&matrix, &batch, 5, rows as u32, cap)?;
+        let actual = device.project(&matrix, &batch, (5, false), rows as u32, cap)?;
         let capped: Vec<_> = expected
             .into_iter()
             .flatten()
@@ -2311,7 +2510,9 @@ mod tests {
             let token = &input[..37];
             let gpu = device.stream.clone_htod(token)?;
             near(
-                &device.stream.clone_dtoh(&device.mat(&matrix, &gpu, 1)?)?,
+                &device
+                    .stream
+                    .clone_dtoh(&device.mat(&matrix, &gpu, (1, false))?)?,
                 &tensor.matvec(&bytes, token)?,
             );
         }
