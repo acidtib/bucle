@@ -1,0 +1,11 @@
+{
+  "provider": {
+    "bucle": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "Bucle",
+      "options": { "baseURL": "http://127.0.0.1:8080/v1", "apiKey": "local" },
+      "models": { "inkling-2-mini": { "name": "Inkling 2 Mini", "limit": { "context": 20480, "output": 2048 } } }
+    }
+  },
+  "model": "bucle/inkling-2-mini"
+}
