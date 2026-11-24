@@ -19,8 +19,9 @@ pub struct ChatArgs {
     model: ModelArgs,
     #[arg(long, default_value = "high")]
     reasoning_effort: String,
-    #[arg(long, default_value_t = 512)]
-    max_tokens: usize,
+    /// Output token limit; defaults to the context left after the prompt.
+    #[arg(long)]
+    max_tokens: Option<usize>,
     #[arg(long, default_value_t = 0.0)]
     temperature: f64,
     #[arg(long, default_value_t = 0)]
@@ -38,7 +39,7 @@ pub struct ChatArgs {
 pub fn chat(args: &ChatArgs) -> Result<()> {
     with_session(&args.model, |session, _| {
         let options = Options {
-            max_tokens: args.max_tokens,
+            max_tokens: args.max_tokens.unwrap_or(usize::MAX),
             sampling: Sampling {
                 temperature: args.temperature,
                 top_k: args.top_k,

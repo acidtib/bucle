@@ -107,7 +107,9 @@ impl ChatRequest {
             }
         };
         let top_k = number("top_k", 0)?.try_into()?;
-        let limit = number("max_tokens", 512)?;
+        // Absent limits mean the reply may use the rest of the context; Session::prepare
+        // caps the value at capacity minus the prompt.
+        let limit = number("max_tokens", usize::MAX as u64)?;
         let limit = number("max_completion_tokens", limit)?.try_into()?;
         let sampling = Sampling {
             temperature: float("temperature", 0.0)?,
@@ -668,5 +670,57 @@ impl Events {
             )?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn request(api: Api, fields: Value) -> Result<ChatRequest> {
+        let mut body = json!({"messages": [{"role": "user", "content": "hi"}]});
+        if let (Some(body), Value::Object(fields)) = (body.as_object_mut(), fields) {
+            body.extend(fields);
+        }
+        ChatRequest::parse(body, api)
+    }
+
+    #[test]
+    fn absent_token_limit_uses_the_remaining_context() -> Result<()> {
+        assert_eq!(
+            request(Api::OpenAi, json!({}))?.options.max_tokens,
+            usize::MAX
+        );
+        assert_eq!(
+            request(Api::Anthropic, json!({}))?.options.max_tokens,
+            usize::MAX
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_token_limit_wins() -> Result<()> {
+        assert_eq!(
+            request(Api::OpenAi, json!({"max_tokens": 64}))?
+                .options
+                .max_tokens,
+            64
+        );
+        assert_eq!(
+            request(
+                Api::OpenAi,
+                json!({"max_tokens": 64, "max_completion_tokens": 32})
+            )?
+            .options
+            .max_tokens,
+            32
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn negative_token_limits_are_rejected() {
+        assert!(request(Api::OpenAi, json!({"max_tokens": -1})).is_err());
+        assert!(request(Api::OpenAi, json!({"max_completion_tokens": -1})).is_err());
     }
 }
