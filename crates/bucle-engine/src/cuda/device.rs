@@ -108,6 +108,7 @@ kernels!(
     swiglu,
     append_kv,
     attend,
+    attend_split,
     attend_tiled,
     attend_combine,
     gate,

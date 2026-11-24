@@ -759,6 +759,177 @@ extern "C" __global__ void attend(const float *q, const float *relative, const f
     if (threadIdx.x < width) state[threadIdx.x] = result;
 }
 
+// Split attention for decode and verification: one block per (KV head, token, split)
+// serves every query head of that KV head's GQA group, so each key and value row is read
+// once instead of once per query head. The block-per-head kernel took 5.3 ms of a decode
+// token on the GTX 1080, 98 us per sliding-window visit for about 8 MB of K/V (floor
+// about 32 us at 258 GB/s). Two rewrites that only shared K/V across the group stayed
+// bit-identical and ran slower (157 and 131 us), so this one changes the arithmetic.
+//
+// The reduction order differs from `attend`: float4 lane partials instead of strided
+// lane sums, a parallel softmax over the block's distances instead of one thread per
+// tile, and per-warp value sums reduced in warp order. Results match `attend` only to
+// rounding.
+//
+// The host launches this only when width == 128 (one float4 per lane), rel_width <= 32
+// (one bias channel per lane), split <= 32, kv_heads divides heads and the group is at
+// most four (one softmax warp per group head). `split_max` matches `ATTEND_SPLIT` on
+// the host.
+constexpr uint split_group = 4;
+constexpr uint split_max = 32;
+
+extern "C" __global__ void attend_split(const float *q, const float *relative,
+                                        const float *sinks, const float *table,
+                                        const float *keys, const float *values,
+                                        float *partial, uint width, uint heads,
+                                        uint kv_heads, uint rel_width, uint extent,
+                                        uint capacity, uint window, uint position,
+                                        uint split) {
+    __shared__ float logits[split_group * split_max];
+    __shared__ float4 warp_values[split_group * 4 * warp];
+    const uint kv_head = blockIdx.x;
+    const uint group = heads / kv_heads;
+    const uint lane = threadIdx.x % warp;
+    const uint swarp = threadIdx.x / warp;
+    const uint pos = position + blockIdx.y;
+    const uint max_distance = min(pos + 1, window);
+    const uint first = blockIdx.z * split;
+    const uint last = min(first + split, max_distance);
+    const uint count = last > first ? last - first : 0;
+    const size_t base_query = size_t(blockIdx.y) * heads + kv_head * group;
+    const float scale = 1.0f / sqrtf(float(width));
+    const float4 *q4 = reinterpret_cast<const float4 *>(q);
+    const float4 *k4 = reinterpret_cast<const float4 *>(keys);
+    const float4 *v4 = reinterpret_cast<const float4 *>(values);
+    float4 query[split_group];
+    float relative_q[split_group];
+    float sink[split_group];
+    #pragma unroll
+    for (uint h = 0; h < split_group; ++h) {
+        query[h] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        relative_q[h] = 0.0f;
+        sink[h] = 0.0f;
+        if (h < group) {
+            query[h] = q4[(base_query + h) * 32 + lane];
+            if (lane < rel_width) relative_q[h] = relative[(base_query + h) * rel_width + lane];
+            sink[h] = sinks[base_query + h];
+        }
+    }
+    if (count == 0) {
+        // Past the token's context, as in `attend`; split 0 still holds only the sink.
+        if (threadIdx.x == 0) {
+            #pragma unroll
+            for (uint h = 0; h < split_group; ++h) {
+                if (h >= group) continue;
+                float *state =
+                    partial + ((base_query + h) * gridDim.z + blockIdx.z) * (width + 2);
+                state[width] = blockIdx.z == 0 ? 0.0f : -INFINITY;
+                state[width + 1] = blockIdx.z == 0 ? 1.0f : 0.0f;
+            }
+        }
+        if (swarp == 0) {
+            #pragma unroll
+            for (uint h = 0; h < split_group; ++h) {
+                if (h >= group) continue;
+                float *state =
+                    partial + ((base_query + h) * gridDim.z + blockIdx.z) * (width + 2);
+                state[4 * lane] = 0.0f;
+                state[4 * lane + 1] = 0.0f;
+                state[4 * lane + 2] = 0.0f;
+                state[4 * lane + 3] = 0.0f;
+            }
+        }
+        return;
+    }
+    // Logits: warps take the block's distances round robin, and every lane loads its
+    // float4 of the key row once.
+    for (uint offset = swarp; offset < count; offset += 4) {
+        const uint distance = first + offset;
+        const size_t kv = (size_t((pos - distance) % capacity) * kv_heads + kv_head) * 32;
+        const float4 key = k4[kv + lane];
+        const float table_value = distance < extent && lane < rel_width
+                                      ? table[size_t(distance) * rel_width + lane]
+                                      : 0.0f;
+        #pragma unroll
+        for (uint h = 0; h < split_group; ++h) {
+            if (h >= group) continue;
+            float dot = query[h].x * key.x + query[h].y * key.y
+                      + query[h].z * key.z + query[h].w * key.w;
+            dot = warp_sum(dot);
+            const float bias = warp_sum(relative_q[h] * table_value);
+            if (lane == 0)
+                logits[h * split_max + offset] = dot * scale + (bias - sink[h]);
+        }
+    }
+    __syncthreads();
+    // One warp per group head: one distance per lane, shuffle maximum and sum.
+    if (swarp < group) {
+        const uint h = swarp;
+        const float logit = lane < count ? logits[h * split_max + lane] : -INFINITY;
+        float next = logit;
+        #pragma unroll
+        for (uint offset = warp / 2; offset; offset /= 2)
+            next = fmaxf(next, __shfl_xor_sync(0xffffffff, next, offset));
+        // Split 0 includes the sink entry, whose logit is 0, as `attend` starts from
+        // maximum 0 and sum 1.
+        if (blockIdx.z == 0) next = fmaxf(next, 0.0f);
+        const float weight = lane < count ? expf(logit - next) : 0.0f;
+        float total = weight;
+        #pragma unroll
+        for (uint offset = warp / 2; offset; offset /= 2)
+            total += __shfl_xor_sync(0xffffffff, total, offset);
+        if (lane < count) logits[h * split_max + lane] = weight;
+        float *state = partial + ((base_query + h) * gridDim.z + blockIdx.z) * (width + 2);
+        if (lane == 0) {
+            state[width] = next;
+            state[width + 1] = (blockIdx.z == 0 ? expf(-next) : 0.0f) + total;
+        }
+    }
+    __syncthreads();
+    // Values: distances round robin again, then sum the four warps in warp order.
+    float4 result[split_group];
+    #pragma unroll
+    for (uint h = 0; h < split_group; ++h) result[h] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    for (uint offset = swarp; offset < count; offset += 4) {
+        const uint distance = first + offset;
+        const size_t kv = (size_t((pos - distance) % capacity) * kv_heads + kv_head) * 32;
+        const float4 value = v4[kv + lane];
+        #pragma unroll
+        for (uint h = 0; h < split_group; ++h) {
+            if (h >= group) continue;
+            const float weight = logits[h * split_max + offset];
+            result[h].x += weight * value.x;
+            result[h].y += weight * value.y;
+            result[h].z += weight * value.z;
+            result[h].w += weight * value.w;
+        }
+    }
+    #pragma unroll
+    for (uint h = 0; h < split_group; ++h)
+        if (h < group) warp_values[(h * 4 + swarp) * warp + lane] = result[h];
+    __syncthreads();
+    if (swarp == 0) {
+        #pragma unroll
+        for (uint h = 0; h < split_group; ++h) {
+            if (h >= group) continue;
+            float4 total = warp_values[h * 4 * warp + lane];
+            #pragma unroll
+            for (uint w = 1; w < 4; ++w) {
+                const float4 other = warp_values[(h * 4 + w) * warp + lane];
+                total.x += other.x;
+                total.y += other.y;
+                total.z += other.z;
+                total.w += other.w;
+            }
+            float *state = partial + ((base_query + h) * gridDim.z + blockIdx.z) * (width + 2);
+            state[4 * lane] = total.x;
+            state[4 * lane + 1] = total.y;
+            state[4 * lane + 2] = total.z;
+            state[4 * lane + 3] = total.w;
+        }
+    }
+}
+
 // Prefill attention, flash style: one 128-thread block per (KV head, `tokens`
 // consecutive tokens) takes those tokens' query heads of that KV head (GQA), up to
 // `tiled_queries` rows, and walks the keys in 32-key tiles held in shared memory. Each

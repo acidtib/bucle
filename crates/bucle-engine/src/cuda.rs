@@ -40,7 +40,12 @@ struct Projections {
 unsafe impl DeviceRepr for Projections {}
 /// Key distances per attention block. One block per head walked the whole context, so
 /// decode used 24 blocks on 20 SMs and grew about 4 ms per token at 240 tokens.
+/// `split_max` in the kernel sizes its shared tiles for this many distances.
 const ATTEND_SPLIT: u32 = 32;
+/// Most query heads per KV head `attend_split` serves, and widest relative bias it
+/// handles. `split_group` in the kernel holds one softmax warp per head.
+const ATTEND_GROUP: u32 = 4;
+const ATTEND_RELATIVE: u32 = 32;
 /// `tiled_queries` in the kernel: queries per prefill attention block.
 const TILED_QUERIES: u32 = 24;
 /// `tiled_relative` in the kernel: the relative-bias width the tiled kernel stages.
@@ -984,31 +989,67 @@ impl Device {
         let splits = (position + batch).min(window).div_ceil(split);
         let mut partial =
             self.buffer::<f32>((batch * heads * splits) as usize * (width as usize + 2))?;
-        launch!(
-            self,
-            attend,
-            LaunchConfig {
-                grid_dim: (heads, batch, splits),
-                block_dim: (THREADS, 1, 1),
-                shared_mem_bytes: 0,
-            },
-            q,
-            relative,
-            sinks,
-            table,
-            keys,
-            values,
-            &mut partial,
-            &width,
-            &heads,
-            &kv_heads,
-            &rel_width,
-            &extent,
-            &capacity,
-            &window,
-            &position,
-            &split
-        );
+        if width == THREADS
+            && rel_width <= ATTEND_RELATIVE
+            && split <= ATTEND_SPLIT
+            && kv_heads > 0
+            && heads % kv_heads == 0
+            && group <= ATTEND_GROUP
+        {
+            // One block per KV head serves its whole GQA group, so each K/V row is
+            // fetched once instead of once per query head.
+            launch!(
+                self,
+                attend_split,
+                LaunchConfig {
+                    grid_dim: (kv_heads, batch, splits),
+                    block_dim: (THREADS, 1, 1),
+                    shared_mem_bytes: 0,
+                },
+                q,
+                relative,
+                sinks,
+                table,
+                keys,
+                values,
+                &mut partial,
+                &width,
+                &heads,
+                &kv_heads,
+                &rel_width,
+                &extent,
+                &capacity,
+                &window,
+                &position,
+                &split
+            );
+        } else {
+            launch!(
+                self,
+                attend,
+                LaunchConfig {
+                    grid_dim: (heads, batch, splits),
+                    block_dim: (THREADS, 1, 1),
+                    shared_mem_bytes: 0,
+                },
+                q,
+                relative,
+                sinks,
+                table,
+                keys,
+                values,
+                &mut partial,
+                &width,
+                &heads,
+                &kv_heads,
+                &rel_width,
+                &extent,
+                &capacity,
+                &window,
+                &position,
+                &split
+            );
+        }
         let mut out = self.buffer(q.len())?;
         launch!(
             self,
@@ -3306,6 +3347,177 @@ mod tests {
             }
         }
         near(&stream.clone_dtoh(&out)?, &expected);
+        Ok(())
+    }
+
+    #[test]
+    fn split_attention_matches_attend_across_gqa_group() -> Result<()> {
+        let Some(device) = device()? else {
+            return Ok(());
+        };
+        // GQA 3:1 over a wrapped ring with the window below the position, split 3 with a
+        // partial last split.
+        check_split_attention(&device, (128, 6, 2, 16, 13, 40, 31), 1, 42, 3)?;
+        // A four-token chunk where split 3 leaves a partial last split and earlier
+        // tokens have splits past their context.
+        check_split_attention(&device, (128, 12, 4, 16, 20, 64, 64), 4, 60, 3)?;
+        // Split 7 over a ring wrapped by one position, with many distances past the
+        // bias extent.
+        check_split_attention(&device, (128, 24, 8, 16, 40, 140, 120), 4, 137, 7)?;
+        Ok(())
+    }
+
+    fn check_split_attention(
+        device: &Device,
+        (width, heads, kv_heads, rel_width, extent, capacity, window): (
+            usize,
+            usize,
+            usize,
+            usize,
+            usize,
+            usize,
+            usize,
+        ),
+        batch: usize,
+        position: usize,
+        split: usize,
+    ) -> Result<()> {
+        assert_eq!(heads % kv_heads, 0);
+        let width_kv = width * kv_heads;
+        let query = samples(50, width * heads * batch);
+        let relative = samples(51, rel_width * heads * batch);
+        let sinks = samples(52, heads * batch);
+        let table = samples(53, rel_width * extent);
+        let keys = samples(54, width_kv * (position + batch));
+        let values = samples(55, width_kv * (position + batch));
+        let stream = &device.stream;
+        let mut keys_gpu = device.buffer::<f32>(width_kv * capacity)?;
+        let mut values_gpu = device.buffer::<f32>(width_kv * capacity)?;
+        let total = position + batch;
+        let chunks = [
+            (0, total.min(capacity)),
+            (capacity, total.saturating_sub(capacity)),
+        ];
+        for (offset, batch) in chunks.into_iter().filter(|&(_, batch)| batch > 0) {
+            let range = offset * width_kv..(offset + batch) * width_kv;
+            let k = stream.clone_htod(&keys[range.clone()])?;
+            let v = stream.clone_htod(&values[range])?;
+            let width_kv = width_kv as u32;
+            let cap = capacity as u32;
+            let pos = offset as u32;
+            launch!(
+                device,
+                append_kv,
+                grid(width_kv.div_ceil(THREADS), batch as u32, 0),
+                &k,
+                &v,
+                &mut keys_gpu,
+                &mut values_gpu,
+                &width_kv,
+                &cap,
+                &pos
+            );
+        }
+        let q_gpu = stream.clone_htod(&query)?;
+        let relative_gpu = stream.clone_htod(&relative)?;
+        let sinks_gpu = stream.clone_htod(&sinks)?;
+        let table_gpu = stream.clone_htod(&table)?;
+        let [
+            channel_width,
+            head_count,
+            kv_count,
+            bias_width,
+            bias_extent,
+            cap,
+            win,
+            pos,
+        ] = [
+            width, heads, kv_heads, rel_width, extent, capacity, window, position,
+        ]
+        .map(|x| x as u32);
+        let splits = total.min(window).div_ceil(split);
+        let state_len = batch * heads * splits * (width + 2);
+        let mut reference = device.buffer::<f32>(state_len)?;
+        let mut candidate = device.buffer::<f32>(state_len)?;
+        let mut reference_out = device.buffer::<f32>(width * heads * batch)?;
+        let mut candidate_out = device.buffer::<f32>(width * heads * batch)?;
+        let split = split as u32;
+        let splits = splits as u32;
+        let block = LaunchConfig {
+            grid_dim: (head_count, batch as u32, splits),
+            block_dim: (THREADS, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        launch!(
+            device,
+            attend,
+            block,
+            &q_gpu,
+            &relative_gpu,
+            &sinks_gpu,
+            &table_gpu,
+            &keys_gpu,
+            &values_gpu,
+            &mut reference,
+            &channel_width,
+            &head_count,
+            &kv_count,
+            &bias_width,
+            &bias_extent,
+            &cap,
+            &win,
+            &pos,
+            &split
+        );
+        launch!(
+            device,
+            attend_split,
+            LaunchConfig {
+                grid_dim: (kv_count, batch as u32, splits),
+                block_dim: (THREADS, 1, 1),
+                shared_mem_bytes: 0,
+            },
+            &q_gpu,
+            &relative_gpu,
+            &sinks_gpu,
+            &table_gpu,
+            &keys_gpu,
+            &values_gpu,
+            &mut candidate,
+            &channel_width,
+            &head_count,
+            &kv_count,
+            &bias_width,
+            &bias_extent,
+            &cap,
+            &win,
+            &pos,
+            &split
+        );
+        launch!(
+            device,
+            attend_combine,
+            grid(head_count, batch as u32, 0),
+            &reference,
+            &mut reference_out,
+            &channel_width,
+            &head_count,
+            &splits
+        );
+        launch!(
+            device,
+            attend_combine,
+            grid(head_count, batch as u32, 0),
+            &candidate,
+            &mut candidate_out,
+            &channel_width,
+            &head_count,
+            &splits
+        );
+        near(
+            &stream.clone_dtoh(&candidate_out)?,
+            &stream.clone_dtoh(&reference_out)?,
+        );
         Ok(())
     }
 
