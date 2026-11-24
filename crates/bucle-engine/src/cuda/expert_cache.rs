@@ -50,10 +50,18 @@ struct Policy {
     /// Slot class of each physical layer, or `None` when the layer is not cached. Each
     /// class owns the slots sized for one expert format (native checkpoints mix NVFP4
     /// and MXFP8 layers), on every device, and evicts only among them. Slots are listed
-    /// in device order, so one pool spans both cards and placement never changes which
-    /// experts are resident.
+    /// in device order, so one pool spans every card.
     classes: Vec<Option<usize>>,
     class_slots: Vec<Vec<usize>>,
+    /// CUDA device of every slot. Admissions go to the device with the lowest load for
+    /// the visit's layer instead of the first empty slot in device order: that order
+    /// put a layer's hot experts on one card. In a decode trace on two GTX 1080s GPU 1
+    /// ran 7.6 ms of expert kernels per token against 2.9 ms on GPU 0, and each visit
+    /// waits for the slower card. Replaying the prose prompt's routes (2,000 tokens
+    /// plus 256 decode steps, 624 + 1,352 slots), balancing the layer's load cut the
+    /// per-visit maximum of experts on one device in decode from 74,833 to 64,450 (sum
+    /// over visits), with hits and uploads unchanged.
+    devices: Vec<usize>,
     resident: Vec<Option<Resident>>,
     lookup: HashMap<Key, usize>,
     /// Routes per expert in the current aging window, halved every `AGE_INTERVAL`
@@ -101,6 +109,7 @@ impl Policy {
         experts_per_layer: impl IntoIterator<Item = usize>,
         classes: Vec<Option<usize>>,
         class_slots: Vec<Vec<usize>>,
+        devices: Vec<usize>,
     ) -> Self {
         let slots = class_slots.iter().map(Vec::len).sum();
         let (recent, total) = experts_per_layer
@@ -110,6 +119,7 @@ impl Policy {
         Self {
             classes,
             class_slots,
+            devices,
             resident: (0..slots).map(|_| None).collect(),
             lookup: HashMap::with_capacity(slots),
             recent,
@@ -174,19 +184,40 @@ impl Policy {
         // Stable, so equal counts keep group order.
         candidates.sort_by_key(|&(count, _)| std::cmp::Reverse(count));
 
+        let mut loads = self.device_loads(layer, class_slots, prefill)?;
         let mut admissions: Vec<Admission> = Vec::new();
         for (count, expert) in candidates.into_iter().take(limit) {
             let key = (layer, expert);
             let taken = |slot: usize| admissions.iter().any(|admission| admission.slot == slot);
-            let mut empty = None;
+            // Among empty slots, take one on the device whose load for this layer is
+            // lowest: the sum of the ranking counts of the layer's experts resident
+            // there, plus this call's admissions. Ties go to the lower ordinal, and
+            // the first empty slot on that device, so a single device fills exactly as
+            // before. Choosing victims by device did not help, so eviction stays by
+            // frequency (the numbers are on the `devices` field).
+            let mut empty = None::<((usize, usize), usize)>;
             for &slot in class_slots {
-                if self.resident.get(slot).context("cache slot")?.is_none() && !taken(slot) {
-                    empty = Some(slot);
-                    break;
+                if self.resident.get(slot).context("cache slot")?.is_some() || taken(slot) {
+                    continue;
+                }
+                let device = *self.devices.get(slot).context("cache slot device")?;
+                let load = loads
+                    .iter()
+                    .find(|(ordinal, _)| *ordinal == device)
+                    .map(|&(_, load)| load)
+                    .context("device load")?;
+                let priority = (load, device);
+                if empty.is_none_or(|(best, _)| priority < best) {
+                    empty = Some((priority, slot));
                 }
             }
-            if let Some(slot) = empty {
+            if let Some(((_, device), slot)) = empty {
                 admissions.push(Admission { slot, key });
+                let load = loads
+                    .iter_mut()
+                    .find(|(ordinal, _)| *ordinal == device)
+                    .context("device load")?;
+                load.1 += count;
                 continue;
             }
             let mut victim = None::<((usize, usize), usize)>;
@@ -216,6 +247,43 @@ impl Policy {
             }
         }
         Ok(admissions)
+    }
+
+    /// This layer's load on every device of a slot class, sorted by device ordinal:
+    /// the ranking counts of the layer's experts resident there, in the table the
+    /// visit ranks by. `plan` adds the count of each admission it chooses, so later
+    /// admissions in one call see the load they add.
+    fn device_loads(
+        &self,
+        layer: usize,
+        class_slots: &[usize],
+        prefill: bool,
+    ) -> Result<Vec<(usize, usize)>> {
+        let ranking = if prefill { &self.total } else { &self.recent };
+        let counts = ranking.get(layer).context("cache layer")?;
+        let mut loads = Vec::<(usize, usize)>::new();
+        for &slot in class_slots {
+            let device = *self.devices.get(slot).context("cache slot device")?;
+            if !loads.iter().any(|&(ordinal, _)| ordinal == device) {
+                loads.push((device, 0));
+            }
+            let Some(resident) = self.resident.get(slot).context("cache slot")? else {
+                continue;
+            };
+            if resident.key.0 != layer {
+                continue;
+            }
+            let frequency = counts
+                .get(resident.key.1)
+                .context("resident expert frequency")?;
+            loads
+                .iter_mut()
+                .find(|(ordinal, _)| *ordinal == device)
+                .context("device load")?
+                .1 += frequency;
+        }
+        loads.sort_unstable();
+        Ok(loads)
     }
 
     fn install(&mut self, admission: Admission) -> Result<()> {
@@ -537,8 +605,9 @@ impl ExpertCache {
         for peer in &peers {
             peer.device.stream.synchronize()?;
         }
+        let devices = slots.iter().map(|slot| slot.device).collect();
         Ok(Self {
-            policy: Policy::new(experts_per_layer, classes, class_slots),
+            policy: Policy::new(experts_per_layer, classes, class_slots, devices),
             slots,
             staged_keys: vec![None; staged.len()],
             staged,
@@ -1115,7 +1184,7 @@ mod tests {
 
     #[test]
     fn admission_uses_physical_layer_frequency_and_pins_current_hits() -> Result<()> {
-        let mut policy = Policy::new([3, 3], vec![Some(0), Some(0)], vec![vec![0]]);
+        let mut policy = Policy::new([3, 3], vec![Some(0), Some(0)], vec![vec![0]], vec![0]);
         let mut group = [Group {
             expert: 0,
             routes: 0..1,
@@ -1145,7 +1214,7 @@ mod tests {
 
     #[test]
     fn prefill_keeps_prompt_experts_that_decode_would_evict() -> Result<()> {
-        let mut policy = Policy::new([2], vec![Some(0)], vec![vec![0]]);
+        let mut policy = Policy::new([2], vec![Some(0)], vec![vec![0]], vec![0]);
         let group = |expert, routes: Range<usize>| Group {
             expert,
             routes,
@@ -1182,7 +1251,7 @@ mod tests {
 
     #[test]
     fn several_admissions_take_distinct_slots_most_frequent_first() -> Result<()> {
-        let mut policy = Policy::new([4], vec![Some(0)], vec![vec![0, 1, 2]]);
+        let mut policy = Policy::new([4], vec![Some(0)], vec![vec![0, 1, 2]], vec![0, 0, 0]);
         let group = |expert, routes: Range<usize>| Group {
             expert,
             routes,
@@ -1216,12 +1285,61 @@ mod tests {
     }
 
     #[test]
+    fn admissions_balance_devices_by_layer_load() -> Result<()> {
+        // One class of four slots, two on each device; layers 0 and 1 share it.
+        let mut policy = Policy::new(
+            [4, 4],
+            vec![Some(0), Some(0)],
+            vec![vec![0, 1, 2, 3]],
+            vec![0, 0, 1, 1],
+        );
+        let group = |expert, routes: Range<usize>| Group {
+            expert,
+            routes,
+            cache_slot: None,
+            cache_device: 0,
+        };
+        // The first admission has no load to compare, so it takes device 0's first
+        // empty slot.
+        let mut groups = [group(0, 0..8)];
+        let admission = policy
+            .plan(0, 0, false, &mut groups, 1)?
+            .pop()
+            .context("hot layer 0 expert")?;
+        assert_eq!(admission.key, (0, 0));
+        assert_eq!(admission.slot, 0);
+        policy.install(admission)?;
+        // Layer 0 now has load 8 on device 0 and none on device 1, so its next
+        // admission takes the first empty slot on device 1 although device 0 still
+        // has slot 1 free.
+        let mut groups = [group(1, 0..4)];
+        let admission = policy
+            .plan(0, 0, false, &mut groups, 1)?
+            .pop()
+            .context("second layer 0 expert")?;
+        assert_eq!(admission.key, (0, 1));
+        assert_eq!(admission.slot, 2);
+        policy.install(admission)?;
+        // Layer 1 ranks by its own residents, so layer 0's load does not push it off
+        // device 0.
+        let mut groups = [group(0, 0..1)];
+        let admission = policy
+            .plan(1, 0, false, &mut groups, 1)?
+            .pop()
+            .context("layer 1 expert")?;
+        assert_eq!(admission.key, (1, 0));
+        assert_eq!(admission.slot, 1);
+        Ok(())
+    }
+
+    #[test]
     fn slot_classes_admit_and_evict_only_their_own_slots() -> Result<()> {
         // Layer 0 uses class 0 (slots 0-1), layer 1 class 1 (slot 2), layer 2 is uncached.
         let mut policy = Policy::new(
             [4, 4, 4],
             vec![Some(0), Some(1), None],
             vec![vec![0, 1], vec![2]],
+            vec![0, 0, 0],
         );
         let group = |expert, routes| {
             [Group {
@@ -1329,7 +1447,7 @@ mod tests {
             down.range().start + cached * 34 * width * hidden / 32,
         )?;
         let mut cache = ExpertCache {
-            policy: Policy::new([top], vec![Some(0)], vec![vec![0]]),
+            policy: Policy::new([top], vec![Some(0)], vec![vec![0]], vec![0]),
             slots: vec![Slot {
                 device: 0,
                 gate_up: device.matrix(&bytes, gate_gpu)?,
