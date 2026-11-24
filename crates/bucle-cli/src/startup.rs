@@ -18,7 +18,8 @@ pub(crate) struct ModelArgs {
     #[arg(long)]
     pub(crate) draft: Option<PathBuf>,
     /// Total context capacity in tokens, including generated tokens. By default, sized
-    /// from free VRAM on the used GPUs after keeping a minimum expert cache.
+    /// from total VRAM on the first GPU after keeping a desktop reserve and a minimum
+    /// expert cache.
     #[arg(long)]
     context: Option<usize>,
     /// Expert weight cache budget in MiB on the first GPU (CUDA device 0). Zero keeps
@@ -86,19 +87,51 @@ const DRAFTER_MIB: usize = 600;
 // 1080s, 2k-token decode ran 21.0 tokens/s with 4,096 MiB, 20.2 with 3,200 and 19.2
 // with 2,176 (docs/milestone-5-report.md), so 3 GiB trades about 4% for a longer context.
 const MIN_AUTO_CACHE_MIB: usize = 3072;
+// VRAM on GPU 0 assumed taken by the desktop and other processes. The automatic context
+// sizes from total VRAM, not free VRAM, because desktop use moved free VRAM by hundreds
+// of MiB between launches and with it the context (14,336, 10,240 and 9,216 tokens).
+// This machine measured about 630-970 MiB in use; 768 MiB is a round middle value, and
+// the expert cache absorbs any error at run time.
+const DESKTOP_RESERVE_MIB: usize = 768;
 const MIN_AUTO_CONTEXT: usize = 2048;
 // Peer GPUs keep this much VRAM for their desktop, CUDA context and work buffers.
 const PEER_RESERVE_MIB: usize = 1024;
 
-/// Free VRAM on a CUDA device, in MiB.
-fn free_mib(ordinal: usize) -> Result<usize> {
-    Ok(CudaContext::new(ordinal)?.mem_get_info()?.0 / (1024 * 1024))
+/// Free and total VRAM on a CUDA device, in MiB.
+fn vram_mib(ordinal: usize) -> Result<(usize, usize)> {
+    let (free, total) = CudaContext::new(ordinal)?.mem_get_info()?;
+    Ok((free / (1024 * 1024), total / (1024 * 1024)))
+}
+
+/// Automatic context capacity in tokens: what device 0's total VRAM leaves after the
+/// fixed engine cost, the desktop reserve and `keep_mib` of expert cache, rounded down
+/// to 1,024 tokens and capped at the model context. Total VRAM, so free VRAM churn from
+/// the desktop changes the expert cache instead of the context.
+fn auto_context_tokens(
+    total_mib: usize,
+    fixed_mib: usize,
+    keep_mib: usize,
+    bytes_per_token: usize,
+    model_context: usize,
+) -> Result<usize> {
+    let reserve = fixed_mib
+        .saturating_add(DESKTOP_RESERVE_MIB)
+        .saturating_add(keep_mib);
+    let spare = total_mib.saturating_sub(reserve);
+    let tokens = (spare * 1024 * 1024 / bytes_per_token.max(1)) / 1024 * 1024;
+    let context = tokens.min(model_context);
+    ensure!(
+        context >= MIN_AUTO_CONTEXT,
+        "too little VRAM on CUDA device 0 ({total_mib} MiB total) for a \
+         {MIN_AUTO_CONTEXT}-token context; set --context and --expert-cache-mib"
+    );
+    Ok(context)
 }
 
 /// Picks the context capacity and one expert cache budget per visible CUDA device.
 /// `context` fixes the capacity when given (the input subcommands know their run);
-/// otherwise it is sized from free VRAM on device 0. Explicit flags win; automatic
-/// values come from free VRAM.
+/// otherwise it is sized from total VRAM on device 0. Explicit flags win; automatic
+/// values come from free VRAM for the budgets.
 pub fn plan_memory(
     model: &Model,
     draft: bool,
@@ -113,8 +146,9 @@ pub fn plan_memory(
     let devices = usize::try_from(CudaContext::device_count().context("enumerate CUDA devices")?)
         .context("invalid CUDA device count")?;
     ensure!(devices > 0, "no CUDA devices available");
-    let free: Vec<usize> = (0..devices).map(free_mib).collect::<Result<_>>()?;
-    let available = free.first().copied().context("CUDA device 0")?;
+    let readings: Vec<(usize, usize)> = (0..devices).map(vram_mib).collect::<Result<_>>()?;
+    let free: Vec<usize> = readings.iter().map(|&(free, _)| free).collect();
+    let (_, total) = readings.first().copied().context("CUDA device 0")?;
     let fixed = FIXED_MIB + usize::from(draft) * DRAFTER_MIB;
     let per_token = CudaState::context_bytes_per_token(model)?;
     let context_mib = |tokens: usize| (tokens * per_token).div_ceil(1024 * 1024);
@@ -122,15 +156,7 @@ pub fn plan_memory(
         Some(context) => context,
         None => {
             let keep = expert_cache_mib.unwrap_or(MIN_AUTO_CACHE_MIB);
-            let spare = available.saturating_sub(fixed + keep);
-            let tokens = (spare * 1024 * 1024 / per_token.max(1)) / 1024 * 1024;
-            let context = tokens.min(model.context_length());
-            ensure!(
-                context >= MIN_AUTO_CONTEXT,
-                "too little free VRAM on CUDA device 0 ({available} MiB) for a \
-                 {MIN_AUTO_CONTEXT}-token context; set --context and --expert-cache-mib"
-            );
-            context
+            auto_context_tokens(total, fixed, keep, per_token, model.context_length())?
         }
     };
     let budgets = plan_budgets(&free, expert_cache_mib, fixed, context_mib(context))?;
@@ -205,6 +231,55 @@ pub fn print_expert_pool(state: &CudaState<'_>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const TOKEN_BYTES: usize = 64 * 1024;
+    const MODEL_CONTEXT: usize = 24_576;
+
+    /// The context a launch picks from the two device 0 readings `plan_memory` takes.
+    /// Free VRAM feeds only the expert budget; total VRAM sizes the context.
+    fn launch_context(free_mib: usize, total_mib: usize) -> Result<usize> {
+        assert!(free_mib <= total_mib, "free VRAM cannot exceed total");
+        auto_context_tokens(
+            total_mib,
+            FIXED_MIB,
+            MIN_AUTO_CACHE_MIB,
+            TOKEN_BYTES,
+            MODEL_CONTEXT,
+        )
+    }
+
+    #[test]
+    fn free_vram_churn_does_not_move_the_automatic_context() -> Result<()> {
+        // Two launches on the same 8 GiB card: the desktop left 6,600 MiB free, then
+        // 6,280 MiB. Both launches see 8,192 MiB total and pick 8,192 - 2,900 - 768 -
+        // 3,072 = 1,452 MiB, which is 23,232 tokens floored to 1,024.
+        let calm = launch_context(6600, 8192)?;
+        let busy = launch_context(6280, 8192)?;
+        assert_eq!(calm, 22_528);
+        assert_eq!(busy, 22_528);
+        Ok(())
+    }
+
+    #[test]
+    fn a_total_below_the_reserve_errors() {
+        // 6,000 MiB cannot hold 2,900 fixed, 768 desktop and 3,072 cache.
+        let result = auto_context_tokens(
+            6000,
+            FIXED_MIB,
+            MIN_AUTO_CACHE_MIB,
+            TOKEN_BYTES,
+            MODEL_CONTEXT,
+        );
+        let error = result.expect_err("a 6,000 MiB total cannot hold the reserve");
+        assert!(error.to_string().contains("too little VRAM"));
+    }
+
+    #[test]
+    fn a_large_card_caps_at_the_model_context() -> Result<()> {
+        let context = auto_context_tokens(24_576, 0, 0, TOKEN_BYTES, MODEL_CONTEXT)?;
+        assert_eq!(context, MODEL_CONTEXT);
+        Ok(())
+    }
 
     #[test]
     fn expert_budgets_cover_three_devices() -> Result<()> {

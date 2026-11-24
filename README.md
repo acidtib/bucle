@@ -88,12 +88,14 @@ is also used automatically with pipes. The right column hides automatically
 below 78 columns. Chat keeps the previous turns on the GPU.
 
 Both commands default to greedy generation. Add `--draft FILE.gguf` to use
-DSpark with greedy generation. The context and the expert caches are sized from
-free VRAM: the context takes what is left on the first GPU after the engine and
-a 3 GiB expert cache (about 25k tokens on a GTX 1080 running a desktop), and
-every other visible GPU joins the expert cache automatically with the VRAM it
-has free. Startup prints the chosen pool. Each token of context costs 64 KiB of
-first-GPU VRAM. Use `--context` and
+DSpark with greedy generation. The context is sized from the first GPU's total
+VRAM minus a 768 MiB desktop reserve, the engine and a 3 GiB expert cache (about
+21.5k tokens on a GTX 1080, 11k with the drafter loaded, and the same at every
+launch). GPU 0's expert cache then takes the free VRAM left after the engine and
+the context rows, so desktop use shrinks the cache rather than the context;
+every other visible GPU joins with the VRAM it has free. Startup prints the
+chosen pool. Each token of context costs 64 KiB of first-GPU VRAM. Use
+`--context` and
 `--expert-cache-mib` (GPU 0's budget; 0 keeps every expert on the CPU) to
 override them.
 
