@@ -129,7 +129,7 @@ provider to the project's `opencode.json`:
 
 Keep `limit.context` at or below the context the server prints at startup
 (also reported as `max_model_len` by `/v1/models`). The first turn
-prefills the whole prompt (about two minutes on two GTX 1080s); later turns
+prefills the whole prompt (about 45 s on two GTX 1080s); later turns
 reuse it and take seconds.
 
 ## Workspace layout
