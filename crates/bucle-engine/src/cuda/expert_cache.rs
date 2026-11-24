@@ -335,8 +335,73 @@ struct Peer {
     ordinal: usize,
     device: Device,
     input: Vector,
+    decode: DecodeHitPacket,
     buffers: HitBuffers,
     hits: bool,
+}
+
+/// One aligned copy for a peer's decode input, ranks and projection task tables.
+struct DecodeHitPacket {
+    host: PinnedHostSlice<u64>,
+    device: CudaSlice<u64>,
+    ranks_start: usize,
+    tasks_start: usize,
+    // On a launch error the download event may not cover this upload.
+    upload_without_download: bool,
+}
+
+impl DecodeHitPacket {
+    fn new(device: &Device, width: usize, top: usize) -> Result<Self> {
+        let ranks_start = width.div_ceil(2);
+        let tasks_start = ranks_start + top.div_ceil(2);
+        let words = tasks_start + 4 * top;
+        Ok(Self {
+            host: device.pinned(words)?,
+            device: device.buffer(words)?,
+            ranks_start,
+            tasks_start,
+            upload_without_download: false,
+        })
+    }
+
+    fn upload(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        downloaded: Option<&CudaEvent>,
+        input: &[f32],
+        ranks: &[u32],
+        tasks: &[u64],
+    ) -> Result<()> {
+        if self.upload_without_download {
+            stream.synchronize()?;
+        } else if let Some(downloaded) = downloaded {
+            downloaded.synchronize()?;
+        }
+        let host = self.host.as_mut_slice()?;
+        let (input_words, rest) = host.split_at_mut(self.ranks_start);
+        let (rank_words, task_words) = rest.split_at_mut(self.tasks_start - self.ranks_start);
+        ensure!(
+            input.len() <= input_words.len() * 2 && ranks.len() <= rank_words.len() * 2,
+            "peer decode packet rows"
+        );
+        // CUDA reads these words as the original FP32 and u32 arrays. The destination
+        // ranges are separately aligned, disjoint, and large enough by the check above.
+        unsafe {
+            input
+                .as_ptr()
+                .copy_to_nonoverlapping(input_words.as_mut_ptr().cast(), input.len());
+            ranks
+                .as_ptr()
+                .copy_to_nonoverlapping(rank_words.as_mut_ptr().cast(), ranks.len());
+        }
+        task_words
+            .get_mut(..tasks.len())
+            .context("peer decode task words")?
+            .copy_from_slice(tasks);
+        self.upload_without_download = true;
+        stream.memcpy_htod(&self.host, &mut self.device)?;
+        Ok(())
+    }
 }
 
 /// One device's share of the expert pool, for startup output.
@@ -583,19 +648,20 @@ impl ExpertCache {
                     .and_then(|index| class_of_format.get(index).copied().flatten())
             })
             .collect();
-        let routes = PREFILL_CHUNK
-            * model
-                .layers
-                .iter()
-                .map(|layer| layer.experts_used)
-                .max()
-                .unwrap_or(0);
+        let top = model
+            .layers
+            .iter()
+            .map(|layer| layer.experts_used)
+            .max()
+            .unwrap_or(0);
+        let routes = PREFILL_CHUNK * top;
         let peers = peer_devices
             .into_iter()
             .map(|(ordinal, device)| -> Result<Peer> {
                 Ok(Peer {
                     ordinal,
                     input: device.buffer(PREFILL_CHUNK * model.config.width)?,
+                    decode: DecodeHitPacket::new(&device, model.config.width, top)?,
                     buffers: HitBuffers::new(&device, model.config.width, routes)?,
                     device,
                     hits: false,
@@ -669,9 +735,14 @@ impl ExpertCache {
         for peer in &mut self.peers {
             peer.hits = hits.get(peer.ordinal).copied().unwrap_or(0) > 0;
             if peer.hits {
-                peer.device
-                    .stream
-                    .memcpy_htod(host_input, &mut peer.input)?;
+                let decode = if tokens == 1 {
+                    Some((host_input, &mut peer.decode))
+                } else {
+                    peer.device
+                        .stream
+                        .memcpy_htod(host_input, &mut peer.input)?;
+                    None
+                };
                 launch_device_hits(
                     &peer.device,
                     peer.ordinal,
@@ -679,6 +750,7 @@ impl ExpertCache {
                     work,
                     &mut peer.buffers,
                     &peer.input,
+                    decode,
                     config,
                     (top, tiled),
                 )?;
@@ -692,6 +764,7 @@ impl ExpertCache {
                 work,
                 buffers,
                 input,
+                None,
                 config,
                 (top, tiled),
             )?;
@@ -959,6 +1032,7 @@ fn launch_device_hits(
     work: &ExpertWork,
     buffers: &mut HitBuffers,
     input: &Vector,
+    mut decode: Option<(&[f32], &mut DecodeHitPacket)>,
     config: &Config,
     (top, tiled): (usize, bool),
 ) -> Result<()> {
@@ -1016,15 +1090,64 @@ fn launch_device_hits(
         .as_slice()?
         .get(..packed as usize)
         .context("GPU expert ranks")?;
-    device
-        .stream
-        .memcpy_htod(ranks, &mut buffers.device_ranks)?;
     let ordered = || tasks.iter().flatten();
     let words: Vec<u64> = ordered()
         .flat_map(|&(gate, _, run)| [gate, run])
         .chain(ordered().flat_map(|&(_, down, run)| [down, run]))
         .collect();
-    let words = device.stream.clone_htod(&words)?;
+    let shared_input = decode.is_some();
+    let ordinary_words;
+    let gathered;
+    let (input, device_ranks, words) = if let Some((host_input, packet)) = &mut decode {
+        let host_input = host_input
+            .get(..width as usize)
+            .context("peer decode input row")?;
+        packet.upload(
+            &device.stream,
+            buffers.downloaded.as_ref(),
+            host_input,
+            ranks,
+            &words,
+        )?;
+        // SAFETY: upload wrote one FP32 row and `packed` u32 ranks into disjoint,
+        // u64-aligned ranges. Both views are used only on the packet's stream.
+        let input =
+            unsafe { packet.device.transmute(width as usize) }.context("peer decode input view")?;
+        let rank_words = packet
+            .device
+            .try_slice(packet.ranks_start..packet.tasks_start)
+            .context("peer decode ranks range")?;
+        let device_ranks =
+            unsafe { rank_words.transmute(packed as usize) }.context("peer decode ranks view")?;
+        let tasks = packet
+            .device
+            .try_slice(packet.tasks_start..packet.tasks_start + words.len())
+            .context("peer decode task view")?;
+        (input, device_ranks, tasks)
+    } else {
+        device
+            .stream
+            .memcpy_htod(ranks, &mut buffers.device_ranks)?;
+        ordinary_words = device.stream.clone_htod(&words)?;
+        let mut rows = device.buffer(width as usize * packed as usize)?;
+        launch!(
+            device,
+            expert_gather,
+            grid(width.div_ceil(THREADS), packed, 0),
+            input,
+            &buffers.device_ranks,
+            &mut rows,
+            &0u32,
+            &width,
+            &top
+        );
+        gathered = rows;
+        (
+            gathered.as_view(),
+            buffers.device_ranks.as_view(),
+            ordinary_words.as_view(),
+        )
+    };
     let task_words = 2 * experts as usize;
     let tiled_words = 2 * tasks[0].len();
     // (start, end) word ranges and launch shapes of the tiled and per-row sets.
@@ -1039,29 +1162,17 @@ fn launch_device_hits(
         ),
     ];
 
-    let mut gathered = device.buffer(width as usize * packed as usize)?;
     let offset = 0u32;
-    launch!(
-        device,
-        expert_gather,
-        grid(width.div_ceil(THREADS), packed, 0),
-        input,
-        &buffers.device_ranks,
-        &mut gathered,
-        &offset,
-        &width,
-        &top
-    );
     let mut gates = device.buffer(gate_rows as usize * packed as usize)?;
     for (start, end, set_widest, set_experts, set_tiled) in sets {
         device.experts(
             gate_kind,
             &words.slice(start..end),
-            &gathered,
+            &input,
             &mut gates,
             (width, gate_rows),
             (set_widest, set_experts),
-            set_tiled,
+            (set_tiled, shared_input),
         )?;
     }
     let mut active = device.buffer(hidden as usize * packed as usize)?;
@@ -1080,11 +1191,11 @@ fn launch_device_hits(
         device.experts(
             down_kind,
             &words.slice(task_words + start..task_words + end),
-            &active,
+            &active.as_view(),
             &mut values,
             (hidden, width),
             (set_widest, set_experts),
-            set_tiled,
+            (set_tiled, false),
         )?;
     }
     launch!(
@@ -1092,7 +1203,7 @@ fn launch_device_hits(
         expert_scatter,
         grid(width.div_ceil(THREADS), packed, 0),
         &values,
-        &buffers.device_ranks,
+        &device_ranks,
         &mut buffers.device_output,
         &offset,
         &width
@@ -1123,6 +1234,9 @@ fn launch_device_hits(
     device.stream.memcpy_dtoh(&source, destination)?;
     // Spins instead of sleeping for the reason in `CudaState::visit_dense`.
     buffers.downloaded = Some(device.stream.record_event(None)?);
+    if let Some((_, packet)) = decode {
+        packet.upload_without_download = false;
+    }
     Ok(())
 }
 

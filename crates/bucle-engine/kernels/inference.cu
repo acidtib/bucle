@@ -476,20 +476,25 @@ struct ExpertTask {
 // All cached experts of a visit in one launch, blockIdx.z selecting the expert. Each
 // expert runs the same projection body as a single-matrix launch (with its rows as
 // `stored`), so outputs are bit-identical; only the launch count changes.
-#define GROUPED_ENTRY(name, body, tile)                                                         \
+#define GROUPED_ENTRY(name, body, tile, shared_input)                                           \
     extern "C" __global__ void name(const ExpertTask *tasks, const float *input, float *out, \
                                     uint width, uint rows) {                                 \
         const ExpertTask task = tasks[blockIdx.z];                                           \
         if (blockIdx.y * tile >= task.count) return;                                         \
-        body<tile>(task.weights, input + size_t(task.start) * width,                         \
+        const float *row = shared_input ? input : input + size_t(task.start) * width;        \
+        body<tile>(task.weights, row,                                                       \
                    out + size_t(task.start) * rows, width, rows, rows, task.count, 0.0f);    \
     }
-GROUPED_ENTRY(experts_q8r, project_q8r, 1)
-GROUPED_ENTRY(experts_batch_q8r, project_q8r, 4)
-GROUPED_ENTRY(experts_nv4r, project_nv4r, 1)
-GROUPED_ENTRY(experts_batch_nv4r, project_nv4r, 4)
-GROUPED_ENTRY(experts_mx8r, project_mx8r, 1)
-GROUPED_ENTRY(experts_batch_mx8r, project_mx8r, 4)
+GROUPED_ENTRY(experts_q8r, project_q8r, 1, false)
+GROUPED_ENTRY(experts_batch_q8r, project_q8r, 4, false)
+GROUPED_ENTRY(experts_nv4r, project_nv4r, 1, false)
+GROUPED_ENTRY(experts_batch_nv4r, project_nv4r, 4, false)
+GROUPED_ENTRY(experts_mx8r, project_mx8r, 1, false)
+GROUPED_ENTRY(experts_batch_mx8r, project_mx8r, 4, false)
+// A runtime stride raised NVFP4 register use from 40 to 43 on Pascal.
+GROUPED_ENTRY(experts_shared_q8r, project_q8r, 1, true)
+GROUPED_ENTRY(experts_shared_nv4r, project_nv4r, 1, true)
+GROUPED_ENTRY(experts_shared_mx8r, project_mx8r, 1, true)
 
 // Grouped tiled experts: blockIdx.y walks 64-token tiles of each expert's run.
 #define GROUPED_TILED_ENTRY(name, format)                                                       \

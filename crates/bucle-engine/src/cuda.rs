@@ -605,28 +605,40 @@ impl Device {
         &self,
         kind: u32,
         tasks: &CudaView<u64>,
-        input: &Vector,
+        input: &CudaView<f32>,
         out: &mut Vector,
         (width, rows): (u32, u32),
         (widest, experts): (u32, u32),
-        tiled: bool,
+        (tiled, shared_input): (bool, bool),
     ) -> Result<()> {
         if experts == 0 {
             return Ok(());
         }
         let (single, batched, tiled_kernel) = match kind {
             KIND_Q8_REPACKED => (
-                &self.experts_q8r,
+                if shared_input {
+                    &self.experts_shared_q8r
+                } else {
+                    &self.experts_q8r
+                },
                 &self.experts_batch_q8r,
                 &self.experts_tiled_q8r,
             ),
             KIND_NV4_REPACKED => (
-                &self.experts_nv4r,
+                if shared_input {
+                    &self.experts_shared_nv4r
+                } else {
+                    &self.experts_nv4r
+                },
                 &self.experts_batch_nv4r,
                 &self.experts_tiled_nv4r,
             ),
             KIND_MX8_REPACKED => (
-                &self.experts_mx8r,
+                if shared_input {
+                    &self.experts_shared_mx8r
+                } else {
+                    &self.experts_mx8r
+                },
                 &self.experts_batch_mx8r,
                 &self.experts_tiled_mx8r,
             ),
@@ -664,7 +676,8 @@ impl Device {
         args.arg(tasks).arg(input).arg(out).arg(&width).arg(&rows);
         // SAFETY: matches the grouped kernels' signature. Every task points at a live
         // slot of this format holding `rows` rows of `width`, and its run of packed rows
-        // lies inside `input` and `out`.
+        // lies inside `out`. The input rows are packed the same way unless a one-token
+        // visit supplies one shared row to all experts.
         unsafe { args.launch(config) }.context("grouped expert projection")?;
         Ok(())
     }
