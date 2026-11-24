@@ -28,6 +28,8 @@ use ratatui::{
 };
 use serde_json::Value;
 
+use bucle_engine::cuda::RouteCounts;
+
 use crate::session::{Channel, GenerationEvent, Options, Session};
 
 const BACKGROUND: Color = Color::Rgb(10, 10, 10);
@@ -40,17 +42,33 @@ const MIN_WIDE: u16 = 78;
 const CHAT_INSET: u16 = 3;
 const SPINNER_TICK: Duration = Duration::from_millis(100);
 
+pub(crate) struct DeviceInfo {
+    /// "GPU 0  GTX 1080" or "CPU  16 threads".
+    pub name: String,
+    /// Expert pool and memory lines, in display order.
+    pub details: Vec<String>,
+    /// CUDA ordinal for a GPU; None for the CPU, which computes every other route.
+    pub ordinal: Option<usize>,
+}
+
 pub(crate) struct SessionInfo {
     pub capacity: usize,
-    pub gpu: String,
+    pub pool: Vec<DeviceInfo>,
     pub draft: bool,
 }
 
 enum Update {
-    Decoding { context: usize, input: usize },
+    Decoding {
+        context: usize,
+        input: usize,
+        routes: RouteCounts,
+    },
     Text(Channel, String, Duration),
     Progress(Progress),
-    Done { phase: Phase, elapsed: Duration },
+    Done {
+        phase: Phase,
+        elapsed: Duration,
+    },
     Rejected(String),
     Failed(anyhow::Error),
 }
@@ -59,6 +77,7 @@ enum Update {
 struct Progress {
     generated: usize,
     context: usize,
+    routes: RouteCounts,
     elapsed: Duration,
     total_elapsed: Duration,
 }
@@ -84,6 +103,7 @@ struct Turn {
 
 struct ChatView {
     info: SessionInfo,
+    routes: RouteCounts,
     turns: Vec<Turn>,
     location: String,
     input: String,
@@ -148,23 +168,34 @@ fn generate(
             || cancel.load(Ordering::Relaxed),
             |event| {
                 let update = match event {
-                    GenerationEvent::Decoding { context, input } => {
+                    GenerationEvent::Decoding {
+                        context,
+                        input,
+                        routes,
+                    } => {
                         decode_start = Instant::now();
-                        Update::Decoding { context, input }
+                        Update::Decoding {
+                            context,
+                            input,
+                            routes,
+                        }
                     }
                     // Terminal chat declares no tools.
                     GenerationEvent::ToolCall(..) => return Ok(()),
                     GenerationEvent::Text(channel, text) => {
                         Update::Text(channel, text.to_owned(), start.elapsed())
                     }
-                    GenerationEvent::Progress { generated, context } => {
-                        Update::Progress(Progress {
-                            generated,
-                            context,
-                            elapsed: decode_start.elapsed(),
-                            total_elapsed: start.elapsed(),
-                        })
-                    }
+                    GenerationEvent::Progress {
+                        generated,
+                        context,
+                        routes,
+                    } => Update::Progress(Progress {
+                        generated,
+                        context,
+                        routes,
+                        elapsed: decode_start.elapsed(),
+                        total_elapsed: start.elapsed(),
+                    }),
                 };
                 updates.send(update).context("chat closed")
             },
@@ -230,6 +261,7 @@ impl ChatView {
     fn new(info: SessionInfo) -> Self {
         Self {
             info,
+            routes: RouteCounts::default(),
             turns: Vec::new(),
             location: env::current_dir()
                 .map_or_else(|_| String::new(), |path| working_location(&path)),
@@ -446,10 +478,15 @@ impl ChatView {
             return Ok(());
         };
         match update {
-            Update::Decoding { context, input } => {
+            Update::Decoding {
+                context,
+                input,
+                routes,
+            } => {
                 turn.phase = Phase::Decode;
                 turn.progress.context = context;
                 turn.input_tokens = input;
+                self.routes = routes;
             }
             Update::Text(Channel::Answer, text, elapsed) => {
                 turn.first_text.get_or_insert(elapsed);
@@ -458,7 +495,10 @@ impl ChatView {
             Update::Text(Channel::Reasoning, text, _) => {
                 turn.thinking.push_str(&display_text(&text));
             }
-            Update::Progress(progress) => turn.progress = progress,
+            Update::Progress(mut progress) => {
+                self.routes = std::mem::take(&mut progress.routes);
+                turn.progress = progress;
+            }
             Update::Done { phase, elapsed } => {
                 turn.progress.total_elapsed = elapsed;
                 turn.phase = phase;
@@ -721,7 +761,7 @@ impl ChatView {
         let heading = |text| Line::raw(text).bold();
         let value = |text: String| Line::styled(text, DIM);
         let used = 100.0 * filled as f64 / self.info.capacity as f64;
-        let lines = vec![
+        let mut lines = vec![
             heading("Session"),
             value(format!("{} turns", self.turns.len())),
             value(format!("{input} input tokens")),
@@ -731,17 +771,25 @@ impl ChatView {
             value(format!("{filled} / {} tokens", self.info.capacity)),
             value(format!("{used:.0}% used")),
             Line::default(),
-            heading("Runtime"),
-            value(self.info.gpu.clone()),
-            value(
-                if self.info.draft {
-                    "DSpark on"
-                } else {
-                    "DSpark off"
-                }
-                .to_owned(),
-            ),
+            heading("Pool"),
         ];
+        for device in &self.info.pool {
+            lines.push(Line::raw(device.name.as_str()).bold());
+            lines.extend(device.details.iter().map(|detail| value(detail.clone())));
+            let routes = match device.ordinal {
+                Some(ordinal) => self.routes.gpu.get(ordinal).copied().unwrap_or(0),
+                None => self.routes.cpu(),
+            };
+            lines.push(value(self.route_share(routes)));
+        }
+        lines.push(value(
+            if self.info.draft {
+                "DSpark on"
+            } else {
+                "DSpark off"
+            }
+            .to_owned(),
+        ));
         let content = Rect::new(
             area.x + 2,
             area.y + 2,
@@ -752,6 +800,18 @@ impl ChatView {
         if area.height >= 5 {
             let footer = Rect::new(content.x, area.bottom() - 2, content.width, 1);
             frame.render_widget(Paragraph::new(self.location.as_str()).style(DIM), footer);
+        }
+    }
+
+    /// Cumulative over the session, so the split settles as routes accumulate.
+    fn route_share(&self, routes: usize) -> String {
+        if self.routes.total == 0 {
+            "- of routes".to_owned()
+        } else {
+            format!(
+                "{:.0}% of routes",
+                100.0 * routes as f64 / self.routes.total as f64
+            )
         }
     }
 }
@@ -924,8 +984,31 @@ mod tests {
 
     use super::*;
 
-    fn contents(view: &mut ChatView, width: u16) -> Result<String> {
-        let mut terminal = Terminal::new(TestBackend::new(width, 26))?;
+    fn device(name: &str, details: &[&str], ordinal: Option<usize>) -> DeviceInfo {
+        DeviceInfo {
+            name: name.to_owned(),
+            details: details.iter().map(|line| (*line).to_owned()).collect(),
+            ordinal,
+        }
+    }
+
+    fn session_info(capacity: usize) -> SessionInfo {
+        SessionInfo {
+            capacity,
+            pool: vec![
+                device(
+                    "GPU 0  GTX 1080",
+                    &["624 experts, 3.0 GiB", "dense, KV", "7.1 / 8.0 GiB VRAM"],
+                    Some(0),
+                ),
+                device("CPU  16 threads", &["3072 experts mapped"], None),
+            ],
+            draft: false,
+        }
+    }
+
+    fn contents_at(view: &mut ChatView, width: u16, height: u16) -> Result<String> {
+        let mut terminal = Terminal::new(TestBackend::new(width, height))?;
         terminal.draw(|frame| view.draw(frame))?;
         Ok(terminal
             .backend()
@@ -937,13 +1020,13 @@ mod tests {
             .join("\n"))
     }
 
+    fn contents(view: &mut ChatView, width: u16) -> Result<String> {
+        contents_at(view, width, 26)
+    }
+
     #[test]
     fn transcript_keeps_step_stats_separate_from_session_totals() -> Result<()> {
-        let mut view = ChatView::new(SessionInfo {
-            capacity: 2048,
-            gpu: "2 x GTX 1080".to_owned(),
-            draft: false,
-        });
+        let mut view = ChatView::new(session_info(2048));
         for (index, count) in [38, 32].into_iter().enumerate() {
             view.turns.push(Turn {
                 prompt: format!("Question {}", index + 1),
@@ -958,6 +1041,7 @@ mod tests {
             view.update(Update::Decoding {
                 context: 40 + index * 12,
                 input: 40 - index * 28,
+                routes: RouteCounts::default(),
             })?;
             view.update(Update::Text(
                 Channel::Answer,
@@ -967,6 +1051,7 @@ mod tests {
             view.update(Update::Progress(Progress {
                 generated: count,
                 context: 100 + index * 55,
+                routes: RouteCounts::default(),
                 elapsed: Duration::from_secs(2),
                 total_elapsed: Duration::from_secs(3),
             }))?;
@@ -1000,6 +1085,49 @@ mod tests {
     }
 
     #[test]
+    fn pool_section_shows_each_devices_share_of_routes() -> Result<()> {
+        let mut view = ChatView::new(SessionInfo {
+            capacity: 2048,
+            pool: vec![
+                device(
+                    "GPU 0  GTX 1080",
+                    &["624 experts, 3.0 GiB", "dense, KV", "7.1 / 8.0 GiB VRAM"],
+                    Some(0),
+                ),
+                device(
+                    "GPU 1  GTX 1080",
+                    &["512 experts, 2.5 GiB", "6.4 / 8.0 GiB VRAM"],
+                    Some(1),
+                ),
+                device("CPU  16 threads", &["3072 experts mapped"], None),
+            ],
+            draft: false,
+        });
+        let empty = contents_at(&mut view, 104, 30)?;
+        assert!(empty.contains("- of routes"));
+        view.routes = RouteCounts {
+            gpu: vec![620, 180],
+            total: 1000,
+        };
+        let screen = contents_at(&mut view, 104, 30)?;
+        assert!(screen.contains("Pool") && !screen.contains("Runtime"));
+        assert!(screen.contains("GPU 0  GTX 1080"));
+        assert!(screen.contains("624 experts, 3.0 GiB"));
+        assert!(screen.contains("dense, KV"));
+        assert!(screen.contains("7.1 / 8.0 GiB VRAM"));
+        assert!(screen.contains("62% of routes"));
+        assert!(screen.contains("GPU 1  GTX 1080"));
+        assert!(screen.contains("512 experts, 2.5 GiB"));
+        assert!(screen.contains("6.4 / 8.0 GiB VRAM"));
+        assert!(screen.contains("18% of routes"));
+        assert!(screen.contains("CPU  16 threads"));
+        assert!(screen.contains("3072 experts mapped"));
+        assert!(screen.contains("20% of routes"));
+        assert!(screen.contains("DSpark off"));
+        Ok(())
+    }
+
+    #[test]
     fn composer_keeps_explicit_newlines_and_wraps_to_fit() {
         let draft = Composer::new("abcd\n\u{754c}ef\n", 8, 3);
         assert_eq!(draft.lines, ["abc", "d", "\u{754c}e", "f", ""]);
@@ -1010,11 +1138,7 @@ mod tests {
 
     #[test]
     fn composer_grows_and_transcript_scrolls_without_moving_the_footer() -> Result<()> {
-        let mut view = ChatView::new(SessionInfo {
-            capacity: 2048,
-            gpu: "GTX 1080".to_owned(),
-            draft: false,
-        });
+        let mut view = ChatView::new(session_info(2048));
         view.location = "~/Code/bucle".to_owned();
         for number in 0..10 {
             view.turns.push(Turn {
@@ -1046,11 +1170,7 @@ mod tests {
 
     #[test]
     fn working_indicators_only_show_while_busy() -> Result<()> {
-        let mut view = ChatView::new(SessionInfo {
-            capacity: 2048,
-            gpu: "GTX 1080".to_owned(),
-            draft: false,
-        });
+        let mut view = ChatView::new(session_info(2048));
         view.location = "~/Code/bucle".to_owned();
         view.turns.push(Turn {
             prompt: "Hello".to_owned(),
@@ -1095,11 +1215,7 @@ mod tests {
 
     #[test]
     fn thinking_can_be_opened_live_and_stays_available_after_answer() -> Result<()> {
-        let mut view = ChatView::new(SessionInfo {
-            capacity: 2048,
-            gpu: "GTX 1080".to_owned(),
-            draft: false,
-        });
+        let mut view = ChatView::new(session_info(2048));
         view.turns.push(Turn {
             prompt: "Hello".to_owned(),
             answer: String::new(),
@@ -1159,11 +1275,7 @@ mod tests {
 
     #[test]
     fn terminal_surfaces_use_reference_colors() -> Result<()> {
-        let mut view = ChatView::new(SessionInfo {
-            capacity: 2048,
-            gpu: "GTX 1080".to_owned(),
-            draft: false,
-        });
+        let mut view = ChatView::new(session_info(2048));
         let mut terminal = Terminal::new(TestBackend::new(104, 16))?;
         terminal.draw(|frame| view.draw(frame))?;
         let buffer = terminal.backend().buffer();

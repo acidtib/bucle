@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, ensure};
-use bucle_engine::cuda::CudaState;
+use bucle_engine::cuda::{CudaState, PoolDevice, RouteCounts};
 use bucle_tokens::{ChatTemplate, Sampler, Sampling, TextStream, Tokenizer};
 use serde_json::{Value, json};
 
@@ -37,6 +37,7 @@ pub(crate) enum GenerationEvent<'a> {
     Decoding {
         context: usize,
         input: usize,
+        routes: RouteCounts,
     },
     Text(Channel, &'a str),
     /// The index of a completed call among this reply's calls, and the call.
@@ -44,6 +45,7 @@ pub(crate) enum GenerationEvent<'a> {
     Progress {
         generated: usize,
         context: usize,
+        routes: RouteCounts,
     },
 }
 
@@ -114,6 +116,16 @@ impl<'model> Session<'model> {
     /// Context capacity in tokens, prompt and generation together.
     pub fn capacity(&self) -> usize {
         self.capacity
+    }
+
+    /// Every device that holds expert slots.
+    pub fn expert_pool(&self) -> Vec<PoolDevice> {
+        self.state.expert_pool()
+    }
+
+    /// Experts the routers can choose over all physical layers.
+    pub fn routed_experts(&self) -> usize {
+        self.state.routed_experts()
     }
 
     pub fn prepare<'a>(
@@ -278,6 +290,7 @@ impl<'model> Session<'model> {
         event(GenerationEvent::Decoding {
             context: self.cached.len(),
             input: self.cached.len() - prefix,
+            routes: self.state.route_counts(),
         })?;
         while generated < max_tokens && !stopped {
             if interrupted() {
@@ -315,6 +328,7 @@ impl<'model> Session<'model> {
             event(GenerationEvent::Progress {
                 generated,
                 context: self.cached.len(),
+                routes: self.state.route_counts(),
             })?;
         }
         // A length limit can cut a tool block short; return what it held as text.

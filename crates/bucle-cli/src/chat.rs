@@ -1,13 +1,14 @@
 use std::io::{self, BufRead, IsTerminal, Write};
 
 use anyhow::Result;
+use bucle_engine::cuda::PoolDevice;
 use bucle_tokens::Sampling;
 use clap::Args;
 use cudarc::driver::CudaContext;
 use serde_json::json;
 
 use crate::{
-    session::{Channel, Options},
+    session::{Channel, Options, Session},
     startup::{ModelArgs, with_session},
     tui,
 };
@@ -35,7 +36,7 @@ pub struct ChatArgs {
     plain: bool,
 }
 pub fn chat(args: &ChatArgs) -> Result<()> {
-    with_session(&args.model, |session, budget| {
+    with_session(&args.model, |session, _| {
         let options = Options {
             max_tokens: args.max_tokens,
             sampling: Sampling {
@@ -58,39 +59,14 @@ pub fn chat(args: &ChatArgs) -> Result<()> {
             && io::stdout().is_terminal()
             && std::env::var("TERM").is_ok_and(|term| term != "dumb")
         {
-            let name = |ordinal| -> Result<String> {
-                let name = CudaContext::new(ordinal)?.name()?;
-                Ok(name
-                    .strip_prefix("NVIDIA GeForce ")
-                    .unwrap_or(&name)
-                    .to_owned())
-            };
-            let mut ordinals = vec![0];
-            ordinals.extend(
-                budget
-                    .iter()
-                    .enumerate()
-                    .skip(1)
-                    .filter_map(|(ordinal, &mib)| (mib != 0).then_some(ordinal)),
-            );
-            let mut names = Vec::new();
-            for ordinal in ordinals {
-                names.push(name(ordinal)?);
-            }
-            let gpu = match names.as_slice() {
-                [name] => name.clone(),
-                [first, rest @ ..] if rest.iter().all(|name| name == first) => {
-                    format!("{} x {first}", names.len())
-                }
-                _ => names.join(" + "),
-            };
+            let pool = sidebar_pool(session)?;
             return tui::chat(
                 session,
                 &effort,
                 &options,
                 tui::SessionInfo {
                     capacity: session.capacity(),
-                    gpu,
+                    pool,
                     draft: args.model.draft.is_some() && args.temperature == 0.0,
                 },
             );
@@ -125,4 +101,66 @@ pub fn chat(args: &ChatArgs) -> Result<()> {
         }
         Ok(())
     })
+}
+
+const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+
+/// The sidebar's fixed device list, built once the session has allocated its VRAM.
+/// Route shares are read from the session later; this only describes the hardware.
+fn sidebar_pool(session: &Session<'_>) -> Result<Vec<tui::DeviceInfo>> {
+    let mut pool = session.expert_pool();
+    if !pool.iter().any(|device| device.ordinal == 0) {
+        // GPU 0 always holds the dense weights, K/V and context, even with no slots.
+        pool.insert(
+            0,
+            PoolDevice {
+                ordinal: 0,
+                slots: 0,
+                staging_slots: 0,
+                cache_mib: 0,
+            },
+        );
+    }
+    pool.sort_by_key(|device| device.ordinal);
+    let mut devices = Vec::with_capacity(pool.len() + 1);
+    for device in pool {
+        let context = CudaContext::new(device.ordinal)?;
+        let name = context.name()?;
+        let name = name.strip_prefix("NVIDIA GeForce ").unwrap_or(&name);
+        let (free, total) = context.mem_get_info()?;
+        let mut details = vec![format!(
+            "{} experts, {}",
+            device.slots,
+            cache_size(device.cache_mib)
+        )];
+        if device.ordinal == 0 {
+            details.push("dense, KV".to_owned());
+        }
+        details.push(format!(
+            "{:.1} / {:.1} GiB VRAM",
+            total.saturating_sub(free) as f64 / GIB,
+            total as f64 / GIB
+        ));
+        devices.push(tui::DeviceInfo {
+            name: format!("GPU {}  {name}", device.ordinal),
+            details,
+            ordinal: Some(device.ordinal),
+        });
+    }
+    let threads = std::thread::available_parallelism().map_or(1, |count| count.get());
+    devices.push(tui::DeviceInfo {
+        name: format!("CPU  {threads} threads"),
+        details: vec![format!("{} experts mapped", session.routed_experts())],
+        ordinal: None,
+    });
+    Ok(devices)
+}
+
+/// Cache budgets are chosen in MiB; show small ones there and larger ones in GiB.
+fn cache_size(mib: usize) -> String {
+    if mib < 1024 {
+        format!("{mib} MiB")
+    } else {
+        format!("{:.1} GiB", mib as f64 / 1024.0)
+    }
 }

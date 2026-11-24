@@ -347,6 +347,22 @@ struct Stage {
     lowest_free: usize,
 }
 
+/// Cumulative expert routes since the state was built, for the chat sidebar.
+#[derive(Clone, Default)]
+pub struct RouteCounts {
+    /// Routes computed on each CUDA ordinal's expert slots.
+    pub gpu: Vec<usize>,
+    /// Every expert route, including prefill and verified draft tokens.
+    pub total: usize,
+}
+
+impl RouteCounts {
+    /// Routes the CPU computed: the total minus every GPU's hits.
+    pub fn cpu(&self) -> usize {
+        self.total.saturating_sub(self.gpu.iter().sum())
+    }
+}
+
 pub struct CudaState<'a> {
     model: &'a Model,
     stage: Stage,
@@ -361,6 +377,9 @@ pub struct CudaState<'a> {
     capacity: usize,
     forced_routes: Option<Routes>,
     recorded_routes: Option<Vec<usize>>,
+    /// Cumulative expert routes since construction. The cache counts the GPU share;
+    /// this stays right without a cache too, where every route runs on the CPU.
+    routes: usize,
     timing: Timing,
     /// While verifying: the chunk's start position and its convolution inputs.
     pending: Option<(usize, PendingRows)>,
@@ -1205,6 +1224,7 @@ impl<'a> CudaState<'a> {
             capacity,
             forced_routes: None,
             recorded_routes: None,
+            routes: 0,
             timing,
             pending: None,
             drafter: None,
@@ -1385,6 +1405,30 @@ impl<'a> CudaState<'a> {
             .as_ref()
             .map(ExpertCache::pool)
             .unwrap_or_default()
+    }
+
+    /// Cumulative expert routes since this state was built. Without an expert cache
+    /// every route ran on the CPU and the GPU counts are empty.
+    pub fn route_counts(&self) -> RouteCounts {
+        let gpu = self
+            .stage
+            .expert_cache
+            .as_ref()
+            .map(|cache| cache.stats.device_hits.clone())
+            .unwrap_or_default();
+        RouteCounts {
+            gpu,
+            total: self.routes,
+        }
+    }
+
+    /// Experts the routers can choose over all physical layers.
+    pub fn routed_experts(&self) -> usize {
+        self.model
+            .layers
+            .iter()
+            .map(|layer| layer.router.rows())
+            .sum()
     }
 
     /// Feeds the first `rows` rows of the last chunk's taps to the drafter.
@@ -2058,6 +2102,10 @@ impl<'a> CudaState<'a> {
         let top = layer.experts_used;
         let routes = top * run.chunk.batch as usize;
         let handoff = run.handoff.as_mut().context("visit without dense phase")?;
+        // Every route runs somewhere; the cache reports the GPU share. Counted here,
+        // where the visit's routes are known, so the CPU share is right without a
+        // cache too.
+        self.routes += routes;
         let buffers = &mut run.buffers;
         let wait_begin = Instant::now();
         handoff.downloaded.synchronize()?;
@@ -2523,6 +2571,16 @@ mod tests {
                 ((state >> 16) as f32 - 32768.0) / 32768.0
             })
             .collect()
+    }
+
+    #[test]
+    fn route_counts_give_the_cpu_every_route_no_gpu_took() {
+        let counts = RouteCounts {
+            gpu: vec![120, 30],
+            total: 200,
+        };
+        assert_eq!(counts.cpu(), 50);
+        assert_eq!(RouteCounts::default().cpu(), 0);
     }
 
     fn near(actual: &[f32], expected: &[f32]) {
