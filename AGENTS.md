@@ -60,5 +60,5 @@ reference on purpose (precision, fusion, reduction order), say why in a comment 
 
 - Never commit model weights, GGUF or safetensors files, or tensor dumps (`compare-output/`).
 - No `Co-Authored-By`, "Generated with" or other agent attribution lines in commits or PRs.
-- Ask the human before pushing, before quality trade-offs (for example a lower dense precision),
-  downloads, system settings and hardware changes.
+- Commit and push gated work to main without asking. Ask the human before quality trade-offs (for
+  example a lower dense precision), downloads, system settings and hardware changes.
