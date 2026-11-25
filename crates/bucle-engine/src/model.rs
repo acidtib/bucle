@@ -44,20 +44,27 @@ pub(crate) struct Config {
     pub softcap: f32,
 }
 
-/// The stored format of the K/V cache. Both formats compute in FP32; F16 only halves
-/// the stored rows, converting each load and rounding each store.
+/// The stored format of the K/V cache. Every format computes attention in FP32: F16
+/// rounds each stored element, Q8 stores llama.cpp's Q8_0 (int8 codes and one FP16 scale
+/// per 32 consecutive elements of a row) and dequantizes each load.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KvFormat {
     F32,
     F16,
+    Q8,
 }
 
 impl KvFormat {
-    /// Bytes per stored K or V element.
-    pub fn element_bytes(self) -> usize {
+    /// Elements one Q8 scale covers.
+    pub const Q8_BLOCK: usize = 32;
+
+    /// Bytes of one stored K or V row of `width` elements. Q8 needs `width` to be a
+    /// multiple of [`Self::Q8_BLOCK`]; the CUDA state checks that when it allocates.
+    pub fn row_bytes(self, width: usize) -> usize {
         match self {
-            Self::F32 => std::mem::size_of::<f32>(),
-            Self::F16 => std::mem::size_of::<half::f16>(),
+            Self::F32 => width * std::mem::size_of::<f32>(),
+            Self::F16 => width * std::mem::size_of::<half::f16>(),
+            Self::Q8 => width + width / Self::Q8_BLOCK * std::mem::size_of::<half::f16>(),
         }
     }
 }
@@ -168,17 +175,15 @@ fn kv_bytes_per_token(
     slots: impl IntoIterator<Item = (bool, usize)>,
     format: KvFormat,
 ) -> Result<usize> {
-    let mut elements: usize = 0;
+    let mut bytes: usize = 0;
     for (sliding, width) in slots {
         if !sliding {
-            elements = elements
-                .checked_add(2 * width)
+            bytes = bytes
+                .checked_add(2 * format.row_bytes(width))
                 .context("KV cache size overflow")?;
         }
     }
-    elements
-        .checked_mul(format.element_bytes())
-        .context("KV cache size overflow")
+    Ok(bytes)
 }
 
 impl Model {
@@ -542,7 +547,7 @@ mod tests {
     }
 
     #[test]
-    fn context_bytes_per_token_halves_with_f16() -> Result<()> {
+    fn context_bytes_per_token_follows_the_format() -> Result<()> {
         // Eight full-attention slots of width 1,024 (64 KiB per token in F32), a ninth
         // of 512, and a sliding slot that stops at its window and adds nothing.
         let slots = (0..8)
@@ -550,9 +555,12 @@ mod tests {
             .chain([(true, 1024), (false, 512)])
             .collect::<Vec<_>>();
         let f32_bytes = kv_bytes_per_token(slots.iter().copied(), KvFormat::F32)?;
-        let f16_bytes = kv_bytes_per_token(slots, KvFormat::F16)?;
+        let f16_bytes = kv_bytes_per_token(slots.iter().copied(), KvFormat::F16)?;
+        let q8_bytes = kv_bytes_per_token(slots, KvFormat::Q8)?;
         assert_eq!(f32_bytes, (8 * 1024 + 512) * 2 * 4);
         assert_eq!(f16_bytes, f32_bytes / 2);
+        // One byte per element plus a two-byte scale per 32: 34/128 of F32.
+        assert_eq!(q8_bytes, f32_bytes * 34 / 128);
         Ok(())
     }
 }

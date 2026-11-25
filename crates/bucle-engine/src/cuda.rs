@@ -93,39 +93,113 @@ use weights::{
 enum KvBuffer {
     F32(Vector),
     F16(CudaSlice<Half>),
+    /// Q8_0 codes, and the FP16 scale of each 32 consecutive codes in a separate array
+    /// so the kernels' code loads stay aligned.
+    Q8 {
+        codes: CudaSlice<i8>,
+        scales: CudaSlice<Half>,
+    },
+}
+
+/// Launches the instantiation of a K/V kernel for the buffers' format. The K/V pair goes
+/// between the `before` and `after` arguments; Q8 passes key codes, key scales, value
+/// codes and value scales there.
+macro_rules! launch_kv {
+    ($device:expr, [$f32:ident, $f16:ident, $q8:ident], $grid:expr,
+     [$($before:expr),* $(,)?], $kv:expr, [$($after:expr),* $(,)?]) => {
+        match $kv {
+            (KvBuffer::F32(keys), KvBuffer::F32(values)) => {
+                launch!($device, $f32, $grid, $($before,)* keys, values, $($after),*)
+            }
+            (KvBuffer::F16(keys), KvBuffer::F16(values)) => {
+                launch!($device, $f16, $grid, $($before,)* keys, values, $($after),*)
+            }
+            (
+                KvBuffer::Q8 { codes: key_codes, scales: key_scales },
+                KvBuffer::Q8 { codes: value_codes, scales: value_scales },
+            ) => launch!(
+                $device, $q8, $grid, $($before,)* key_codes, key_scales, value_codes,
+                value_scales, $($after),*
+            ),
+            _ => bail!(concat!(stringify!($f32), " with mixed K/V formats")),
+        }
+    };
 }
 
 impl KvBuffer {
+    /// A cache of `len` elements in `format`. For Q8 the caller checks that rows are
+    /// whole scale blocks.
+    fn new(device: &Device, format: KvFormat, len: usize) -> Result<Self> {
+        Ok(match format {
+            KvFormat::F32 => Self::F32(device.buffer(len)?),
+            KvFormat::F16 => Self::F16(device.buffer(len)?),
+            KvFormat::Q8 => Self::Q8 {
+                codes: device.buffer(len)?,
+                scales: device.buffer(len / KvFormat::Q8_BLOCK)?,
+            },
+        })
+    }
+
     fn checkpoint(&self, device: &Device) -> Result<KvHost> {
         Ok(match self {
             Self::F32(values) => KvHost::F32(device.pinned(values.len())?),
             Self::F16(values) => KvHost::F16(device.pinned(values.len())?),
+            Self::Q8 { codes, scales } => KvHost::Q8 {
+                codes: device.pinned(codes.len())?,
+                scales: device.pinned(scales.len())?,
+            },
         })
     }
 
     fn save(&self, host: &mut KvHost, device: &Device) -> Result<()> {
+        let stream = &device.stream;
         match (self, host) {
-            (Self::F32(values), KvHost::F32(saved)) => device.stream.memcpy_dtoh(values, saved)?,
-            (Self::F16(values), KvHost::F16(saved)) => device.stream.memcpy_dtoh(values, saved)?,
+            (Self::F32(values), KvHost::F32(saved)) => stream.memcpy_dtoh(values, saved)?,
+            (Self::F16(values), KvHost::F16(saved)) => stream.memcpy_dtoh(values, saved)?,
+            (
+                Self::Q8 { codes, scales },
+                KvHost::Q8 {
+                    codes: c,
+                    scales: s,
+                },
+            ) => {
+                stream.memcpy_dtoh(codes, c)?;
+                stream.memcpy_dtoh(scales, s)?;
+            }
             _ => bail!("checkpoint K/V format mismatch"),
         }
         Ok(())
     }
 
     fn restore(&mut self, host: &KvHost, device: &Device) -> Result<()> {
+        let stream = &device.stream;
         match (self, host) {
-            (Self::F32(values), KvHost::F32(saved)) => device.stream.memcpy_htod(saved, values)?,
-            (Self::F16(values), KvHost::F16(saved)) => device.stream.memcpy_htod(saved, values)?,
+            (Self::F32(values), KvHost::F32(saved)) => stream.memcpy_htod(saved, values)?,
+            (Self::F16(values), KvHost::F16(saved)) => stream.memcpy_htod(saved, values)?,
+            (
+                Self::Q8 { codes, scales },
+                KvHost::Q8 {
+                    codes: c,
+                    scales: s,
+                },
+            ) => {
+                stream.memcpy_htod(c, codes)?;
+                stream.memcpy_htod(s, scales)?;
+            }
             _ => bail!("checkpoint K/V format mismatch"),
         }
         Ok(())
     }
 }
 
-/// Host-side checkpoint copy of a K or V cache, allocated in the buffer's element size.
+/// Host-side checkpoint copy of a K or V cache, in the buffer's format.
 enum KvHost {
     F32(PinnedHostSlice<f32>),
     F16(PinnedHostSlice<Half>),
+    Q8 {
+        codes: PinnedHostSlice<i8>,
+        scales: PinnedHostSlice<Half>,
+    },
 }
 
 struct Slot {
@@ -480,17 +554,15 @@ impl Device {
             .context("CUDA KV cache size overflow")?;
         let past = model.config.kernel - 1;
         let hidden = model.config.width;
+        // Q8 scales cover 32 consecutive channels of one row.
+        ensure!(
+            format != KvFormat::Q8 || kv.is_multiple_of(KvFormat::Q8_BLOCK),
+            "--kv-format q8_0 needs K/V widths that are multiples of {}, got {kv}",
+            KvFormat::Q8_BLOCK
+        );
         // Attention reads only positions already written by append_kv.
-        let (keys, values) = match format {
-            KvFormat::F32 => (
-                KvBuffer::F32(self.buffer(cache)?),
-                KvBuffer::F32(self.buffer(cache)?),
-            ),
-            KvFormat::F16 => (
-                KvBuffer::F16(self.buffer(cache)?),
-                KvBuffer::F16(self.buffer(cache)?),
-            ),
-        };
+        let keys = KvBuffer::new(self, format, cache)?;
+        let values = KvBuffer::new(self, format, cache)?;
         Ok(Slot {
             keys,
             values,
@@ -1029,29 +1101,16 @@ impl Device {
         values: &mut KvBuffer,
         (width, capacity, position, rows): (u32, u32, u32, u32),
     ) -> Result<()> {
-        let grid = grid(width.div_ceil(THREADS), rows, 0);
-        match (keys, values) {
-            (KvBuffer::F32(keys), KvBuffer::F32(values)) => {
-                launch!(
-                    self, append_kv, grid, k, v, keys, values, &width, &capacity, &position
-                );
-            }
-            (KvBuffer::F16(keys), KvBuffer::F16(values)) => {
-                launch!(
-                    self,
-                    append_kv_f16,
-                    grid,
-                    k,
-                    v,
-                    keys,
-                    values,
-                    &width,
-                    &capacity,
-                    &position
-                );
-            }
-            _ => bail!("append_kv with mixed K/V formats"),
-        }
+        // THREADS is whole warps and Q8 widths are whole blocks, so each warp of
+        // append_kv_q8 quantizes one block.
+        launch_kv!(
+            self,
+            [append_kv, append_kv_f16, append_kv_q8],
+            grid(width.div_ceil(THREADS), rows, 0),
+            [k, v],
+            (keys, values),
+            [&width, &capacity, &position]
+        );
         Ok(())
     }
 
@@ -1078,57 +1137,17 @@ impl Device {
             let tokens = TILED_QUERIES / group;
             let mut out = self.buffer(q.len())?;
             let grid = grid(kv_heads, batch.div_ceil(tokens), 0);
-            match (keys, values) {
-                (KvBuffer::F32(keys), KvBuffer::F32(values)) => {
-                    launch!(
-                        self,
-                        attend_tiled,
-                        grid,
-                        q,
-                        relative,
-                        sinks,
-                        table,
-                        keys,
-                        values,
-                        &mut out,
-                        &width,
-                        &heads,
-                        &kv_heads,
-                        &rel_width,
-                        &extent,
-                        &capacity,
-                        &window,
-                        &position,
-                        &batch,
-                        &tokens
-                    );
-                }
-                (KvBuffer::F16(keys), KvBuffer::F16(values)) => {
-                    launch!(
-                        self,
-                        attend_tiled_f16,
-                        grid,
-                        q,
-                        relative,
-                        sinks,
-                        table,
-                        keys,
-                        values,
-                        &mut out,
-                        &width,
-                        &heads,
-                        &kv_heads,
-                        &rel_width,
-                        &extent,
-                        &capacity,
-                        &window,
-                        &position,
-                        &batch,
-                        &tokens
-                    );
-                }
-                _ => bail!("attend with mixed K/V formats"),
-            }
+            launch_kv!(
+                self,
+                [attend_tiled, attend_tiled_f16, attend_tiled_q8],
+                grid,
+                [q, relative, sinks, table],
+                (keys, values),
+                [
+                    &mut out, &width, &heads, &kv_heads, &rel_width, &extent, &capacity, &window,
+                    &position, &batch, &tokens,
+                ]
+            );
             return Ok(out);
         }
         let splits = (position + batch).min(window).div_ceil(split);
@@ -1148,110 +1167,50 @@ impl Device {
                 block_dim: (THREADS, 1, 1),
                 shared_mem_bytes: 0,
             };
-            match (keys, values) {
-                (KvBuffer::F32(keys), KvBuffer::F32(values)) => {
-                    launch!(
-                        self,
-                        attend_split,
-                        grid,
-                        q,
-                        relative,
-                        sinks,
-                        table,
-                        keys,
-                        values,
-                        &mut partial,
-                        &width,
-                        &heads,
-                        &kv_heads,
-                        &rel_width,
-                        &extent,
-                        &capacity,
-                        &window,
-                        &position,
-                        &split
-                    );
-                }
-                (KvBuffer::F16(keys), KvBuffer::F16(values)) => {
-                    launch!(
-                        self,
-                        attend_split_f16,
-                        grid,
-                        q,
-                        relative,
-                        sinks,
-                        table,
-                        keys,
-                        values,
-                        &mut partial,
-                        &width,
-                        &heads,
-                        &kv_heads,
-                        &rel_width,
-                        &extent,
-                        &capacity,
-                        &window,
-                        &position,
-                        &split
-                    );
-                }
-                _ => bail!("attend_split with mixed K/V formats"),
-            }
+            launch_kv!(
+                self,
+                [attend_split, attend_split_f16, attend_split_q8],
+                grid,
+                [q, relative, sinks, table],
+                (keys, values),
+                [
+                    &mut partial,
+                    &width,
+                    &heads,
+                    &kv_heads,
+                    &rel_width,
+                    &extent,
+                    &capacity,
+                    &window,
+                    &position,
+                    &split,
+                ]
+            );
         } else {
             let grid = LaunchConfig {
                 grid_dim: (heads, batch, splits),
                 block_dim: (THREADS, 1, 1),
                 shared_mem_bytes: 0,
             };
-            match (keys, values) {
-                (KvBuffer::F32(keys), KvBuffer::F32(values)) => {
-                    launch!(
-                        self,
-                        attend,
-                        grid,
-                        q,
-                        relative,
-                        sinks,
-                        table,
-                        keys,
-                        values,
-                        &mut partial,
-                        &width,
-                        &heads,
-                        &kv_heads,
-                        &rel_width,
-                        &extent,
-                        &capacity,
-                        &window,
-                        &position,
-                        &split
-                    );
-                }
-                (KvBuffer::F16(keys), KvBuffer::F16(values)) => {
-                    launch!(
-                        self,
-                        attend_f16,
-                        grid,
-                        q,
-                        relative,
-                        sinks,
-                        table,
-                        keys,
-                        values,
-                        &mut partial,
-                        &width,
-                        &heads,
-                        &kv_heads,
-                        &rel_width,
-                        &extent,
-                        &capacity,
-                        &window,
-                        &position,
-                        &split
-                    );
-                }
-                _ => bail!("attend with mixed K/V formats"),
-            }
+            launch_kv!(
+                self,
+                [attend, attend_f16, attend_q8],
+                grid,
+                [q, relative, sinks, table],
+                (keys, values),
+                [
+                    &mut partial,
+                    &width,
+                    &heads,
+                    &kv_heads,
+                    &rel_width,
+                    &extent,
+                    &capacity,
+                    &window,
+                    &position,
+                    &split,
+                ]
+            );
         }
         let mut out = self.buffer(q.len())?;
         launch!(
@@ -2847,18 +2806,25 @@ mod tests {
         }
     }
 
-    /// K/V buffers in `format`, sized in elements.
     fn kv_buffers(device: &Device, format: KvFormat, len: usize) -> Result<(KvBuffer, KvBuffer)> {
-        Ok(match format {
-            KvFormat::F32 => (
-                KvBuffer::F32(device.buffer(len)?),
-                KvBuffer::F32(device.buffer(len)?),
-            ),
-            KvFormat::F16 => (
-                KvBuffer::F16(device.buffer(len)?),
-                KvBuffer::F16(device.buffer(len)?),
-            ),
-        })
+        Ok((
+            KvBuffer::new(device, format, len)?,
+            KvBuffer::new(device, format, len)?,
+        ))
+    }
+
+    /// `values` through llama.cpp's quantize_row_q8_0 and back: per 32 values, scale =
+    /// max |x| / 127 rounded to FP16, code = round(x / scale) with the FP32 scale.
+    fn q8_round_trip(values: &[f32]) -> Vec<f32> {
+        values
+            .chunks(KvFormat::Q8_BLOCK)
+            .flat_map(|block| {
+                let scale = block.iter().fold(0.0f32, |a, x| a.max(x.abs())) / 127.0;
+                let inverse = if scale != 0.0 { 1.0 / scale } else { 0.0 };
+                let stored = f32::from(f16::from_f32(scale));
+                block.iter().map(move |x| (x * inverse).round() * stored)
+            })
+            .collect()
     }
 
     fn dot(a: &[f32], b: &[f32]) -> f32 {
@@ -3562,8 +3528,11 @@ mod tests {
         ]
         .map(|x| x as u32);
         let mut outputs = Vec::new();
-        for format in [KvFormat::F32, KvFormat::F16] {
-            let (mut keys_gpu, mut values_gpu) = kv_buffers(device, format, width_kv * capacity)?;
+        // Q8 blocks need whole multiples of 32 channels per row.
+        let q8 = width_kv % KvFormat::Q8_BLOCK == 0;
+        let formats = [KvFormat::F32, KvFormat::F16, KvFormat::Q8];
+        for format in &formats[..if q8 { 3 } else { 2 }] {
+            let (mut keys_gpu, mut values_gpu) = kv_buffers(device, *format, width_kv * capacity)?;
             for &(offset, batch) in chunks.iter().filter(|&&(_, batch)| batch > 0) {
                 let range = offset * width_kv..(offset + batch) * width_kv;
                 let k = stream.clone_htod(&keys[range.clone()])?;
@@ -3594,47 +3563,60 @@ mod tests {
             )?;
             outputs.push(stream.clone_dtoh(&out)?);
         }
-        let mut expected = Vec::new();
-        for token in 0..batch {
-            for head in 0..heads {
-                let row = token * heads + head;
-                let q = &query[row * width..(row + 1) * width];
-                let rel = &relative[row * rel_width..(row + 1) * rel_width];
-                let kv_at = |distance| {
-                    (position + token - distance) * width_kv + (head / (heads / kv_heads)) * width
-                };
-                let scores: Vec<_> = (0..window.min(position + token + 1))
-                    .map(|distance| {
-                        let kv = kv_at(distance);
-                        let bias = if distance < extent {
-                            dot(
-                                rel,
-                                &table[distance * rel_width..(distance + 1) * rel_width],
-                            )
-                        } else {
-                            0.0
-                        };
-                        dot(q, &keys[kv..kv + width]) / (width as f32).sqrt() + bias - sinks[row]
-                    })
-                    .collect();
-                let max = scores.iter().copied().fold(0.0, f32::max);
-                let weights: Vec<_> = scores.iter().map(|x| (x - max).exp()).collect();
-                let total = (-max).exp() + weights.iter().sum::<f32>();
-                for channel in 0..width {
-                    expected.push(
-                        weights
-                            .iter()
-                            .enumerate()
-                            .map(|(distance, weight)| {
-                                weight / total * values[kv_at(distance) + channel]
-                            })
-                            .sum(),
-                    );
+        let reference = |keys: &[f32], values: &[f32]| {
+            let mut expected = Vec::new();
+            for token in 0..batch {
+                for head in 0..heads {
+                    let row = token * heads + head;
+                    let q = &query[row * width..(row + 1) * width];
+                    let rel = &relative[row * rel_width..(row + 1) * rel_width];
+                    let kv_at = |distance| {
+                        (position + token - distance) * width_kv
+                            + (head / (heads / kv_heads)) * width
+                    };
+                    let scores: Vec<_> = (0..window.min(position + token + 1))
+                        .map(|distance| {
+                            let kv = kv_at(distance);
+                            let bias = if distance < extent {
+                                dot(
+                                    rel,
+                                    &table[distance * rel_width..(distance + 1) * rel_width],
+                                )
+                            } else {
+                                0.0
+                            };
+                            dot(q, &keys[kv..kv + width]) / (width as f32).sqrt() + bias
+                                - sinks[row]
+                        })
+                        .collect();
+                    let max = scores.iter().copied().fold(0.0, f32::max);
+                    let weights: Vec<_> = scores.iter().map(|x| (x - max).exp()).collect();
+                    let total = (-max).exp() + weights.iter().sum::<f32>();
+                    for channel in 0..width {
+                        expected.push(
+                            weights
+                                .iter()
+                                .enumerate()
+                                .map(|(distance, weight)| {
+                                    weight / total * values[kv_at(distance) + channel]
+                                })
+                                .sum(),
+                        );
+                    }
                 }
             }
-        }
-        near(&outputs[0], &expected);
+            expected
+        };
+        near(&outputs[0], &reference(&keys, &values));
         near_half(&outputs[1], &outputs[0]);
+        // Q8 is exact against attention over the round-tripped rows: the kernels compute
+        // in FP32 on the same dequantized values.
+        if q8 {
+            near(
+                &outputs[2],
+                &reference(&q8_round_trip(&keys), &q8_round_trip(&values)),
+            );
+        }
         Ok(())
     }
 
@@ -3717,7 +3699,7 @@ mod tests {
         };
         let mut plain = Vec::new();
         let mut split_out = Vec::new();
-        for format in [KvFormat::F32, KvFormat::F16] {
+        for format in [KvFormat::F32, KvFormat::F16, KvFormat::Q8] {
             let (mut keys_gpu, mut values_gpu) = kv_buffers(device, format, width_kv * capacity)?;
             for &(offset, batch) in chunks.iter().filter(|&&(_, batch)| batch > 0) {
                 let range = offset * width_kv..(offset + batch) * width_kv;
@@ -3735,97 +3717,44 @@ mod tests {
             let mut candidate = device.buffer::<f32>(state_len)?;
             let mut reference_out = device.buffer::<f32>(width * heads * batch)?;
             let mut candidate_out = device.buffer::<f32>(width * heads * batch)?;
-            match (&keys_gpu, &values_gpu) {
-                (KvBuffer::F32(keys), KvBuffer::F32(values)) => {
-                    launch!(
-                        device,
-                        attend,
-                        block,
-                        &q_gpu,
-                        &relative_gpu,
-                        &sinks_gpu,
-                        &table_gpu,
-                        keys,
-                        values,
-                        &mut reference,
-                        &channel_width,
-                        &head_count,
-                        &kv_count,
-                        &bias_width,
-                        &bias_extent,
-                        &cap,
-                        &win,
-                        &pos,
-                        &split
-                    );
-                    launch!(
-                        device,
-                        attend_split,
-                        split_block,
-                        &q_gpu,
-                        &relative_gpu,
-                        &sinks_gpu,
-                        &table_gpu,
-                        keys,
-                        values,
-                        &mut candidate,
-                        &channel_width,
-                        &head_count,
-                        &kv_count,
-                        &bias_width,
-                        &bias_extent,
-                        &cap,
-                        &win,
-                        &pos,
-                        &split
-                    );
-                }
-                (KvBuffer::F16(keys), KvBuffer::F16(values)) => {
-                    launch!(
-                        device,
-                        attend_f16,
-                        block,
-                        &q_gpu,
-                        &relative_gpu,
-                        &sinks_gpu,
-                        &table_gpu,
-                        keys,
-                        values,
-                        &mut reference,
-                        &channel_width,
-                        &head_count,
-                        &kv_count,
-                        &bias_width,
-                        &bias_extent,
-                        &cap,
-                        &win,
-                        &pos,
-                        &split
-                    );
-                    launch!(
-                        device,
-                        attend_split_f16,
-                        split_block,
-                        &q_gpu,
-                        &relative_gpu,
-                        &sinks_gpu,
-                        &table_gpu,
-                        keys,
-                        values,
-                        &mut candidate,
-                        &channel_width,
-                        &head_count,
-                        &kv_count,
-                        &bias_width,
-                        &bias_extent,
-                        &cap,
-                        &win,
-                        &pos,
-                        &split
-                    );
-                }
-                _ => bail!("split attention with mixed K/V formats"),
-            }
+            launch_kv!(
+                device,
+                [attend, attend_f16, attend_q8],
+                block,
+                [&q_gpu, &relative_gpu, &sinks_gpu, &table_gpu],
+                (&keys_gpu, &values_gpu),
+                [
+                    &mut reference,
+                    &channel_width,
+                    &head_count,
+                    &kv_count,
+                    &bias_width,
+                    &bias_extent,
+                    &cap,
+                    &win,
+                    &pos,
+                    &split,
+                ]
+            );
+            launch_kv!(
+                device,
+                [attend_split, attend_split_f16, attend_split_q8],
+                split_block,
+                [&q_gpu, &relative_gpu, &sinks_gpu, &table_gpu],
+                (&keys_gpu, &values_gpu),
+                [
+                    &mut candidate,
+                    &channel_width,
+                    &head_count,
+                    &kv_count,
+                    &bias_width,
+                    &bias_extent,
+                    &cap,
+                    &win,
+                    &pos,
+                    &split,
+                ]
+            );
             launch!(
                 device,
                 attend_combine,
@@ -3849,10 +3778,12 @@ mod tests {
             plain.push(stream.clone_dtoh(&reference_out)?);
             split_out.push(stream.clone_dtoh(&candidate_out)?);
         }
-        // F32 keeps the exact check; F16 is allowed only the rounding in its stored rows.
+        // F32 and Q8 keep the exact split-against-plain check; F16 is allowed only the
+        // rounding in its stored rows.
         near(&split_out[0], &plain[0]);
         near_half(&plain[1], &plain[0]);
         near_half(&split_out[1], &plain[0]);
+        near(&split_out[2], &plain[2]);
         Ok(())
     }
 

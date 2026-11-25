@@ -124,8 +124,10 @@ on the same token IDs. Unpinned logit and routing differences are diagnostic
 only. Each route difference reports both rank-order and expert-set changes.
 
 The gates run `--kv-format f32`, the exact path with the same templated kernels.
-The script also accepts `--kv-format f16`, but then the 1e-4 and 2e-4 rows are
-diagnostic only and F16 quality is judged with `compare_logits_quality.py`. F16
+The script also accepts `--kv-format f16` and `q8_0`, but then the 1e-4 and 2e-4
+rows are diagnostic only and quality is judged with `compare_logits_quality.py`.
+Unpinned `decode` is free-running greedy decode, so after the first top-1 flip its
+rows compare logits for different text; judge it only up to that row. F16
 KV quality against the saved FP32 oracle on 2026-11-25 (UD-Q4_K_XL, cache off)
 measured with that tool: pinned mean KL 3e-8 to 6e-8 nats and 100% top-1;
 unpinned chat mean KL 2.4e-3, top-1 97.3%; wrap 1.4e-3, 100%; decode 1.4e-4,

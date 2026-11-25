@@ -761,7 +761,7 @@ extern "C" __global__ void conv_commit(const float *input, float *history, uint 
             input[size_t(token) * channels + channel];
 }
 
-// K/V storage is FP32 or IEEE half. Loads convert to float before any arithmetic and
+// K/V storage is FP32, IEEE half or Q8_0. Loads convert to float before any arithmetic and
 // stores round to nearest, so the dot products, softmax and value sums stay in FP32:
 // Pascal's FP16 math is slow and would change the kernels' precision.
 __device__ __forceinline__ float kv_load(const float *row, size_t index) {
@@ -775,6 +775,18 @@ __device__ __forceinline__ void kv_store(float *row, size_t index, float value) 
 }
 __device__ __forceinline__ void kv_store(__half *row, size_t index, float value) {
     row[index] = __float2half_rn(value);
+}
+
+// Q8_0 storage: llama.cpp's block_q8_0 (32 int8 codes and one FP16 scale) with the codes
+// and the scales in separate arrays, so a lane's four codes are one aligned 4-byte load.
+// Scale b covers elements 32b..32b+31 of the flat cache; the host requires K/V widths
+// that are multiples of 32, so a block never straddles a row.
+struct q8_kv {
+    const signed char *codes;
+    const __half *scales;
+};
+__device__ __forceinline__ float kv_load(q8_kv kv, size_t index) {
+    return float(kv.codes[index]) * __half2float(kv.scales[index / 32]);
 }
 
 // Four stored K/V channels converted to float. The half version is one 8-byte load,
@@ -796,6 +808,11 @@ __device__ __forceinline__ kv4 kv_load4(const __half *row, size_t index) {
         __half2float(__ushort_as_half(static_cast<unsigned short>(packed.y))),
         __half2float(__ushort_as_half(static_cast<unsigned short>(packed.y >> 16))),
     };
+}
+__device__ __forceinline__ kv4 kv_load4(q8_kv kv, size_t index) {
+    const char4 code = reinterpret_cast<const char4 *>(kv.codes)[index];
+    const float scale = __half2float(kv.scales[index / 8]);
+    return {code.x * scale, code.y * scale, code.z * scale, code.w * scale};
 }
 
 template <typename T>
@@ -820,14 +837,41 @@ extern "C" __global__ void append_kv_f16(const float *k, const float *v, __half 
     append_kv_impl(k, v, keys, values, width, capacity, position);
 }
 
+// Quantizes element `index` of a 32-element block held one per lane, as llama.cpp's
+// quantize_row_q8_0: scale = max |x| / 127 stored as FP16, code = round(x / scale) with
+// the FP32 scale.
+__device__ __forceinline__ void kv_quantize(signed char *codes, __half *scales, size_t index,
+                                            float x) {
+    float amax = fabsf(x);
+    for (uint offset = warp / 2; offset; offset /= 2)
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, offset));
+    const float scale = amax / 127.0f;
+    const float inverse = scale != 0.0f ? 1.0f / scale : 0.0f;
+    codes[index] = static_cast<signed char>(roundf(x * inverse));
+    if (index % 32 == 0) scales[index / 32] = __float2half_rn(scale);
+}
+
+// One warp per 32-channel block. Width is a multiple of 32, so warps exit whole.
+extern "C" __global__ void append_kv_q8(const float *k, const float *v, signed char *key_codes,
+                                        __half *key_scales, signed char *value_codes,
+                                        __half *value_scales, uint width, uint capacity,
+                                        uint position) {
+    const uint channel = blockIdx.x * blockDim.x + threadIdx.x;
+    if (channel >= width) return;
+    const size_t src = size_t(blockIdx.y) * width + channel;
+    const size_t dst = size_t((position + blockIdx.y) % capacity) * width + channel;
+    kv_quantize(key_codes, key_scales, dst, k[src]);
+    kv_quantize(value_codes, value_scales, dst, v[src]);
+}
+
 // Attention in splits (flash-decoding): blockIdx.z takes `split` consecutive distances
 // of one (token, head), so a decode token runs heads x splits blocks instead of one block
 // per head walking the whole window. Each split keeps the original online softmax and
 // writes its state (maximum, sum, weighted values); `attend_combine` merges the splits in
 // order. With one split the result is bit-identical to the former single-block kernel.
-template <typename T>
+template <typename KV>
 __device__ void attend_impl(const float *q, const float *relative, const float *sinks,
-                            const float *table, const T *keys, const T *values,
+                            const float *table, KV keys, KV values,
                             float *partial, uint width, uint heads, uint kv_heads,
                             uint rel_width, uint extent, uint capacity, uint window,
                             uint position, uint split) {
@@ -915,6 +959,18 @@ extern "C" __global__ void attend_f16(const float *q, const float *relative,
                 rel_width, extent, capacity, window, position, split);
 }
 
+extern "C" __global__ void attend_q8(const float *q, const float *relative,
+                                      const float *sinks, const float *table,
+                                      const signed char *key_codes, const __half *key_scales,
+                                      const signed char *value_codes, const __half *value_scales,
+                                      float *partial, uint width, uint heads, uint kv_heads,
+                                      uint rel_width, uint extent, uint capacity, uint window,
+                                      uint position, uint split) {
+    attend_impl(q, relative, sinks, table, q8_kv{key_codes, key_scales},
+                q8_kv{value_codes, value_scales}, partial, width, heads, kv_heads,
+                rel_width, extent, capacity, window, position, split);
+}
+
 // Split attention for decode and verification: one block per (KV head, token, split)
 // serves every query head of that KV head's GQA group, so each key and value row is read
 // once instead of once per query head. The block-per-head kernel took 5.3 ms of a decode
@@ -934,10 +990,10 @@ extern "C" __global__ void attend_f16(const float *q, const float *relative,
 constexpr uint split_group = 4;
 constexpr uint split_max = 32;
 
-template <typename T>
+template <typename KV>
 __device__ void attend_split_impl(const float *q, const float *relative,
                                   const float *sinks, const float *table,
-                                  const T *keys, const T *values,
+                                  KV keys, KV values,
                                   float *partial, uint width, uint heads,
                                   uint kv_heads, uint rel_width, uint extent,
                                   uint capacity, uint window, uint position,
@@ -1107,6 +1163,19 @@ extern "C" __global__ void attend_split_f16(const float *q, const float *relativ
                       kv_heads, rel_width, extent, capacity, window, position, split);
 }
 
+extern "C" __global__ void attend_split_q8(const float *q, const float *relative,
+                                            const float *sinks, const float *table,
+                                            const signed char *key_codes, const __half *key_scales,
+                                            const signed char *value_codes, const __half *value_scales,
+                                            float *partial, uint width, uint heads,
+                                            uint kv_heads, uint rel_width, uint extent,
+                                            uint capacity, uint window, uint position,
+                                            uint split) {
+    attend_split_impl(q, relative, sinks, table, q8_kv{key_codes, key_scales},
+                      q8_kv{value_codes, value_scales}, partial, width, heads,
+                      kv_heads, rel_width, extent, capacity, window, position, split);
+}
+
 // Prefill attention, flash style: one 128-thread block per (KV head, `tokens`
 // consecutive tokens) takes those tokens' query heads of that KV head (GQA), up to
 // `tiled_queries` rows, and walks the keys in 32-key tiles held in shared memory. Each
@@ -1130,10 +1199,10 @@ constexpr uint tiled_distances = tiled_queries + tiled_keys - 1;
 // One key per lane, and a 128-wide head is one float4 per lane.
 static_assert(tiled_keys == warp, "one key per lane");
 
-template <typename T>
+template <typename KV>
 __device__ void attend_tiled_impl(const float *q, const float *relative, const float *sinks,
-                                  const float *table, const T *keys,
-                                  const T *values, float *out, uint width, uint heads,
+                                  const float *table, KV keys,
+                                  KV values, float *out, uint width, uint heads,
                                   uint kv_heads, uint rel_width, uint extent, uint capacity,
                                   uint window, uint position, uint batch, uint tokens) {
     // Keys, then the same tile's values. Key rows are swizzled by float4 (column ^ row % 8)
@@ -1300,6 +1369,19 @@ extern "C" __global__ void attend_tiled_f16(const float *q, const float *relativ
                                             uint window, uint position, uint batch,
                                             uint tokens) {
     attend_tiled_impl(q, relative, sinks, table, keys, values, out, width, heads, kv_heads,
+                      rel_width, extent, capacity, window, position, batch, tokens);
+}
+
+extern "C" __global__ void attend_tiled_q8(const float *q, const float *relative,
+                                            const float *sinks, const float *table,
+                                            const signed char *key_codes, const __half *key_scales,
+                                            const signed char *value_codes, const __half *value_scales,
+                                            float *out, uint width, uint heads, uint kv_heads,
+                                            uint rel_width, uint extent, uint capacity,
+                                            uint window, uint position, uint batch,
+                                            uint tokens) {
+    attend_tiled_impl(q, relative, sinks, table, q8_kv{key_codes, key_scales},
+                      q8_kv{value_codes, value_scales}, out, width, heads, kv_heads,
                       rel_width, extent, capacity, window, position, batch, tokens);
 }
 

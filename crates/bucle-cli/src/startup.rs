@@ -16,6 +16,8 @@ use crate::session::Session;
 pub enum KvFormatArg {
     F32,
     F16,
+    #[value(name = "q8_0")]
+    Q8,
 }
 
 impl From<KvFormatArg> for KvFormat {
@@ -23,6 +25,7 @@ impl From<KvFormatArg> for KvFormat {
         match format {
             KvFormatArg::F32 => Self::F32,
             KvFormatArg::F16 => Self::F16,
+            KvFormatArg::Q8 => Self::Q8,
         }
     }
 }
@@ -46,8 +49,9 @@ pub(crate) struct ModelArgs {
     /// free VRAM.
     #[arg(long)]
     expert_cache_mib: Option<usize>,
-    /// K/V cache storage format. F16 (the default) halves K/V VRAM; F32 keeps full
-    /// precision. Both compute attention in FP32.
+    /// K/V cache storage format. F16 (the default) halves K/V VRAM, q8_0 stores 8-bit
+    /// codes with a scale per 32 (about a quarter of F32), F32 keeps full precision. All
+    /// compute attention in FP32.
     #[arg(long, value_enum, default_value = "f16")]
     kv_format: KvFormatArg,
 }

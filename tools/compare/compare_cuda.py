@@ -65,16 +65,17 @@ def main():
                         help="Native expert sidecar from bucle convert-experts, used by both devices.")
     parser.add_argument("--cpu-dir", type=Path, help="Directory for shared CPU oracle dumps.")
     parser.add_argument("--oracle-only", action="store_true", help="Generate only the CPU dumps.")
-    parser.add_argument("--kv-format", choices=("f32", "f16"), default="f32",
+    parser.add_argument("--kv-format", choices=("f32", "f16", "q8_0"), default="f32",
                         help="K/V cache format for CUDA runs. The 1e-4 and 2e-4 gates need "
-                             "the exact F32 path; F16 is diagnostic and judged with "
-                             "compare_logits_quality.py.")
+                             "the exact F32 path; F16 and Q8_0 are diagnostic and judged "
+                             "with compare_logits_quality.py.")
     parser.add_argument("--skip-unpinned", action="store_true")
     parser.add_argument("--reuse-cpu", action="store_true",
                         help="Reuse CPU dumps in --out only if model, prompts and oracle are unchanged.")
     args = parser.parse_args()
-    # F16 stores K/V at half precision, so the exact F32 oracle gates cannot pass; keep
-    # the same tables as diagnostics and judge F16 quality with compare_logits_quality.py.
+    # F16 and Q8_0 store K/V at reduced precision, so the exact F32 oracle gates cannot
+    # pass; keep the same tables as diagnostics and judge quality with
+    # compare_logits_quality.py.
     gate = args.kv_format == "f32"
     args.out.mkdir(parents=True, exist_ok=True)
     cpu_dir = args.cpu_dir or args.out
