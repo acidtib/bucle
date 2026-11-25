@@ -10,8 +10,8 @@ use anyhow::Result;
 use clap::Args;
 
 pub use chat::{ChatArgs, chat};
+pub use startup::{KvFormatArg, plan_memory, print_expert_pool};
 use startup::{ModelArgs, with_session};
-pub use startup::{plan_memory, print_expert_pool};
 
 #[derive(Args)]
 pub struct ServeArgs {

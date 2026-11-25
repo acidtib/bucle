@@ -117,6 +117,11 @@ struct Input {
     #[cfg(feature = "cuda")]
     #[arg(long)]
     expert_cache_mib: Option<usize>,
+    /// K/V cache storage format for --device cuda (default: f16). F16 halves K/V VRAM;
+    /// F32 keeps full precision. Both compute attention in FP32.
+    #[cfg(feature = "cuda")]
+    #[arg(long, value_enum)]
+    kv_format: Option<bucle_cli::KvFormatArg>,
 }
 
 trait Inference {
@@ -309,10 +314,19 @@ fn main() -> Result<()> {
             .context("too many tokens")?;
         let benchmark = matches!(command, Command::Bench { profile: true, .. });
         let draft = matches!(&command, Command::Bench { draft: Some(_), .. });
-        let (_, budgets) =
-            bucle_cli::plan_memory(&model, draft, Some(capacity), input.expert_cache_mib)?;
-        let mut state = bucle_engine::cuda::CudaState::with_expert_cache(
-            &model, capacity, benchmark, &budgets,
+        let format = input
+            .kv_format
+            .unwrap_or(bucle_cli::KvFormatArg::F16)
+            .into();
+        let (_, budgets) = bucle_cli::plan_memory(
+            &model,
+            draft,
+            Some(capacity),
+            input.expert_cache_mib,
+            format,
+        )?;
+        let mut state = bucle_engine::cuda::CudaState::with_expert_cache_format(
+            &model, capacity, benchmark, &budgets, format,
         )?;
         if let Command::Bench {
             draft: Some(path), ..
@@ -327,6 +341,11 @@ fn main() -> Result<()> {
     ensure!(
         input.expert_cache_mib.is_none_or(|budget| budget == 0),
         "--expert-cache-mib requires --device cuda"
+    );
+    #[cfg(feature = "cuda")]
+    ensure!(
+        input.kv_format.is_none(),
+        "--kv-format requires --device cuda"
     );
     run(&command, input, &mut model.state())
 }

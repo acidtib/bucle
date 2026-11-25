@@ -2,13 +2,19 @@
 
 use std::{sync::Arc, time::Instant};
 
+pub use crate::KvFormat;
+use crate::{Model, forward::check_route_coverage, model::Layer, state::Routes};
 use anyhow::{Context, Result, bail, ensure};
 use cudarc::driver::{
     CudaEvent, CudaSlice, CudaView, DevicePtr, DevicePtrMut, DeviceRepr, LaunchConfig,
     PinnedHostSlice, PushKernelArg, sys::CUevent_flags,
 };
 
-use crate::{Model, forward::check_route_coverage, model::Layer, state::Routes};
+/// Raw bits of one IEEE half, which the kernels read as `__half`. Cudarc implements
+/// `DeviceRepr` for `half::f16` only behind its `f16` feature, which would add
+/// dependencies for a type the host never reads.
+type Half = u16;
+
 /// Threads per block for the AttnRes mix, which runs one block per token.
 const MIX_THREADS: u32 = 1024;
 /// Unquantized matrices with at most this many rows use one block per row.
@@ -83,9 +89,48 @@ use weights::{
     LayerWeights, Matrix,
 };
 
+/// One K or V cache in its stored format. The variant picks the kernel instantiation.
+enum KvBuffer {
+    F32(Vector),
+    F16(CudaSlice<Half>),
+}
+
+impl KvBuffer {
+    fn checkpoint(&self, device: &Device) -> Result<KvHost> {
+        Ok(match self {
+            Self::F32(values) => KvHost::F32(device.pinned(values.len())?),
+            Self::F16(values) => KvHost::F16(device.pinned(values.len())?),
+        })
+    }
+
+    fn save(&self, host: &mut KvHost, device: &Device) -> Result<()> {
+        match (self, host) {
+            (Self::F32(values), KvHost::F32(saved)) => device.stream.memcpy_dtoh(values, saved)?,
+            (Self::F16(values), KvHost::F16(saved)) => device.stream.memcpy_dtoh(values, saved)?,
+            _ => bail!("checkpoint K/V format mismatch"),
+        }
+        Ok(())
+    }
+
+    fn restore(&mut self, host: &KvHost, device: &Device) -> Result<()> {
+        match (self, host) {
+            (Self::F32(values), KvHost::F32(saved)) => device.stream.memcpy_htod(saved, values)?,
+            (Self::F16(values), KvHost::F16(saved)) => device.stream.memcpy_htod(saved, values)?,
+            _ => bail!("checkpoint K/V format mismatch"),
+        }
+        Ok(())
+    }
+}
+
+/// Host-side checkpoint copy of a K or V cache, allocated in the buffer's element size.
+enum KvHost {
+    F32(PinnedHostSlice<f32>),
+    F16(PinnedHostSlice<Half>),
+}
+
 struct Slot {
-    keys: Vector,
-    values: Vector,
+    keys: KvBuffer,
+    values: KvBuffer,
     capacity: usize,
     conv: [Vector; 4],
 }
@@ -408,13 +453,19 @@ struct Checkpoint {
 #[derive(Default)]
 struct StageCheckpoint {
     /// (slot, keys, values) for each slot whose ring is shorter than the context.
-    rings: Vec<(usize, PinnedHostSlice<f32>, PinnedHostSlice<f32>)>,
+    rings: Vec<(usize, KvHost, KvHost)>,
     /// (slot, history index, history).
     conv: Vec<(usize, usize, PinnedHostSlice<f32>)>,
 }
 
 impl Device {
-    fn slot(&self, model: &Model, layer: &Layer, capacity: usize) -> Result<Slot> {
+    fn slot(
+        &self,
+        model: &Model,
+        layer: &Layer,
+        capacity: usize,
+        format: KvFormat,
+    ) -> Result<Slot> {
         // A chunk appends all K/V before attention, so leave room for its
         // future positions without evicting keys needed by its first token.
         let capacity = if layer.sliding {
@@ -430,8 +481,16 @@ impl Device {
         let past = model.config.kernel - 1;
         let hidden = model.config.width;
         // Attention reads only positions already written by append_kv.
-        let keys = self.buffer(cache)?;
-        let values = self.buffer(cache)?;
+        let (keys, values) = match format {
+            KvFormat::F32 => (
+                KvBuffer::F32(self.buffer(cache)?),
+                KvBuffer::F32(self.buffer(cache)?),
+            ),
+            KvFormat::F16 => (
+                KvBuffer::F16(self.buffer(cache)?),
+                KvBuffer::F16(self.buffer(cache)?),
+            ),
+        };
         Ok(Slot {
             keys,
             values,
@@ -961,16 +1020,52 @@ impl Device {
         Ok(out)
     }
 
-    /// Attention for `batch` queries at `position`. `inputs` are q, relative, sinks, the
-    /// relative bias table, keys and values; `shape` is (head width, heads, KV heads,
-    /// relative width, extent, KV capacity, window).
+    /// Appends `rows` of K and V at `position`, converting to the cache's stored type.
+    fn append_kv(
+        &self,
+        k: &Vector,
+        v: &Vector,
+        keys: &mut KvBuffer,
+        values: &mut KvBuffer,
+        (width, capacity, position, rows): (u32, u32, u32, u32),
+    ) -> Result<()> {
+        let grid = grid(width.div_ceil(THREADS), rows, 0);
+        match (keys, values) {
+            (KvBuffer::F32(keys), KvBuffer::F32(values)) => {
+                launch!(
+                    self, append_kv, grid, k, v, keys, values, &width, &capacity, &position
+                );
+            }
+            (KvBuffer::F16(keys), KvBuffer::F16(values)) => {
+                launch!(
+                    self,
+                    append_kv_f16,
+                    grid,
+                    k,
+                    v,
+                    keys,
+                    values,
+                    &width,
+                    &capacity,
+                    &position
+                );
+            }
+            _ => bail!("append_kv with mixed K/V formats"),
+        }
+        Ok(())
+    }
+
+    /// Attention for `batch` queries at `position`. `inputs` are q, relative, sinks and
+    /// the relative bias table; `shape` is (head width, heads, KV heads, relative width,
+    /// extent, KV capacity, window).
     fn attend(
         &self,
-        inputs: [&Vector; 6],
+        inputs: [&Vector; 4],
+        (keys, values): (&KvBuffer, &KvBuffer),
         shape: [u32; 7],
         (position, batch, split): (u32, u32, u32),
     ) -> Result<Vector> {
-        let [q, relative, sinks, table, keys, values] = inputs;
+        let [q, relative, sinks, table] = inputs;
         let [width, heads, kv_heads, rel_width, extent, capacity, window] = shape;
         let group = heads / kv_heads;
         if batch > SPLIT_BATCH
@@ -982,28 +1077,58 @@ impl Device {
             // block instead of once per (token, head).
             let tokens = TILED_QUERIES / group;
             let mut out = self.buffer(q.len())?;
-            launch!(
-                self,
-                attend_tiled,
-                grid(kv_heads, batch.div_ceil(tokens), 0),
-                q,
-                relative,
-                sinks,
-                table,
-                keys,
-                values,
-                &mut out,
-                &width,
-                &heads,
-                &kv_heads,
-                &rel_width,
-                &extent,
-                &capacity,
-                &window,
-                &position,
-                &batch,
-                &tokens
-            );
+            let grid = grid(kv_heads, batch.div_ceil(tokens), 0);
+            match (keys, values) {
+                (KvBuffer::F32(keys), KvBuffer::F32(values)) => {
+                    launch!(
+                        self,
+                        attend_tiled,
+                        grid,
+                        q,
+                        relative,
+                        sinks,
+                        table,
+                        keys,
+                        values,
+                        &mut out,
+                        &width,
+                        &heads,
+                        &kv_heads,
+                        &rel_width,
+                        &extent,
+                        &capacity,
+                        &window,
+                        &position,
+                        &batch,
+                        &tokens
+                    );
+                }
+                (KvBuffer::F16(keys), KvBuffer::F16(values)) => {
+                    launch!(
+                        self,
+                        attend_tiled_f16,
+                        grid,
+                        q,
+                        relative,
+                        sinks,
+                        table,
+                        keys,
+                        values,
+                        &mut out,
+                        &width,
+                        &heads,
+                        &kv_heads,
+                        &rel_width,
+                        &extent,
+                        &capacity,
+                        &window,
+                        &position,
+                        &batch,
+                        &tokens
+                    );
+                }
+                _ => bail!("attend with mixed K/V formats"),
+            }
             return Ok(out);
         }
         let splits = (position + batch).min(window).div_ceil(split);
@@ -1018,57 +1143,115 @@ impl Device {
         {
             // One block per KV head serves its whole GQA group, so each K/V row is
             // fetched once instead of once per query head.
-            launch!(
-                self,
-                attend_split,
-                LaunchConfig {
-                    grid_dim: (kv_heads, batch, splits),
-                    block_dim: (THREADS, 1, 1),
-                    shared_mem_bytes: 0,
-                },
-                q,
-                relative,
-                sinks,
-                table,
-                keys,
-                values,
-                &mut partial,
-                &width,
-                &heads,
-                &kv_heads,
-                &rel_width,
-                &extent,
-                &capacity,
-                &window,
-                &position,
-                &split
-            );
+            let grid = LaunchConfig {
+                grid_dim: (kv_heads, batch, splits),
+                block_dim: (THREADS, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            match (keys, values) {
+                (KvBuffer::F32(keys), KvBuffer::F32(values)) => {
+                    launch!(
+                        self,
+                        attend_split,
+                        grid,
+                        q,
+                        relative,
+                        sinks,
+                        table,
+                        keys,
+                        values,
+                        &mut partial,
+                        &width,
+                        &heads,
+                        &kv_heads,
+                        &rel_width,
+                        &extent,
+                        &capacity,
+                        &window,
+                        &position,
+                        &split
+                    );
+                }
+                (KvBuffer::F16(keys), KvBuffer::F16(values)) => {
+                    launch!(
+                        self,
+                        attend_split_f16,
+                        grid,
+                        q,
+                        relative,
+                        sinks,
+                        table,
+                        keys,
+                        values,
+                        &mut partial,
+                        &width,
+                        &heads,
+                        &kv_heads,
+                        &rel_width,
+                        &extent,
+                        &capacity,
+                        &window,
+                        &position,
+                        &split
+                    );
+                }
+                _ => bail!("attend_split with mixed K/V formats"),
+            }
         } else {
-            launch!(
-                self,
-                attend,
-                LaunchConfig {
-                    grid_dim: (heads, batch, splits),
-                    block_dim: (THREADS, 1, 1),
-                    shared_mem_bytes: 0,
-                },
-                q,
-                relative,
-                sinks,
-                table,
-                keys,
-                values,
-                &mut partial,
-                &width,
-                &heads,
-                &kv_heads,
-                &rel_width,
-                &extent,
-                &capacity,
-                &window,
-                &position,
-                &split
-            );
+            let grid = LaunchConfig {
+                grid_dim: (heads, batch, splits),
+                block_dim: (THREADS, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            match (keys, values) {
+                (KvBuffer::F32(keys), KvBuffer::F32(values)) => {
+                    launch!(
+                        self,
+                        attend,
+                        grid,
+                        q,
+                        relative,
+                        sinks,
+                        table,
+                        keys,
+                        values,
+                        &mut partial,
+                        &width,
+                        &heads,
+                        &kv_heads,
+                        &rel_width,
+                        &extent,
+                        &capacity,
+                        &window,
+                        &position,
+                        &split
+                    );
+                }
+                (KvBuffer::F16(keys), KvBuffer::F16(values)) => {
+                    launch!(
+                        self,
+                        attend_f16,
+                        grid,
+                        q,
+                        relative,
+                        sinks,
+                        table,
+                        keys,
+                        values,
+                        &mut partial,
+                        &width,
+                        &heads,
+                        &kv_heads,
+                        &rel_width,
+                        &extent,
+                        &capacity,
+                        &window,
+                        &position,
+                        &split
+                    );
+                }
+                _ => bail!("attend with mixed K/V formats"),
+            }
         }
         let mut out = self.buffer(q.len())?;
         launch!(
@@ -1136,31 +1319,36 @@ impl Device {
 
 impl<'a> CudaState<'a> {
     /// VRAM each token of context capacity adds on the engine's device: K/V rows in the
-    /// full-attention slots. Sliding-window rings stop growing at the window and belong
-    /// to the fixed cost.
-    pub fn context_bytes_per_token(model: &Model) -> Result<usize> {
-        let mut floats = 0;
-        for &layer in model.schedule.physical_by_slot() {
-            let layer = model.layers.get(layer).context("invalid slot layer")?;
-            if !layer.sliding {
-                floats += 2 * layer.kv_width();
-            }
-        }
-        Ok(floats * std::mem::size_of::<f32>())
+    /// full-attention slots, stored in `format`. Sliding-window rings stop growing at
+    /// the window and belong to the fixed cost.
+    pub fn context_bytes_per_token(model: &Model, format: KvFormat) -> Result<usize> {
+        model.context_bytes_per_token(format)
     }
 
+    /// Builds a CUDA state with an F32 K/V cache.
     pub fn new(model: &'a Model, capacity: usize, benchmark: bool) -> Result<Self> {
         Self::with_expert_cache(model, capacity, benchmark, &[])
     }
 
     /// `expert_cache_mib` holds one expert budget per CUDA device, indexed by ordinal.
     /// A zero budget leaves that device out of the expert pool, and a peer needs a
-    /// cache on device 0.
+    /// cache on device 0. The K/V cache is F32.
     pub fn with_expert_cache(
         model: &'a Model,
         capacity: usize,
         benchmark: bool,
         expert_cache_mib: &[usize],
+    ) -> Result<Self> {
+        Self::with_expert_cache_format(model, capacity, benchmark, expert_cache_mib, KvFormat::F32)
+    }
+
+    /// Like `with_expert_cache`, with an explicit K/V storage format.
+    pub fn with_expert_cache_format(
+        model: &'a Model,
+        capacity: usize,
+        benchmark: bool,
+        expert_cache_mib: &[usize],
+        format: KvFormat,
     ) -> Result<Self> {
         // `max_past` in the convolution kernels keeps the history ring in registers.
         ensure!(
@@ -1244,6 +1432,7 @@ impl<'a> CudaState<'a> {
                         model,
                         model.layers.get(layer).context("invalid slot layer")?,
                         capacity,
+                        format,
                     )
                     .with_context(|| {
                         format!("could not allocate CUDA cache slot {slot} for context {capacity}")
@@ -1334,8 +1523,8 @@ impl<'a> CudaState<'a> {
                 if slot.capacity < self.capacity {
                     saved.rings.push((
                         index,
-                        stage.device.pinned(slot.keys.len())?,
-                        stage.device.pinned(slot.values.len())?,
+                        slot.keys.checkpoint(&stage.device)?,
+                        slot.values.checkpoint(&stage.device)?,
                     ));
                 }
                 for (history_index, history) in slot.conv.iter().enumerate() {
@@ -1359,8 +1548,8 @@ impl<'a> CudaState<'a> {
         let stream = &stage.device.stream;
         for (index, keys, values) in &mut checkpoint.stage.rings {
             let slot = stage.slots.get(*index).context("checkpoint slot")?;
-            stream.memcpy_dtoh(&slot.keys, keys)?;
-            stream.memcpy_dtoh(&slot.values, values)?;
+            slot.keys.save(keys, &stage.device)?;
+            slot.values.save(values, &stage.device)?;
         }
         for (index, history_index, saved) in &mut checkpoint.stage.conv {
             let history = stage
@@ -1398,8 +1587,8 @@ impl<'a> CudaState<'a> {
         let stream = &stage.device.stream;
         for (index, keys, values) in &checkpoint.stage.rings {
             let slot = stage.slots.get_mut(*index).context("checkpoint slot")?;
-            stream.memcpy_htod(keys, &mut slot.keys)?;
-            stream.memcpy_htod(values, &mut slot.values)?;
+            slot.keys.restore(keys, &stage.device)?;
+            slot.values.restore(values, &stage.device)?;
         }
         for (index, history_index, saved) in &checkpoint.stage.conv {
             let history = stage
@@ -1985,27 +2174,16 @@ impl<'a> CudaState<'a> {
         };
         let kv_width = head_width * kv_heads;
         let capacity = slot.capacity as u32;
-        launch!(
-            device,
-            append_kv,
-            grid(kv_width.div_ceil(THREADS), chunk.batch, 0),
+        device.append_kv(
             &k,
             &v,
             &mut slot.keys,
             &mut slot.values,
-            &kv_width,
-            &capacity,
-            &chunk.position
-        );
+            (kv_width, capacity, chunk.position, chunk.batch),
+        )?;
         let attention = device.attend(
-            [
-                &q,
-                &relative,
-                &sinks,
-                &weights.relative_bias,
-                &slot.keys,
-                &slot.values,
-            ],
+            [&q, &relative, &sinks, &weights.relative_bias],
+            (&slot.keys, &slot.values),
             [
                 head_width, heads, kv_heads, rel_width, extent, capacity, window,
             ],
@@ -2652,6 +2830,35 @@ mod tests {
                 "{index}: {actual} vs {expected}"
             );
         }
+    }
+
+    /// Half's epsilon (2^-10) bounds each stored K/V element's relative error. A
+    /// 128-wide dot, its softmax and the value sum can accumulate a few dozen of them,
+    /// so allow 32 epsilons (3.1%) against the F32 result. The kernels convert on load
+    /// and never compute in half, so a larger difference is a bug, not storage rounding.
+    fn near_half(actual: &[f32], expected: &[f32]) {
+        let tolerance = 32.0 * f32::from(f16::EPSILON);
+        assert_eq!(actual.len(), expected.len());
+        for (index, (&actual, &expected)) in actual.iter().zip(expected).enumerate() {
+            assert!(
+                (actual - expected).abs() < tolerance * (1.0 + expected.abs()),
+                "{index}: {actual} vs {expected}"
+            );
+        }
+    }
+
+    /// K/V buffers in `format`, sized in elements.
+    fn kv_buffers(device: &Device, format: KvFormat, len: usize) -> Result<(KvBuffer, KvBuffer)> {
+        Ok(match format {
+            KvFormat::F32 => (
+                KvBuffer::F32(device.buffer(len)?),
+                KvBuffer::F32(device.buffer(len)?),
+            ),
+            KvFormat::F16 => (
+                KvBuffer::F16(device.buffer(len)?),
+                KvBuffer::F16(device.buffer(len)?),
+            ),
+        })
     }
 
     fn dot(a: &[f32], b: &[f32]) -> f32 {
@@ -3332,33 +3539,11 @@ mod tests {
         let keys = samples(44, width_kv * (position + batch));
         let values = samples(45, width_kv * (position + batch));
         let stream = &device.stream;
-        let mut keys_gpu = device.buffer::<f32>(width_kv * capacity)?;
-        let mut values_gpu = device.buffer::<f32>(width_kv * capacity)?;
         let total = position + batch;
         let chunks = [
             (0, total.min(capacity)),
             (capacity, total.saturating_sub(capacity)),
         ];
-        for (offset, batch) in chunks.into_iter().filter(|&(_, batch)| batch > 0) {
-            let range = offset * width_kv..(offset + batch) * width_kv;
-            let k = stream.clone_htod(&keys[range.clone()])?;
-            let v = stream.clone_htod(&values[range])?;
-            let width = width_kv as u32;
-            let cap = capacity as u32;
-            let pos = offset as u32;
-            launch!(
-                device,
-                append_kv,
-                grid(width.div_ceil(THREADS), batch as u32, 0),
-                &k,
-                &v,
-                &mut keys_gpu,
-                &mut values_gpu,
-                &width,
-                &cap,
-                &pos
-            );
-        }
         let q = stream.clone_htod(&query)?;
         let relative_gpu = stream.clone_htod(&relative)?;
         let sinks_gpu = stream.clone_htod(&sinks)?;
@@ -3376,28 +3561,39 @@ mod tests {
             width, heads, kv_heads, rel_width, extent, capacity, window, position,
         ]
         .map(|x| x as u32);
-        // A split of 3 distances exercises several splits, a partial last split and
-        // splits past a token's context.
-        let out = device.attend(
-            [
-                &q,
-                &relative_gpu,
-                &sinks_gpu,
-                &table_gpu,
-                &keys_gpu,
-                &values_gpu,
-            ],
-            [
-                channel_count,
-                head_count,
-                kv_count,
-                bias_width,
-                bias_extent,
-                cap,
-                win,
-            ],
-            (pos, batch as u32, 3),
-        )?;
+        let mut outputs = Vec::new();
+        for format in [KvFormat::F32, KvFormat::F16] {
+            let (mut keys_gpu, mut values_gpu) = kv_buffers(device, format, width_kv * capacity)?;
+            for &(offset, batch) in chunks.iter().filter(|&&(_, batch)| batch > 0) {
+                let range = offset * width_kv..(offset + batch) * width_kv;
+                let k = stream.clone_htod(&keys[range.clone()])?;
+                let v = stream.clone_htod(&values[range])?;
+                device.append_kv(
+                    &k,
+                    &v,
+                    &mut keys_gpu,
+                    &mut values_gpu,
+                    (width_kv as u32, cap, offset as u32, batch as u32),
+                )?;
+            }
+            // A split of 3 distances exercises several splits, a partial last split and
+            // splits past a token's context.
+            let out = device.attend(
+                [&q, &relative_gpu, &sinks_gpu, &table_gpu],
+                (&keys_gpu, &values_gpu),
+                [
+                    channel_count,
+                    head_count,
+                    kv_count,
+                    bias_width,
+                    bias_extent,
+                    cap,
+                    win,
+                ],
+                (pos, batch as u32, 3),
+            )?;
+            outputs.push(stream.clone_dtoh(&out)?);
+        }
         let mut expected = Vec::new();
         for token in 0..batch {
             for head in 0..heads {
@@ -3437,7 +3633,8 @@ mod tests {
                 }
             }
         }
-        near(&stream.clone_dtoh(&out)?, &expected);
+        near(&outputs[0], &expected);
+        near_half(&outputs[1], &outputs[0]);
         Ok(())
     }
 
@@ -3482,33 +3679,11 @@ mod tests {
         let keys = samples(54, width_kv * (position + batch));
         let values = samples(55, width_kv * (position + batch));
         let stream = &device.stream;
-        let mut keys_gpu = device.buffer::<f32>(width_kv * capacity)?;
-        let mut values_gpu = device.buffer::<f32>(width_kv * capacity)?;
         let total = position + batch;
         let chunks = [
             (0, total.min(capacity)),
             (capacity, total.saturating_sub(capacity)),
         ];
-        for (offset, batch) in chunks.into_iter().filter(|&(_, batch)| batch > 0) {
-            let range = offset * width_kv..(offset + batch) * width_kv;
-            let k = stream.clone_htod(&keys[range.clone()])?;
-            let v = stream.clone_htod(&values[range])?;
-            let width_kv = width_kv as u32;
-            let cap = capacity as u32;
-            let pos = offset as u32;
-            launch!(
-                device,
-                append_kv,
-                grid(width_kv.div_ceil(THREADS), batch as u32, 0),
-                &k,
-                &v,
-                &mut keys_gpu,
-                &mut values_gpu,
-                &width_kv,
-                &cap,
-                &pos
-            );
-        }
         let q_gpu = stream.clone_htod(&query)?;
         let relative_gpu = stream.clone_htod(&relative)?;
         let sinks_gpu = stream.clone_htod(&sinks)?;
@@ -3528,10 +3703,6 @@ mod tests {
         .map(|x| x as u32);
         let splits = total.min(window).div_ceil(split);
         let state_len = batch * heads * splits * (width + 2);
-        let mut reference = device.buffer::<f32>(state_len)?;
-        let mut candidate = device.buffer::<f32>(state_len)?;
-        let mut reference_out = device.buffer::<f32>(width * heads * batch)?;
-        let mut candidate_out = device.buffer::<f32>(width * heads * batch)?;
         let split = split as u32;
         let splits = splits as u32;
         let block = LaunchConfig {
@@ -3539,76 +3710,149 @@ mod tests {
             block_dim: (THREADS, 1, 1),
             shared_mem_bytes: 0,
         };
-        launch!(
-            device,
-            attend,
-            block,
-            &q_gpu,
-            &relative_gpu,
-            &sinks_gpu,
-            &table_gpu,
-            &keys_gpu,
-            &values_gpu,
-            &mut reference,
-            &channel_width,
-            &head_count,
-            &kv_count,
-            &bias_width,
-            &bias_extent,
-            &cap,
-            &win,
-            &pos,
-            &split
-        );
-        launch!(
-            device,
-            attend_split,
-            LaunchConfig {
-                grid_dim: (kv_count, batch as u32, splits),
-                block_dim: (THREADS, 1, 1),
-                shared_mem_bytes: 0,
-            },
-            &q_gpu,
-            &relative_gpu,
-            &sinks_gpu,
-            &table_gpu,
-            &keys_gpu,
-            &values_gpu,
-            &mut candidate,
-            &channel_width,
-            &head_count,
-            &kv_count,
-            &bias_width,
-            &bias_extent,
-            &cap,
-            &win,
-            &pos,
-            &split
-        );
-        launch!(
-            device,
-            attend_combine,
-            grid(head_count, batch as u32, 0),
-            &reference,
-            &mut reference_out,
-            &channel_width,
-            &head_count,
-            &splits
-        );
-        launch!(
-            device,
-            attend_combine,
-            grid(head_count, batch as u32, 0),
-            &candidate,
-            &mut candidate_out,
-            &channel_width,
-            &head_count,
-            &splits
-        );
-        near(
-            &stream.clone_dtoh(&candidate_out)?,
-            &stream.clone_dtoh(&reference_out)?,
-        );
+        let split_block = LaunchConfig {
+            grid_dim: (kv_count, batch as u32, splits),
+            block_dim: (THREADS, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let mut plain = Vec::new();
+        let mut split_out = Vec::new();
+        for format in [KvFormat::F32, KvFormat::F16] {
+            let (mut keys_gpu, mut values_gpu) = kv_buffers(device, format, width_kv * capacity)?;
+            for &(offset, batch) in chunks.iter().filter(|&&(_, batch)| batch > 0) {
+                let range = offset * width_kv..(offset + batch) * width_kv;
+                let k = stream.clone_htod(&keys[range.clone()])?;
+                let v = stream.clone_htod(&values[range])?;
+                device.append_kv(
+                    &k,
+                    &v,
+                    &mut keys_gpu,
+                    &mut values_gpu,
+                    (width_kv as u32, cap, offset as u32, batch as u32),
+                )?;
+            }
+            let mut reference = device.buffer::<f32>(state_len)?;
+            let mut candidate = device.buffer::<f32>(state_len)?;
+            let mut reference_out = device.buffer::<f32>(width * heads * batch)?;
+            let mut candidate_out = device.buffer::<f32>(width * heads * batch)?;
+            match (&keys_gpu, &values_gpu) {
+                (KvBuffer::F32(keys), KvBuffer::F32(values)) => {
+                    launch!(
+                        device,
+                        attend,
+                        block,
+                        &q_gpu,
+                        &relative_gpu,
+                        &sinks_gpu,
+                        &table_gpu,
+                        keys,
+                        values,
+                        &mut reference,
+                        &channel_width,
+                        &head_count,
+                        &kv_count,
+                        &bias_width,
+                        &bias_extent,
+                        &cap,
+                        &win,
+                        &pos,
+                        &split
+                    );
+                    launch!(
+                        device,
+                        attend_split,
+                        split_block,
+                        &q_gpu,
+                        &relative_gpu,
+                        &sinks_gpu,
+                        &table_gpu,
+                        keys,
+                        values,
+                        &mut candidate,
+                        &channel_width,
+                        &head_count,
+                        &kv_count,
+                        &bias_width,
+                        &bias_extent,
+                        &cap,
+                        &win,
+                        &pos,
+                        &split
+                    );
+                }
+                (KvBuffer::F16(keys), KvBuffer::F16(values)) => {
+                    launch!(
+                        device,
+                        attend_f16,
+                        block,
+                        &q_gpu,
+                        &relative_gpu,
+                        &sinks_gpu,
+                        &table_gpu,
+                        keys,
+                        values,
+                        &mut reference,
+                        &channel_width,
+                        &head_count,
+                        &kv_count,
+                        &bias_width,
+                        &bias_extent,
+                        &cap,
+                        &win,
+                        &pos,
+                        &split
+                    );
+                    launch!(
+                        device,
+                        attend_split_f16,
+                        split_block,
+                        &q_gpu,
+                        &relative_gpu,
+                        &sinks_gpu,
+                        &table_gpu,
+                        keys,
+                        values,
+                        &mut candidate,
+                        &channel_width,
+                        &head_count,
+                        &kv_count,
+                        &bias_width,
+                        &bias_extent,
+                        &cap,
+                        &win,
+                        &pos,
+                        &split
+                    );
+                }
+                _ => bail!("split attention with mixed K/V formats"),
+            }
+            launch!(
+                device,
+                attend_combine,
+                grid(head_count, batch as u32, 0),
+                &reference,
+                &mut reference_out,
+                &channel_width,
+                &head_count,
+                &splits
+            );
+            launch!(
+                device,
+                attend_combine,
+                grid(head_count, batch as u32, 0),
+                &candidate,
+                &mut candidate_out,
+                &channel_width,
+                &head_count,
+                &splits
+            );
+            plain.push(stream.clone_dtoh(&reference_out)?);
+            split_out.push(stream.clone_dtoh(&candidate_out)?);
+        }
+        // F32 keeps the exact check; F16 is allowed only the rounding in its stored rows.
+        near(&split_out[0], &plain[0]);
+        near_half(&plain[1], &plain[0]);
+        near_half(&split_out[1], &plain[0]);
         Ok(())
     }
 

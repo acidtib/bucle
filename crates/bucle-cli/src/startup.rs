@@ -1,12 +1,31 @@
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, ensure};
-use bucle_engine::{Model, cuda::CudaState};
+use bucle_engine::{
+    Model,
+    cuda::{CudaState, KvFormat},
+};
 use bucle_tokens::{ChatTemplate, Tokenizer};
 use clap::Args;
 use cudarc::driver::CudaContext;
 
 use crate::session::Session;
+
+/// K/V cache storage format selected by `--kv-format`.
+#[derive(Clone, Copy, Debug, clap::ValueEnum)]
+pub enum KvFormatArg {
+    F32,
+    F16,
+}
+
+impl From<KvFormatArg> for KvFormat {
+    fn from(format: KvFormatArg) -> Self {
+        match format {
+            KvFormatArg::F32 => Self::F32,
+            KvFormatArg::F16 => Self::F16,
+        }
+    }
+}
 
 #[derive(Args)]
 pub(crate) struct ModelArgs {
@@ -27,6 +46,10 @@ pub(crate) struct ModelArgs {
     /// free VRAM.
     #[arg(long)]
     expert_cache_mib: Option<usize>,
+    /// K/V cache storage format. F16 (the default) halves K/V VRAM; F32 keeps full
+    /// precision. Both compute attention in FP32.
+    #[arg(long, value_enum, default_value = "f16")]
+    kv_format: KvFormatArg,
 }
 
 pub(crate) fn with_session(
@@ -42,11 +65,13 @@ pub(crate) fn with_session(
     }
     let tokenizer = Tokenizer::load(&args.model)?;
     let template = ChatTemplate::new(tokenizer.chat_template())?;
+    let format = args.kv_format.into();
     let (context, budgets) = plan_memory(
         &model,
         args.draft.is_some(),
         args.context,
         args.expert_cache_mib,
+        format,
     )?;
     eprintln!(
         "Context {context} tokens{}",
@@ -56,13 +81,13 @@ pub(crate) fn with_session(
             ""
         }
     );
-    let mut state = CudaState::with_expert_cache(&model, context, false, &budgets)
-        .with_context(|| {
-            format!(
-                "allocate CUDA state for {context} tokens with expert cache budgets {budgets:?} MiB; \
-                 reduce --context or --expert-cache-mib if VRAM is low"
-            )
-        })?;
+    let state = CudaState::with_expert_cache_format(&model, context, false, &budgets, format);
+    let mut state = state.with_context(|| {
+        format!(
+            "allocate CUDA state for {context} tokens with expert cache budgets {budgets:?} MiB; \
+             reduce --context or --expert-cache-mib if VRAM is low"
+        )
+    })?;
     if let Some(draft) = &args.draft {
         state
             .attach_drafter(draft)
@@ -79,7 +104,7 @@ pub(crate) fn with_session(
 // cache: dense weights, sliding-window rings, work buffers and the CUDA context. A
 // 15,754-token request peaked at 2.1 GB of it on a GTX 1080 with 64-token prefill
 // chunks; 256-token chunks add about 290 MiB and two chunks in flight (#31) about 130 MiB.
-// This leaves about 370 MiB spare.
+// This leaves about 370 MiB spare. Measured with F32 sliding-window rings.
 // The DSpark drafter adds its own.
 const FIXED_MIB: usize = 2900;
 const DRAFTER_MIB: usize = 600;
@@ -137,6 +162,7 @@ pub fn plan_memory(
     draft: bool,
     context: Option<usize>,
     expert_cache_mib: Option<usize>,
+    format: KvFormat,
 ) -> Result<(usize, Vec<usize>)> {
     // SAFETY: This only probes for a loadable CUDA driver.
     ensure!(
@@ -150,7 +176,7 @@ pub fn plan_memory(
     let free: Vec<usize> = readings.iter().map(|&(free, _)| free).collect();
     let (_, total) = readings.first().copied().context("CUDA device 0")?;
     let fixed = FIXED_MIB + usize::from(draft) * DRAFTER_MIB;
-    let per_token = CudaState::context_bytes_per_token(model)?;
+    let per_token = CudaState::context_bytes_per_token(model, format)?;
     let context_mib = |tokens: usize| (tokens * per_token).div_ceil(1024 * 1024);
     let context = match context {
         Some(context) => context,

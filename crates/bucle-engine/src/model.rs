@@ -44,6 +44,24 @@ pub(crate) struct Config {
     pub softcap: f32,
 }
 
+/// The stored format of the K/V cache. Both formats compute in FP32; F16 only halves
+/// the stored rows, converting each load and rounding each store.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KvFormat {
+    F32,
+    F16,
+}
+
+impl KvFormat {
+    /// Bytes per stored K or V element.
+    pub fn element_bytes(self) -> usize {
+        match self {
+            Self::F32 => std::mem::size_of::<f32>(),
+            Self::F16 => std::mem::size_of::<half::f16>(),
+        }
+    }
+}
+
 pub(crate) struct Layer {
     pub sliding: bool,
     pub heads: usize,
@@ -143,6 +161,24 @@ impl Metadata<'_> {
         );
         Ok(value)
     }
+}
+
+/// Bytes per token from each slot's `(sliding, K/V width)`, excluding sliding rings.
+fn kv_bytes_per_token(
+    slots: impl IntoIterator<Item = (bool, usize)>,
+    format: KvFormat,
+) -> Result<usize> {
+    let mut elements: usize = 0;
+    for (sliding, width) in slots {
+        if !sliding {
+            elements = elements
+                .checked_add(2 * width)
+                .context("KV cache size overflow")?;
+        }
+    }
+    elements
+        .checked_mul(format.element_bytes())
+        .context("KV cache size overflow")
 }
 
 impl Model {
@@ -455,6 +491,21 @@ impl Model {
             .collect()
     }
 
+    /// Bytes of full-attention K/V each token of context capacity adds in `format`.
+    /// Sliding-window rings stop at the window and belong to the fixed cost.
+    pub fn context_bytes_per_token(&self, format: KvFormat) -> Result<usize> {
+        let slots = self
+            .schedule
+            .physical_by_slot()
+            .iter()
+            .map(|&layer| {
+                let layer = self.layers.get(layer).context("invalid slot layer")?;
+                Ok((layer.sliding, layer.kv_width()))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        kv_bytes_per_token(slots, format)
+    }
+
     /// The trained context length from the GGUF.
     pub fn context_length(&self) -> usize {
         self.config.context
@@ -488,5 +539,20 @@ mod tests {
         assert_eq!(metadata.counts("heads", 2, None).unwrap(), [24, 8]);
         assert!(metadata.counts("heads", 3, None).is_err());
         assert!(metadata.counts("invalid", 3, None).is_err());
+    }
+
+    #[test]
+    fn context_bytes_per_token_halves_with_f16() -> Result<()> {
+        // Eight full-attention slots of width 1,024 (64 KiB per token in F32), a ninth
+        // of 512, and a sliding slot that stops at its window and adds nothing.
+        let slots = (0..8)
+            .map(|_| (false, 1024))
+            .chain([(true, 1024), (false, 512)])
+            .collect::<Vec<_>>();
+        let f32_bytes = kv_bytes_per_token(slots.iter().copied(), KvFormat::F32)?;
+        let f16_bytes = kv_bytes_per_token(slots, KvFormat::F16)?;
+        assert_eq!(f32_bytes, (8 * 1024 + 512) * 2 * 4);
+        assert_eq!(f16_bytes, f32_bytes / 2);
+        Ok(())
     }
 }

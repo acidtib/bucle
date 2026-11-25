@@ -65,10 +65,17 @@ def main():
                         help="Native expert sidecar from bucle convert-experts, used by both devices.")
     parser.add_argument("--cpu-dir", type=Path, help="Directory for shared CPU oracle dumps.")
     parser.add_argument("--oracle-only", action="store_true", help="Generate only the CPU dumps.")
+    parser.add_argument("--kv-format", choices=("f32", "f16"), default="f32",
+                        help="K/V cache format for CUDA runs. The 1e-4 and 2e-4 gates need "
+                             "the exact F32 path; F16 is diagnostic and judged with "
+                             "compare_logits_quality.py.")
     parser.add_argument("--skip-unpinned", action="store_true")
     parser.add_argument("--reuse-cpu", action="store_true",
                         help="Reuse CPU dumps in --out only if model, prompts and oracle are unchanged.")
     args = parser.parse_args()
+    # F16 stores K/V at half precision, so the exact F32 oracle gates cannot pass; keep
+    # the same tables as diagnostics and judge F16 quality with compare_logits_quality.py.
+    gate = args.kv_format == "f32"
     args.out.mkdir(parents=True, exist_ok=True)
     cpu_dir = args.cpu_dir or args.out
     cpu_dir.mkdir(parents=True, exist_ok=True)
@@ -84,6 +91,7 @@ def main():
             prefix.extend(("--experts", args.experts))
         if device == "cuda":
             prefix.extend(("--expert-cache-mib", str(args.expert_cache_mib)))
+            prefix.extend(("--kv-format", args.kv_format))
         if pin is not None:
             prefix.extend(("--routes", pin))
         if dump:
@@ -125,18 +133,21 @@ def main():
         if args.oracle_only:
             return True
         pinned, selected = run(f"{label}.pinned", "cuda", command, tokens, pin=routes, dump=True)
-        passed = compare(f"{label} pinned", pinned, oracle, logits=not trace,
+        passed = compare(f"{label} pinned", pinned, oracle, logits=not trace, gate=gate,
                          limit=DRIFT_LIMIT if label in ("trace", "wrap") else LIMIT)
         passed &= route_check(f"{label} pinned", routes, selected, len(tokens), pinned=True)
         if label == "wrap":
             passed &= compare("wrap pinned after first eviction", pinned[1024:], oracle[1024:],
-                              row_base=1024)
+                              row_base=1024, gate=gate)
         if not trace and not args.skip_unpinned:
             unpinned, selected = run(f"{label}.unpinned", "cuda", command, tokens, dump=True)
             compare(f"{label} unpinned", unpinned, oracle, gate=False)
             route_check(f"{label} unpinned", routes, selected, len(tokens), pinned=False)
         return passed
 
+    if not gate:
+        print("F16 K/V: 1e-4 and 2e-4 rows are diagnostic; judge F16 quality with "
+              "compare_logits_quality.py.", flush=True)
     print("| Comparison | Rows | Argmax mismatches | Max relative L2 | Worst row or (token, visit) | Gate |")
     print("|---|---:|---:|---:|---|---|", flush=True)
     ok = True
@@ -151,11 +162,11 @@ def main():
             cached, selected = run("decode.pinned", "cuda", "decode", SHORT, pin=routes, steps=steps, dump=True)
             sequence = SHORT + [int(row.argmax()) for row in oracle[len(SHORT) - 1:-1]]
             recomputed, _ = run("decode.recomputed", "cuda", "logits", sequence, pin=routes)
-            ok &= compare("decode prefill pinned", cached[:len(SHORT)], oracle[:len(SHORT)])
+            ok &= compare("decode prefill pinned", cached[:len(SHORT)], oracle[:len(SHORT)], gate=gate)
             ok &= compare("decode pinned vs oracle", cached[-steps:], oracle[-steps:],
-                          row_base=len(SHORT))
+                          row_base=len(SHORT), gate=gate)
             ok &= compare("decode pinned vs GPU recompute", cached[-steps:], recomputed[-steps:],
-                          row_base=len(SHORT))
+                          row_base=len(SHORT), gate=gate)
             ok &= route_check("decode pinned", routes, selected, len(sequence), pinned=True)
             if args.expert_cache_mib:
                 run("decode.repeated", "cuda", "decode", SHORT, pin=routes, steps=steps, dump=True)

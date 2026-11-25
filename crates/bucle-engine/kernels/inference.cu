@@ -761,14 +761,63 @@ extern "C" __global__ void conv_commit(const float *input, float *history, uint 
             input[size_t(token) * channels + channel];
 }
 
-extern "C" __global__ void append_kv(const float *k, const float *v, float *keys,
-                                     float *values, uint width, uint capacity, uint position) {
+// K/V storage is FP32 or IEEE half. Loads convert to float before any arithmetic and
+// stores round to nearest, so the dot products, softmax and value sums stay in FP32:
+// Pascal's FP16 math is slow and would change the kernels' precision.
+__device__ __forceinline__ float kv_load(const float *row, size_t index) {
+    return row[index];
+}
+__device__ __forceinline__ float kv_load(const __half *row, size_t index) {
+    return __half2float(row[index]);
+}
+__device__ __forceinline__ void kv_store(float *row, size_t index, float value) {
+    row[index] = value;
+}
+__device__ __forceinline__ void kv_store(__half *row, size_t index, float value) {
+    row[index] = __float2half_rn(value);
+}
+
+// Four stored K/V channels converted to float. The half version is one 8-byte load,
+// the same width as the FP32 kernel's float4.
+struct kv4 {
+    float x, y, z, w;
+};
+
+__device__ __forceinline__ kv4 kv_load4(const float *row, size_t index) {
+    const float4 value = reinterpret_cast<const float4 *>(row)[index];
+    return {value.x, value.y, value.z, value.w};
+}
+__device__ __forceinline__ kv4 kv_load4(const __half *row, size_t index) {
+    // One 8-byte load, then convert the four halves individually.
+    const uint2 packed = reinterpret_cast<const uint2 *>(row)[index];
+    return {
+        __half2float(__ushort_as_half(static_cast<unsigned short>(packed.x))),
+        __half2float(__ushort_as_half(static_cast<unsigned short>(packed.x >> 16))),
+        __half2float(__ushort_as_half(static_cast<unsigned short>(packed.y))),
+        __half2float(__ushort_as_half(static_cast<unsigned short>(packed.y >> 16))),
+    };
+}
+
+template <typename T>
+__device__ void append_kv_impl(const float *k, const float *v, T *keys, T *values,
+                               uint width, uint capacity, uint position) {
     const uint channel = blockIdx.x * blockDim.x + threadIdx.x;
     if (channel >= width) return;
     const size_t src = size_t(blockIdx.y) * width + channel;
     const size_t dst = size_t((position + blockIdx.y) % capacity) * width + channel;
-    keys[dst] = k[src];
-    values[dst] = v[src];
+    kv_store(keys, dst, k[src]);
+    kv_store(values, dst, v[src]);
+}
+
+extern "C" __global__ void append_kv(const float *k, const float *v, float *keys,
+                                     float *values, uint width, uint capacity, uint position) {
+    append_kv_impl(k, v, keys, values, width, capacity, position);
+}
+
+extern "C" __global__ void append_kv_f16(const float *k, const float *v, __half *keys,
+                                         __half *values, uint width, uint capacity,
+                                         uint position) {
+    append_kv_impl(k, v, keys, values, width, capacity, position);
 }
 
 // Attention in splits (flash-decoding): blockIdx.z takes `split` consecutive distances
@@ -776,11 +825,12 @@ extern "C" __global__ void append_kv(const float *k, const float *v, float *keys
 // per head walking the whole window. Each split keeps the original online softmax and
 // writes its state (maximum, sum, weighted values); `attend_combine` merges the splits in
 // order. With one split the result is bit-identical to the former single-block kernel.
-extern "C" __global__ void attend(const float *q, const float *relative, const float *sinks,
-                                  const float *table, const float *keys, const float *values,
-                                  float *partial, uint width, uint heads, uint kv_heads,
-                                  uint rel_width, uint extent, uint capacity, uint window,
-                                  uint position, uint split) {
+template <typename T>
+__device__ void attend_impl(const float *q, const float *relative, const float *sinks,
+                            const float *table, const T *keys, const T *values,
+                            float *partial, uint width, uint heads, uint kv_heads,
+                            uint rel_width, uint extent, uint capacity, uint window,
+                            uint position, uint split) {
     // Warps compute different logits within a tile; then channels cooperate on the
     // weighted values. Only one tile of scores is retained. Split 0 starts from the sink.
     constexpr uint tile = 32;
@@ -806,7 +856,8 @@ extern "C" __global__ void attend(const float *q, const float *relative, const f
             const uint distance = start + offset;
             const size_t kv = (size_t((pos - distance) % capacity) * kv_heads + kv_head) * width;
             float dot = 0;
-            for (uint i = lane; i < width; i += warp) dot += q[query * width + i] * keys[kv + i];
+            for (uint i = lane; i < width; i += warp)
+                dot += q[query * width + i] * kv_load(keys, kv + i);
             float bias = 0;
             if (distance < extent)
                 for (uint i = lane; i < rel_width; i += warp)
@@ -832,7 +883,7 @@ extern "C" __global__ void attend(const float *q, const float *relative, const f
             result *= carry;
             for (uint i = 0; i < count; ++i) {
                 const size_t kv = (size_t((pos - start - i) % capacity) * kv_heads + kv_head) * width;
-                result += weights[i] * values[kv + threadIdx.x];
+                result += weights[i] * kv_load(values, kv + threadIdx.x);
             }
         }
         __syncthreads();
@@ -843,6 +894,25 @@ extern "C" __global__ void attend(const float *q, const float *relative, const f
         state[width + 1] = sum;
     }
     if (threadIdx.x < width) state[threadIdx.x] = result;
+}
+
+extern "C" __global__ void attend(const float *q, const float *relative, const float *sinks,
+                                  const float *table, const float *keys, const float *values,
+                                  float *partial, uint width, uint heads, uint kv_heads,
+                                  uint rel_width, uint extent, uint capacity, uint window,
+                                  uint position, uint split) {
+    attend_impl(q, relative, sinks, table, keys, values, partial, width, heads, kv_heads,
+                rel_width, extent, capacity, window, position, split);
+}
+
+extern "C" __global__ void attend_f16(const float *q, const float *relative,
+                                      const float *sinks, const float *table,
+                                      const __half *keys, const __half *values,
+                                      float *partial, uint width, uint heads, uint kv_heads,
+                                      uint rel_width, uint extent, uint capacity, uint window,
+                                      uint position, uint split) {
+    attend_impl(q, relative, sinks, table, keys, values, partial, width, heads, kv_heads,
+                rel_width, extent, capacity, window, position, split);
 }
 
 // Split attention for decode and verification: one block per (KV head, token, split)
@@ -864,13 +934,14 @@ extern "C" __global__ void attend(const float *q, const float *relative, const f
 constexpr uint split_group = 4;
 constexpr uint split_max = 32;
 
-extern "C" __global__ void attend_split(const float *q, const float *relative,
-                                        const float *sinks, const float *table,
-                                        const float *keys, const float *values,
-                                        float *partial, uint width, uint heads,
-                                        uint kv_heads, uint rel_width, uint extent,
-                                        uint capacity, uint window, uint position,
-                                        uint split) {
+template <typename T>
+__device__ void attend_split_impl(const float *q, const float *relative,
+                                  const float *sinks, const float *table,
+                                  const T *keys, const T *values,
+                                  float *partial, uint width, uint heads,
+                                  uint kv_heads, uint rel_width, uint extent,
+                                  uint capacity, uint window, uint position,
+                                  uint split) {
     __shared__ float logits[split_group * split_max];
     __shared__ float4 warp_values[split_group * 4 * warp];
     const uint kv_head = blockIdx.x;
@@ -885,8 +956,6 @@ extern "C" __global__ void attend_split(const float *q, const float *relative,
     const size_t base_query = size_t(blockIdx.y) * heads + kv_head * group;
     const float scale = 1.0f / sqrtf(float(width));
     const float4 *q4 = reinterpret_cast<const float4 *>(q);
-    const float4 *k4 = reinterpret_cast<const float4 *>(keys);
-    const float4 *v4 = reinterpret_cast<const float4 *>(values);
     float4 query[split_group];
     float relative_q[split_group];
     float sink[split_group];
@@ -932,7 +1001,7 @@ extern "C" __global__ void attend_split(const float *q, const float *relative,
     for (uint offset = swarp; offset < count; offset += 4) {
         const uint distance = first + offset;
         const size_t kv = (size_t((pos - distance) % capacity) * kv_heads + kv_head) * 32;
-        const float4 key = k4[kv + lane];
+        const kv4 key = kv_load4(keys, kv + lane);
         const float table_value = distance < extent && lane < rel_width
                                       ? table[size_t(distance) * rel_width + lane]
                                       : 0.0f;
@@ -979,7 +1048,7 @@ extern "C" __global__ void attend_split(const float *q, const float *relative,
     for (uint offset = swarp; offset < count; offset += 4) {
         const uint distance = first + offset;
         const size_t kv = (size_t((pos - distance) % capacity) * kv_heads + kv_head) * 32;
-        const float4 value = v4[kv + lane];
+        const kv4 value = kv_load4(values, kv + lane);
         #pragma unroll
         for (uint h = 0; h < split_group; ++h) {
             if (h >= group) continue;
@@ -1016,6 +1085,28 @@ extern "C" __global__ void attend_split(const float *q, const float *relative,
     }
 }
 
+extern "C" __global__ void attend_split(const float *q, const float *relative,
+                                        const float *sinks, const float *table,
+                                        const float *keys, const float *values,
+                                        float *partial, uint width, uint heads,
+                                        uint kv_heads, uint rel_width, uint extent,
+                                        uint capacity, uint window, uint position,
+                                        uint split) {
+    attend_split_impl(q, relative, sinks, table, keys, values, partial, width, heads,
+                      kv_heads, rel_width, extent, capacity, window, position, split);
+}
+
+extern "C" __global__ void attend_split_f16(const float *q, const float *relative,
+                                            const float *sinks, const float *table,
+                                            const __half *keys, const __half *values,
+                                            float *partial, uint width, uint heads,
+                                            uint kv_heads, uint rel_width, uint extent,
+                                            uint capacity, uint window, uint position,
+                                            uint split) {
+    attend_split_impl(q, relative, sinks, table, keys, values, partial, width, heads,
+                      kv_heads, rel_width, extent, capacity, window, position, split);
+}
+
 // Prefill attention, flash style: one 128-thread block per (KV head, `tokens`
 // consecutive tokens) takes those tokens' query heads of that KV head (GQA), up to
 // `tiled_queries` rows, and walks the keys in 32-key tiles held in shared memory. Each
@@ -1039,11 +1130,12 @@ constexpr uint tiled_distances = tiled_queries + tiled_keys - 1;
 // One key per lane, and a 128-wide head is one float4 per lane.
 static_assert(tiled_keys == warp, "one key per lane");
 
-extern "C" __global__ void attend_tiled(const float *q, const float *relative, const float *sinks,
-                                        const float *table, const float *keys,
-                                        const float *values, float *out, uint width, uint heads,
-                                        uint kv_heads, uint rel_width, uint extent, uint capacity,
-                                        uint window, uint position, uint batch, uint tokens) {
+template <typename T>
+__device__ void attend_tiled_impl(const float *q, const float *relative, const float *sinks,
+                                  const float *table, const T *keys,
+                                  const T *values, float *out, uint width, uint heads,
+                                  uint kv_heads, uint rel_width, uint extent, uint capacity,
+                                  uint window, uint position, uint batch, uint tokens) {
     // Keys, then the same tile's values. Key rows are swizzled by float4 (column ^ row % 8)
     // so the eight lanes of a quarter warp read eight different bank groups.
     __shared__ float4 kv_tile[tiled_keys * 32];
@@ -1063,8 +1155,6 @@ extern "C" __global__ void attend_tiled(const float *q, const float *relative, c
     // Query n of the block: token first + n / group, head kv_head * group + n % group.
 #define query_row(n) (size_t(first + (n) / group) * heads + kv_head * group + (n) % group)
     const float4 *q4 = reinterpret_cast<const float4 *>(q);
-    const float4 *k4 = reinterpret_cast<const float4 *>(keys);
-    const float4 *v4 = reinterpret_cast<const float4 *>(values);
     const float4 *table4 = reinterpret_cast<const float4 *>(table);
     for (uint i = threadIdx.x; i < count * 32; i += blockDim.x)
         q_tile[i] = q4[query_row(i / 32) * 32 + i % 32];
@@ -1089,7 +1179,8 @@ extern "C" __global__ void attend_tiled(const float *q, const float *relative, c
         for (uint i = threadIdx.x; i < keys_here * 32; i += blockDim.x) {
             const uint k = i / 32, c = i % 32;
             const size_t kv = (size_t((start + k) % capacity) * kv_heads + kv_head) * 32;
-            kv_tile[k * 32 + (c ^ (k % 8))] = k4[kv + c];
+            const kv4 key = kv_load4(keys, kv + c);
+            kv_tile[k * 32 + (c ^ (k % 8))] = make_float4(key.x, key.y, key.z, key.w);
         }
         // Row t holds distance first_pos + t - (start + tiled_keys - 1); rows outside
         // [0, extent) only meet masked or zero-bias pairs.
@@ -1155,7 +1246,8 @@ extern "C" __global__ void attend_tiled(const float *q, const float *relative, c
         for (uint i = threadIdx.x; i < keys_here * 32; i += blockDim.x) {
             const uint k = i / 32, c = i % 32;
             const size_t kv = (size_t((start + k) % capacity) * kv_heads + kv_head) * 32;
-            kv_tile[k * 32 + c] = v4[kv + c];
+            const kv4 value = kv_load4(values, kv + c);
+            kv_tile[k * 32 + c] = make_float4(value.x, value.y, value.z, value.w);
         }
         __syncthreads();
         #pragma unroll
@@ -1189,6 +1281,26 @@ extern "C" __global__ void attend_tiled(const float *q, const float *relative, c
         }
     }
 #undef query_row
+}
+
+extern "C" __global__ void attend_tiled(const float *q, const float *relative, const float *sinks,
+                                        const float *table, const float *keys,
+                                        const float *values, float *out, uint width, uint heads,
+                                        uint kv_heads, uint rel_width, uint extent, uint capacity,
+                                        uint window, uint position, uint batch, uint tokens) {
+    attend_tiled_impl(q, relative, sinks, table, keys, values, out, width, heads, kv_heads,
+                      rel_width, extent, capacity, window, position, batch, tokens);
+}
+
+extern "C" __global__ void attend_tiled_f16(const float *q, const float *relative,
+                                            const float *sinks, const float *table,
+                                            const __half *keys, const __half *values,
+                                            float *out, uint width, uint heads, uint kv_heads,
+                                            uint rel_width, uint extent, uint capacity,
+                                            uint window, uint position, uint batch,
+                                            uint tokens) {
+    attend_tiled_impl(q, relative, sinks, table, keys, values, out, width, heads, kv_heads,
+                      rel_width, extent, capacity, window, position, batch, tokens);
 }
 
 extern "C" __global__ void attend_combine(const float *partial, float *out, uint width,

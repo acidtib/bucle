@@ -9,5 +9,5 @@ mod tensor;
 pub mod cuda;
 
 pub mod schedule;
-pub use model::Model;
+pub use model::{KvFormat, Model};
 pub use state::State;
