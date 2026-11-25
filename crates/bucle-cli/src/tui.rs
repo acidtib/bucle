@@ -1108,6 +1108,7 @@ mod tests {
         view.routes = RouteCounts {
             gpu: vec![620, 180],
             total: 1000,
+            skipped: 0,
         };
         let screen = contents_at(&mut view, 104, 30)?;
         assert!(screen.contains("Pool") && !screen.contains("Runtime"));

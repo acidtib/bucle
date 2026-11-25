@@ -54,6 +54,10 @@ pub(crate) struct ModelArgs {
     /// compute attention in FP32.
     #[arg(long, value_enum, default_value = "f16")]
     kv_format: KvFormatArg,
+    /// Lossy, opt-in: in decode and verification, skip a routed expert that is resident on
+    /// no GPU and that every token ranks below place N. Prefill and --routes runs use exact routing.
+    #[arg(long, value_name = "N")]
+    tail_skip: Option<usize>,
 }
 
 pub(crate) fn with_session(
@@ -92,6 +96,7 @@ pub(crate) fn with_session(
              reduce --context or --expert-cache-mib if VRAM is low"
         )
     })?;
+    state.set_tail_skip(args.tail_skip)?;
     if let Some(draft) = &args.draft {
         state
             .attach_drafter(draft)

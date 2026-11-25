@@ -39,35 +39,48 @@ enum RouteOutput {
     Cpu(usize, usize),
     /// A cache hit, computed on this CUDA device.
     Gpu(usize),
+    Skipped,
 }
 
+#[derive(Default)]
 pub(super) struct Group {
     pub expert: usize,
     pub routes: Range<usize>,
+    pub best_place: usize,
     pub cache_slot: Option<usize>,
     pub cache_device: usize,
+    pub skipped: bool,
 }
 
 impl ExpertWork {
-    pub fn group(&mut self, choices: &[u32]) {
+    pub fn group(&mut self, choices: &[u32], top: usize) {
         self.routes.clear();
         self.routes.extend(choices.iter().copied().zip(0..));
         self.routes.sort_unstable();
         self.groups.clear();
         let mut start = 0;
         for routes in self.routes.chunk_by(|left, right| left.0 == right.0) {
-            let Some(&(expert, _)) = routes.first() else {
+            let Some(&(expert, rank)) = routes.first() else {
                 break;
             };
             let end = start + routes.len();
             self.groups.push(Group {
                 expert: expert as usize,
                 routes: start..end,
+                best_place: routes
+                    .iter()
+                    .skip(1)
+                    .fold(rank % top, |best, &(_, rank)| best.min(rank % top)),
                 cache_slot: None,
                 cache_device: 0,
+                skipped: false,
             });
             start = end;
         }
+    }
+
+    pub fn mark_skip(group: &mut Group, skip: Option<usize>) {
+        group.skipped = group.cache_slot.is_none() && skip.is_some_and(|n| group.best_place >= n);
     }
 
     pub fn route_positions(&self, group: &Group) -> Result<impl Iterator<Item = usize> + '_> {
@@ -97,7 +110,7 @@ impl ExpertWork {
         self.ranks.resize(self.routes.len(), RouteOutput::Gpu(0));
         for (index, group) in self.groups.iter().enumerate() {
             let cpu_index = self.cpu_groups.len();
-            if group.cache_slot.is_none() {
+            if group.cache_slot.is_none() && !group.skipped {
                 self.cpu_groups.push(index);
             }
             let routes = self
@@ -107,7 +120,9 @@ impl ExpertWork {
             for (lane, &(_, rank)) in routes.iter().enumerate() {
                 // Route positions form a permutation of all ranks in the visit.
                 let rank = self.ranks.get_mut(rank).context("expert rank")?;
-                *rank = if group.cache_slot.is_some() {
+                *rank = if group.skipped {
+                    RouteOutput::Skipped
+                } else if group.cache_slot.is_some() {
                     RouteOutput::Gpu(group.cache_device)
                 } else {
                     RouteOutput::Cpu(cpu_index, lane)
@@ -301,6 +316,8 @@ impl ExpertWork {
                         *dest += value * scale;
                     }
                 }
+                // Tail-skip drops the contribution without renormalizing the router scales.
+                RouteOutput::Skipped => {}
             }
         }
         Ok(())
@@ -314,18 +331,102 @@ mod tests {
     #[test]
     fn grouping_preserves_every_route_rank() -> Result<()> {
         let mut work = ExpertWork::default();
-        work.group(&[5, 3, 3, 1, 1, 5]);
+        work.group(&[5, 3, 1, 3, 5, 1], 3);
         let groups = work
             .groups
             .iter()
             .map(|group| {
                 Ok((
                     group.expert,
+                    group.best_place,
                     work.route_positions(group)?.collect::<Vec<_>>(),
                 ))
             })
             .collect::<Result<Vec<_>>>()?;
-        assert_eq!(groups, [(1, vec![3, 4]), (3, vec![1, 2]), (5, vec![0, 5])]);
+        assert_eq!(
+            groups,
+            [(1, 2, vec![2, 5]), (3, 0, vec![1, 3]), (5, 0, vec![0, 4])]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn only_tail_misses_are_skipped() {
+        let mut work = ExpertWork::default();
+        work.group(&[0, 1, 2, 1, 3, 2], 3);
+        work.groups[3].cache_slot = Some(0);
+        for group in &mut work.groups {
+            ExpertWork::mark_skip(group, Some(1));
+        }
+        let skipped: Vec<_> = work
+            .groups
+            .iter()
+            .filter(|group| group.skipped)
+            .map(|group| group.expert)
+            .collect();
+        assert_eq!(skipped, [2]);
+    }
+
+    #[test]
+    fn compute_and_merge_omit_skipped_routes_without_reordering() -> Result<()> {
+        use crate::tensor::{Kind, Tensor};
+
+        let (width, hidden, top) = (1, 1, 4);
+        let config = Config {
+            width,
+            context: 1,
+            vocab: 1,
+            block: 1,
+            window: 1,
+            kernel: 1,
+            rel_width: 1,
+            rel_extent: 1,
+            log_floor: 1.0,
+            log_alpha: 0.0,
+            epsilon: 1e-6,
+            qk_clip: 1.0,
+            rel_clip: 1.0,
+            expert_scale: 1.0,
+            beta: 4.0,
+            linear_beta: 25.0,
+            softcap: 0.0,
+        };
+        // Expert 3 has no weights. Compute must never try to read them.
+        let gate = Tensor::new(Kind::F32, &[width, 2 * hidden, 3], 0)?;
+        let down = Tensor::new(Kind::F32, &[hidden, width, 3], gate.range().end)?;
+        let down_weights = [1e20_f32, 1.0, 1e20];
+        let bytes: Vec<_> = [1.0_f32; 6]
+            .into_iter()
+            .chain(down_weights)
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        let weights = ExpertWeights {
+            gate_up: gate.expert_rows(&bytes)?,
+            down: down.expert_rows(&bytes)?,
+            hidden,
+            top,
+        };
+        let mut work = ExpertWork::default();
+        let choices = [2, 0, 1, 3];
+        let scales = [0.5, -0.5, 0.125, f32::NAN];
+        work.group(&choices, top);
+        for group in &mut work.groups {
+            ExpertWork::mark_skip(group, Some(3));
+        }
+        work.compute(&config, &weights, &[1.0], None)?;
+        assert_eq!(work.cpu_groups.len(), 3);
+        assert!(matches!(work.ranks[3], RouteOutput::Skipped));
+        let mut output = [0.0];
+        work.merge(width, top, &scales, &[], &mut output)?;
+        // In rank order the two large terms cancel before adding the small one.
+        // Expert order would lose the small term to rounding.
+        let activated = situ_value(&config, 1.0, 1.0);
+        let mut expected = 0.0_f32;
+        for (&expert, &scale) in choices.iter().zip(&scales).take(3) {
+            expected += (down_weights[expert as usize] * activated) * scale;
+        }
+        assert!(expected > 0.0);
+        assert_eq!(output[0].to_bits(), expected.to_bits());
         Ok(())
     }
 
@@ -359,6 +460,7 @@ mod tests {
                             *dest += value * scale;
                         }
                     }
+                    RouteOutput::Skipped => {}
                 }
             }
         }

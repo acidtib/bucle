@@ -88,6 +88,9 @@ pub(super) struct CacheStats {
     /// Hits per CUDA device, indexed by ordinal.
     pub device_hits: Vec<usize>,
     pub routes: usize,
+    pub skipped: usize,
+    /// Routes without a GPU slot for this visit, including skipped routes.
+    pub missed_by_place: Vec<usize>,
     pub uploads: usize,
     pub upload_bytes: usize,
     /// Missed experts staged to the peer for one visit, and their routes.
@@ -96,11 +99,38 @@ pub(super) struct CacheStats {
 }
 
 impl CacheStats {
-    fn new(devices: usize) -> Self {
+    pub fn new(devices: usize, top: usize) -> Self {
         Self {
             device_hits: vec![0; devices],
+            missed_by_place: vec![0; top],
             ..Self::default()
         }
+    }
+
+    pub fn record_routes(&mut self, work: &ExpertWork, top: usize) -> Result<()> {
+        if self.missed_by_place.len() < top {
+            self.missed_by_place.resize(top, 0);
+        }
+        for group in &work.groups {
+            let count = group.routes.len();
+            self.routes += count;
+            if group.skipped {
+                self.skipped += count;
+            }
+            if group.cache_slot.is_none() {
+                for rank in work.route_positions(group)? {
+                    *self
+                        .missed_by_place
+                        .get_mut(rank % top)
+                        .context("expert route place")? += 1;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn reset(&mut self) {
+        *self = Self::new(self.device_hits.len(), self.missed_by_place.len());
     }
 }
 
@@ -141,11 +171,13 @@ impl Policy {
         prefill: bool,
         groups: &mut [Group],
         limit: usize,
+        skip: Option<usize>,
     ) -> Result<Vec<Admission>> {
         self.visit += 1;
         let Some(class) = self.classes.get(layer).copied().flatten() else {
             for group in groups {
                 group.cache_slot = None;
+                ExpertWork::mark_skip(group, skip);
             }
             return Ok(Vec::new());
         };
@@ -171,13 +203,14 @@ impl Policy {
             let count = if prefill { *total } else { *recent };
             let slot = self.lookup.get(&(layer, group.expert)).copied();
             group.cache_slot = slot;
+            ExpertWork::mark_skip(group, skip);
             if let Some(slot) = slot {
                 self.resident
                     .get_mut(slot)
                     .and_then(Option::as_mut)
                     .context("cache residency")?
                     .last_visit = self.visit;
-            } else {
+            } else if !group.skipped {
                 candidates.push((count, group.expert));
             }
         }
@@ -796,7 +829,7 @@ impl ExpertCache {
             uploaders,
             peers,
             budgets_mib: budgets_mib.to_vec(),
-            stats: CacheStats::new(budgets_mib.len()),
+            stats: CacheStats::new(budgets_mib.len(), top),
         };
         // Preload the cache at start: a chat prefill that reuses the prompt's experts
         // misses 32% of its routes on an empty cache, and those misses run on the
@@ -829,9 +862,9 @@ impl ExpertCache {
         (input, host_input): (&Vector, &[f32]),
         work: &mut ExpertWork,
         (config, staging): (&Config, Option<(&Model, &Layer)>),
-        visit: (usize, usize, usize, bool),
+        visit: (usize, usize, usize, bool, Option<usize>),
     ) -> Result<(Vec<Admission>, bool)> {
-        let (layer, position, top, tiled) = visit;
+        let (layer, position, top, tiled, skip) = visit;
         let tokens = work
             .groups
             .iter()
@@ -839,9 +872,10 @@ impl ExpertCache {
             .sum::<usize>()
             / top;
         let limit = if tokens > 1 { PREFILL_ADMISSIONS } else { 1 };
-        let admissions = self
-            .policy
-            .plan(layer, position, tokens > 1, &mut work.groups, limit)?;
+        let admissions =
+            self.policy
+                .plan(layer, position, tokens > 1, &mut work.groups, limit, skip)?;
+        // Only prefill tiles can use staging, and prefill never skips routes.
         if let (true, Some((model, weights))) = (tiled, staging) {
             self.stage(model, (layer, weights), work)?;
         }
@@ -860,11 +894,7 @@ impl ExpertCache {
         for (total, count) in self.stats.device_hits.iter_mut().zip(&hits) {
             *total += count;
         }
-        self.stats.routes += work
-            .groups
-            .iter()
-            .map(|group| group.routes.len())
-            .sum::<usize>();
+        self.stats.record_routes(work, top)?;
         // Start every peer first: their work also waits on a host-to-device copy.
         for peer in &mut self.peers {
             peer.hits = hits.get(peer.ordinal).copied().unwrap_or(0) > 0;
@@ -944,10 +974,6 @@ impl ExpertCache {
                 })
             })
             .collect()
-    }
-
-    pub fn reset_stats(&mut self) {
-        self.stats = CacheStats::new(self.stats.device_hits.len());
     }
 
     pub fn upload_all(
@@ -1431,31 +1457,63 @@ mod tests {
     use super::*;
 
     #[test]
+    fn tail_skip_filters_admissions_but_keeps_route_counts() -> Result<()> {
+        for skip in [None, Some(1)] {
+            let mut policy = Policy::new([5], vec![Some(0)], vec![vec![0, 1]], vec![0, 1]);
+            policy.install(Admission {
+                slot: 1,
+                key: (0, 4),
+            })?;
+            let mut work = ExpertWork::default();
+            work.group(&[1, 0, 4, 2, 0, 4, 3, 0, 4], 3);
+            let admissions = policy.plan(0, 0, false, &mut work.groups, 1, skip)?;
+
+            // The busiest miss loses its admission only with skip on. Tied eligible
+            // experts still keep group order. The tail expert on GPU 1 remains a hit.
+            assert_eq!(admissions.len(), 1);
+            assert_eq!(admissions[0].slot, 0);
+            assert_eq!(admissions[0].key, (0, usize::from(skip.is_some())));
+            assert_eq!(work.groups[0].skipped, skip.is_some());
+            assert_eq!(work.groups[0].cache_slot, None);
+            assert_eq!(work.groups[4].cache_slot, Some(1));
+            assert!(!work.groups[4].skipped);
+            assert_eq!(policy.recent[0], [3, 1, 1, 1, 3]);
+            assert_eq!(policy.total[0], policy.recent[0]);
+
+            let mut stats = CacheStats::default();
+            stats.record_routes(&work, 3)?;
+            assert_eq!(stats.routes, 9);
+            assert_eq!(stats.skipped, if skip.is_some() { 3 } else { 0 });
+            assert_eq!(stats.missed_by_place, [3, 3, 0]);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn admission_uses_physical_layer_frequency_and_pins_current_hits() -> Result<()> {
         let mut policy = Policy::new([3, 3], vec![Some(0), Some(0)], vec![vec![0]], vec![0]);
         let mut group = [Group {
             expert: 0,
             routes: 0..1,
-            cache_slot: None,
-            cache_device: 0,
+            ..Group::default()
         }];
         let admission = policy
-            .plan(0, 0, false, &mut group, 1)?
+            .plan(0, 0, false, &mut group, 1, None)?
             .pop()
             .context("initial admission")?;
         policy.install(admission)?;
-        assert!(policy.plan(0, 0, false, &mut group, 1)?.is_empty());
+        assert!(policy.plan(0, 0, false, &mut group, 1, None)?.is_empty());
         assert_eq!(group[0].cache_slot, Some(0));
-        assert!(policy.plan(1, 0, false, &mut group, 1)?.is_empty());
+        assert!(policy.plan(1, 0, false, &mut group, 1, None)?.is_empty());
         assert_eq!(group[0].cache_slot, None);
         group[0].routes = 0..3;
         let admission = policy
-            .plan(1, 1, false, &mut group, 1)?
+            .plan(1, 1, false, &mut group, 1, None)?
             .pop()
             .context("eviction")?;
         policy.install(admission)?;
         group[0].routes = 0..1;
-        assert!(policy.plan(0, 1, false, &mut group, 1)?.is_empty());
+        assert!(policy.plan(0, 1, false, &mut group, 1, None)?.is_empty());
         assert_eq!(group[0].cache_slot, None);
         Ok(())
     }
@@ -1466,30 +1524,29 @@ mod tests {
         let group = |expert, routes: Range<usize>| Group {
             expert,
             routes,
-            cache_slot: None,
-            cache_device: 0,
+            ..Group::default()
         };
         // Expert 0 is hot across the prompt, then six aging intervals clear its recent
         // count while its total stays.
         let mut groups = [group(0, 0..32)];
         let admission = policy
-            .plan(0, 0, true, &mut groups, 1)?
+            .plan(0, 0, true, &mut groups, 1, None)?
             .pop()
             .context("initial admission")?;
         policy.install(admission)?;
         let mut aging = [];
-        policy.plan(0, 6 * AGE_INTERVAL, true, &mut aging, 1)?;
+        policy.plan(0, 6 * AGE_INTERVAL, true, &mut aging, 1, None)?;
         // A newcomer with fewer total routes cannot evict it in prefill.
         let mut groups = [group(1, 0..2)];
         assert!(
             policy
-                .plan(0, 6 * AGE_INTERVAL, true, &mut groups, 1)?
+                .plan(0, 6 * AGE_INTERVAL, true, &mut groups, 1, None)?
                 .is_empty()
         );
         assert_eq!(groups[0].cache_slot, None);
         // In decode the same newcomer beats the resident's aged recent count.
         let admission = policy
-            .plan(0, 6 * AGE_INTERVAL, false, &mut groups, 1)?
+            .plan(0, 6 * AGE_INTERVAL, false, &mut groups, 1, None)?
             .pop()
             .context("decode eviction")?;
         assert_eq!(admission.key, (0, 1));
@@ -1503,11 +1560,10 @@ mod tests {
         let group = |expert, routes: Range<usize>| Group {
             expert,
             routes,
-            cache_slot: None,
-            cache_device: 0,
+            ..Group::default()
         };
         let mut groups = [group(0, 0..1), group(1, 1..4), group(2, 4..6)];
-        let admissions = policy.plan(0, 0, false, &mut groups, 2)?;
+        let admissions = policy.plan(0, 0, false, &mut groups, 2, None)?;
         let keys: Vec<_> = admissions.iter().map(|admission| admission.key).collect();
         assert_eq!(keys, [(0, 1), (0, 2)]);
         assert_eq!(admissions[0].slot, 0);
@@ -1523,7 +1579,7 @@ mod tests {
             group(3, 2..6),
             group(0, 6..8),
         ];
-        let admissions = policy.plan(0, 0, false, &mut groups, 4)?;
+        let admissions = policy.plan(0, 0, false, &mut groups, 4, None)?;
         let keys: Vec<_> = admissions
             .iter()
             .map(|admission| (admission.key, admission.slot))
@@ -1544,14 +1600,13 @@ mod tests {
         let group = |expert, routes: Range<usize>| Group {
             expert,
             routes,
-            cache_slot: None,
-            cache_device: 0,
+            ..Group::default()
         };
         // The first admission has no load to compare, so it takes device 0's first
         // empty slot.
         let mut groups = [group(0, 0..8)];
         let admission = policy
-            .plan(0, 0, false, &mut groups, 1)?
+            .plan(0, 0, false, &mut groups, 1, None)?
             .pop()
             .context("hot layer 0 expert")?;
         assert_eq!(admission.key, (0, 0));
@@ -1562,7 +1617,7 @@ mod tests {
         // has slot 1 free.
         let mut groups = [group(1, 0..4)];
         let admission = policy
-            .plan(0, 0, false, &mut groups, 1)?
+            .plan(0, 0, false, &mut groups, 1, None)?
             .pop()
             .context("second layer 0 expert")?;
         assert_eq!(admission.key, (0, 1));
@@ -1572,7 +1627,7 @@ mod tests {
         // device 0.
         let mut groups = [group(0, 0..1)];
         let admission = policy
-            .plan(1, 0, false, &mut groups, 1)?
+            .plan(1, 0, false, &mut groups, 1, None)?
             .pop()
             .context("layer 1 expert")?;
         assert_eq!(admission.key, (1, 0));
@@ -1714,14 +1769,13 @@ mod tests {
             [Group {
                 expert,
                 routes,
-                cache_slot: None,
-                cache_device: 0,
+                ..Group::default()
             }]
         };
         for (layer, expert, slot) in [(0, 0, 0), (1, 0, 2), (0, 1, 1)] {
             let mut groups = group(expert, 0..1);
             let admission = policy
-                .plan(layer, 0, false, &mut groups, 1)?
+                .plan(layer, 0, false, &mut groups, 1, None)?
                 .pop()
                 .context("fill")?;
             assert_eq!(admission.slot, slot);
@@ -1730,16 +1784,16 @@ mod tests {
         // Class 1 is full: a hotter layer 1 expert evicts slot 2, never a class 0 slot.
         let mut groups = group(1, 0..3);
         let admission = policy
-            .plan(1, 0, false, &mut groups, 1)?
+            .plan(1, 0, false, &mut groups, 1, None)?
             .pop()
             .context("eviction")?;
         assert_eq!(admission.slot, 2);
         policy.install(admission)?;
         let mut groups = group(0, 0..1);
-        policy.plan(0, 0, false, &mut groups, 1)?;
+        policy.plan(0, 0, false, &mut groups, 1, None)?;
         assert_eq!(groups[0].cache_slot, Some(0));
         let mut groups = group(0, 0..4);
-        assert!(policy.plan(2, 0, false, &mut groups, 1)?.is_empty());
+        assert!(policy.plan(2, 0, false, &mut groups, 1, None)?.is_empty());
         assert_eq!(groups[0].cache_slot, None);
         Ok(())
     }
@@ -1799,7 +1853,7 @@ mod tests {
             top,
         };
         let mut work = ExpertWork::default();
-        work.group(&chosen);
+        work.group(&chosen, top);
         work.compute(&config, &weights, &inputs, None)?;
         let mut expected = vec![0.0; batch * width];
         work.merge(width, top, &scales, &[None, None], &mut expected)?;
@@ -1844,7 +1898,7 @@ mod tests {
             (&input, &inputs),
             &mut work,
             (&config, None),
-            (0, 0, top, false),
+            (0, 0, top, false, None),
         )?;
         assert!(mixed);
         assert_eq!(cache.stats.hits, batch);

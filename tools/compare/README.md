@@ -99,6 +99,27 @@ python3 tools/compare/compare_logits_quality.py reference.f32 candidate.f32 \
 `--rows START:END` limits the comparison to a row range (END exclusive), and
 `--json` also writes the numbers.
 
+## Tail-skip quality
+
+Dump the tokens from an exact CUDA run, then replay those same IDs with
+`--tail-skip N`. Keep the model, prompt, cache budget and K/V format the same.
+Do not use `--routes`: forcing expert choices bypasses tail-skip.
+
+```sh
+MODEL=compare-output/Inkling-2-Mini-Q8_0.gguf
+target/release/bucle decode "$MODEL" --device cuda --expert-cache-mib 0 \
+  --tokens 13225 11 2375 0 --steps 32 --binary \
+  --dump-decode-tokens compare-output/exact.txt > compare-output/exact.f32
+target/release/bucle decode "$MODEL" --device cuda --expert-cache-mib 0 \
+  --tokens 13225 11 2375 0 --steps 32 --binary --tail-skip 4 \
+  --replay-decode-tokens compare-output/exact.txt > compare-output/tail-skip.f32
+python3 tools/compare/compare_logits_quality.py compare-output/exact.f32 \
+  compare-output/tail-skip.f32 --vocab 200058 --rows 4:36
+```
+
+The row range excludes the four exact prefill rows. The remaining 32 rows
+score the same text, even if the candidate's argmax changes.
+
 ## Pascal CUDA acceptance
 
 Build with CUDA 12.x (`nvcc` on `PATH`, or set `NVCC` to its path).

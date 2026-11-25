@@ -26,12 +26,14 @@ enum Command {
     Serve(ServeArgs),
     /// Dump one logit row per input token.
     Logits(Input),
-    /// Prefill and append one logit row per greedy decode step.
+    /// Prefill and append one logit row per decode step.
     Decode {
         #[command(flatten)]
         input: Input,
         #[arg(long)]
         steps: usize,
+        #[command(flatten)]
+        decode_tokens: DecodeTokens,
     },
     /// Dump hidden-state rows in token order, then visit order.
     Trace(Input),
@@ -41,14 +43,11 @@ enum Command {
         input: Input,
         #[arg(long, default_value_t = 32)]
         steps: usize,
-        /// Write the IDs supplied to the decode steps, one per line.
-        #[arg(long)]
-        dump_decode_tokens: Option<PathBuf>,
-        /// Replay whitespace-separated token IDs for the decode steps.
-        #[arg(long)]
-        replay_decode_tokens: Option<PathBuf>,
+        #[command(flatten)]
+        decode_tokens: DecodeTokens,
         /// Greedy speculative decoding: draft up to this many tokens per step by prompt
-        /// lookup and verify them in one pass (CUDA only). Output equals plain greedy.
+        /// lookup and verify them in one pass (CUDA only). With exact routing, output
+        /// equals plain greedy.
         #[arg(long, default_value_t = 0)]
         speculate: usize,
         /// DSpark drafter GGUF for --speculate (prompt lookup without it).
@@ -82,6 +81,16 @@ enum Command {
         #[arg(long, default_value_t = 16)]
         rows: usize,
     },
+}
+
+#[derive(Args)]
+struct DecodeTokens {
+    /// Write the IDs supplied to the decode steps, one per line.
+    #[arg(long)]
+    dump_decode_tokens: Option<PathBuf>,
+    /// Replay whitespace-separated token IDs for the decode steps.
+    #[arg(long)]
+    replay_decode_tokens: Option<PathBuf>,
 }
 
 #[cfg(feature = "cuda")]
@@ -123,6 +132,11 @@ struct Input {
     #[cfg(feature = "cuda")]
     #[arg(long, value_enum)]
     kv_format: Option<bucle_cli::KvFormatArg>,
+    /// Lossy, opt-in: in decode and verification, skip a routed expert that is resident on
+    /// no GPU and that every token ranks below place N. Prefill and --routes runs use exact routing.
+    #[cfg(feature = "cuda")]
+    #[arg(long, value_name = "N")]
+    tail_skip: Option<usize>,
 }
 
 trait Inference {
@@ -294,6 +308,11 @@ fn main() -> Result<()> {
             return Ok(());
         }
     };
+    #[cfg(feature = "cuda")]
+    ensure!(
+        input.tail_skip.is_none() || matches!(input.device, Device::Cuda),
+        "--tail-skip requires --device cuda"
+    );
     let mut model = Model::load(&input.model)?;
     if let Some(path) = &input.experts {
         model.attach_experts(path)?;
@@ -329,6 +348,7 @@ fn main() -> Result<()> {
         let mut state = bucle_engine::cuda::CudaState::with_expert_cache_format(
             &model, capacity, benchmark, &budgets, format,
         )?;
+        state.set_tail_skip(input.tail_skip)?;
         if let Command::Bench {
             draft: Some(path), ..
         } = &command
@@ -394,7 +414,17 @@ fn run(command: &Command, input: &Input, state: &mut impl Inference) -> Result<(
                 write_row(&mut output, row, input.binary)?;
             }
         }
-        if let Command::Decode { steps, .. } | Command::Bench { steps, .. } = command {
+        if let Command::Decode {
+            steps,
+            decode_tokens,
+            ..
+        }
+        | Command::Bench {
+            steps,
+            decode_tokens,
+            ..
+        } = command
+        {
             let mut logits = rows.pop().context("empty prefill")?;
             if bench {
                 writeln!(
@@ -408,11 +438,7 @@ fn run(command: &Command, input: &Input, state: &mut impl Inference) -> Result<(
                     state.report_phase("prefill")?;
                 }
             }
-            let replay = if let Command::Bench {
-                replay_decode_tokens: Some(path),
-                ..
-            } = command
-            {
+            let replay = if let Some(path) = &decode_tokens.replay_decode_tokens {
                 let text = std::fs::read_to_string(path).with_context(|| {
                     format!("could not read decode tokens from {}", path.display())
                 })?;
@@ -525,11 +551,7 @@ fn run(command: &Command, input: &Input, state: &mut impl Inference) -> Result<(
                     state.report_phase("decode")?;
                 }
             }
-            if let Command::Bench {
-                dump_decode_tokens: Some(path),
-                ..
-            } = command
-            {
+            if let Some(path) = &decode_tokens.dump_decode_tokens {
                 let ids = decoded_ids
                     .iter()
                     .map(usize::to_string)

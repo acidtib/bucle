@@ -82,7 +82,7 @@ mod weights;
 
 use device::{Device, THREADS, grid, launch};
 pub use expert_cache::PoolDevice;
-use expert_cache::{Admission, ExpertCache, HitBuffers};
+use expert_cache::{Admission, CacheStats, ExpertCache, HitBuffers};
 use experts::{ExpertWeights, ExpertWork};
 use weights::{
     Controller, KIND_F32_COLUMNS, KIND_MX8_REPACKED, KIND_NV4_REPACKED, KIND_Q8_REPACKED,
@@ -478,12 +478,16 @@ pub struct RouteCounts {
     pub gpu: Vec<usize>,
     /// Every expert route, including prefill and verified draft tokens.
     pub total: usize,
+    /// Routes omitted by tail-skip.
+    pub skipped: usize,
 }
 
 impl RouteCounts {
-    /// Routes the CPU computed: the total minus every GPU's hits.
+    /// Routes the CPU computed: the total minus GPU hits and skipped routes.
     pub fn cpu(&self) -> usize {
-        self.total.saturating_sub(self.gpu.iter().sum())
+        self.total
+            .saturating_sub(self.gpu.iter().sum())
+            .saturating_sub(self.skipped)
     }
 }
 
@@ -500,10 +504,12 @@ pub struct CudaState<'a> {
     position: usize,
     capacity: usize,
     forced_routes: Option<Routes>,
+    tail_skip: Option<usize>,
     recorded_routes: Option<Vec<usize>>,
-    /// Cumulative expert routes since construction. The cache counts the GPU share;
-    /// this stays right without a cache too, where every route runs on the CPU.
+    /// Cumulative expert routes and skipped routes since construction.
     routes: usize,
+    skipped: usize,
+    uncached_stats: CacheStats,
     timing: Timing,
     /// While verifying: the chunk's start position and its convolution inputs.
     pending: Option<(usize, PendingRows)>,
@@ -1432,8 +1438,11 @@ impl<'a> CudaState<'a> {
             position: 0,
             capacity,
             forced_routes: None,
+            tail_skip: None,
             recorded_routes: None,
             routes: 0,
+            skipped: 0,
+            uncached_stats: CacheStats::default(),
             timing,
             pending: None,
             drafter: None,
@@ -1581,7 +1590,7 @@ impl<'a> CudaState<'a> {
         );
         ensure!(self.pending.is_none(), "verify without commit");
         self.pending = Some((self.position, Vec::new()));
-        let result = self.run(ids, false, Logits::All);
+        let result = self.run(ids, false, Logits::All, true);
         if result.is_err() {
             self.pending = None;
         }
@@ -1616,8 +1625,7 @@ impl<'a> CudaState<'a> {
             .unwrap_or_default()
     }
 
-    /// Cumulative expert routes since this state was built. Without an expert cache
-    /// every route ran on the CPU and the GPU counts are empty.
+    /// Expert routes since this state was built. The GPU counts are empty without a cache.
     pub fn route_counts(&self) -> RouteCounts {
         let gpu = self
             .stage
@@ -1628,6 +1636,7 @@ impl<'a> CudaState<'a> {
         RouteCounts {
             gpu,
             total: self.routes,
+            skipped: self.skipped,
         }
     }
 
@@ -1708,6 +1717,25 @@ impl<'a> CudaState<'a> {
         Ok(())
     }
 
+    /// Enables lossy tail-skip for decode and verification, except with forced routes.
+    pub fn set_tail_skip(&mut self, skip: Option<usize>) -> Result<()> {
+        if let Some(n) = skip {
+            let top = self
+                .model
+                .layers
+                .iter()
+                .map(|layer| layer.experts_used)
+                .min()
+                .context("model has no layers")?;
+            ensure!(
+                (1..top).contains(&n),
+                "--tail-skip must be at least 1 and less than experts_used ({top}); got {n}"
+            );
+        }
+        self.tail_skip = skip;
+        Ok(())
+    }
+
     pub fn record_routes(&mut self) {
         self.recorded_routes = Some(Vec::new());
     }
@@ -1717,26 +1745,35 @@ impl<'a> CudaState<'a> {
     }
 
     pub fn prefill(&mut self, ids: &[usize]) -> Result<Vec<Vec<f32>>> {
-        Ok(self.run(ids, false, Logits::All)?.logits)
+        Ok(self.run(ids, false, Logits::All, false)?.logits)
     }
 
     /// Like `prefill`, but returns only the last token's logits.
     pub fn prefill_last(&mut self, ids: &[usize]) -> Result<Vec<f32>> {
-        self.run(ids, false, Logits::Last)?
+        self.run(ids, false, Logits::Last, false)?
             .logits
             .pop()
             .context("missing prefill logits")
     }
 
     pub fn decode(&mut self, id: usize) -> Result<Vec<f32>> {
-        self.prefill(&[id])?.pop().context("missing decoded token")
+        self.run(&[id], false, Logits::All, true)?
+            .logits
+            .pop()
+            .context("missing decoded token")
     }
 
     pub fn trace(&mut self, ids: &[usize]) -> Result<Vec<Vec<Vec<f32>>>> {
-        Ok(self.run(ids, true, Logits::Skip)?.trace)
+        Ok(self.run(ids, true, Logits::Skip, false)?.trace)
     }
 
-    fn run(&mut self, ids: &[usize], trace: bool, logits: Logits) -> Result<Output> {
+    fn run(
+        &mut self,
+        ids: &[usize],
+        trace: bool,
+        logits: Logits,
+        allow_tail_skip: bool,
+    ) -> Result<Output> {
         ensure!(
             ids.len() <= self.capacity - self.position,
             "CUDA request context capacity exceeded"
@@ -1746,6 +1783,11 @@ impl<'a> CudaState<'a> {
             "token ID outside unpadded vocabulary"
         );
         check_route_coverage(self.forced_routes.as_ref(), self.position + ids.len())?;
+        let skip = if allow_tail_skip && self.forced_routes.is_none() {
+            self.tail_skip
+        } else {
+            None
+        };
         let mut output = Output::default();
         let chunks: Vec<&[usize]> = ids.chunks(PREFILL_CHUNK).collect();
         let rows = |index: usize| match logits {
@@ -1765,7 +1807,7 @@ impl<'a> CudaState<'a> {
                 [run] => {
                     for visit in 0..visits {
                         self.visit_dense(run, visit)?;
-                        self.visit_launch(run, visit)?;
+                        self.visit_launch(run, visit, skip)?;
                         self.visit_experts(run, visit, None)?;
                         self.visit_post(run, visit)?;
                     }
@@ -1778,10 +1820,10 @@ impl<'a> CudaState<'a> {
                 [a, b] => {
                     self.visit_dense(a, 0)?;
                     for visit in 0..visits {
-                        self.visit_launch(a, visit)?;
+                        self.visit_launch(a, visit, skip)?;
                         self.visit_experts(a, visit, Some((b, visit)))?;
                         self.visit_post(a, visit)?;
-                        self.visit_launch(b, visit)?;
+                        self.visit_launch(b, visit, skip)?;
                         let next = (visit + 1 < visits).then_some((&mut *a, visit + 1));
                         self.visit_experts(b, visit, next)?;
                         self.visit_post(b, visit)?;
@@ -2282,7 +2324,12 @@ impl<'a> CudaState<'a> {
 
     /// Waits for a visit's expert inputs, groups its routes and launches its cache
     /// hits.
-    fn visit_launch(&mut self, run: &mut ChunkRun, visit_index: usize) -> Result<()> {
+    fn visit_launch(
+        &mut self,
+        run: &mut ChunkRun,
+        visit_index: usize,
+        skip: Option<usize>,
+    ) -> Result<()> {
         let model = self.model;
         let config = &model.config;
         let visit = model
@@ -2300,9 +2347,7 @@ impl<'a> CudaState<'a> {
         let top = layer.experts_used;
         let routes = top * run.chunk.batch as usize;
         let handoff = run.handoff.as_mut().context("visit without dense phase")?;
-        // Every route runs somewhere; the cache reports the GPU share. Counted here,
-        // where the visit's routes are known, so the CPU share is right without a
-        // cache too.
+        // Count routed choices even when they won't be computed.
         self.routes += routes;
         let buffers = &mut run.buffers;
         let wait_begin = Instant::now();
@@ -2315,7 +2360,7 @@ impl<'a> CudaState<'a> {
             .get(..routes)
             .context("expert route buffer")?;
         let work = &mut stage.expert_work;
-        work.group(choices);
+        work.group(choices, top);
         handoff.events.hit_begin = timing.event(device)?;
         (handoff.admissions, handoff.hits) = match (&mut stage.expert_cache, &mut buffers.hits) {
             (Some(cache), Some(buffers)) => cache.launch_hits(
@@ -2324,10 +2369,24 @@ impl<'a> CudaState<'a> {
                 (&handoff.mlp, inputs),
                 work,
                 (config, Some((model, layer))),
-                (visit.layer, run.position, top, run.chunk.tiled()),
+                (visit.layer, run.position, top, run.chunk.tiled(), skip),
             )?,
-            _ => (Vec::new(), false),
+            _ => {
+                for group in &mut work.groups {
+                    ExpertWork::mark_skip(group, skip);
+                }
+                self.uncached_stats.record_routes(work, top)?;
+                (Vec::new(), false)
+            }
         };
+        if skip.is_some() {
+            self.skipped += work
+                .groups
+                .iter()
+                .filter(|group| group.skipped)
+                .map(|group| group.routes.len())
+                .sum::<usize>();
+        }
         if handoff.hits {
             handoff.events.hit_end = timing.event(device)?;
         }
@@ -2680,19 +2739,22 @@ impl<'a> CudaState<'a> {
         writeln!(output, "dense GPU: {:.3} s", self.timing.dense)?;
         writeln!(output, "attention GPU: {:.3} s", self.timing.attention)?;
         writeln!(output, "expert wall: {:.3} s", self.timing.expert)?;
-        if let Some(cache) = self.stage.expert_cache.as_ref() {
-            let stats = &cache.stats;
-            writeln!(
-                output,
-                "expert cache: {:.2}% hits ({}/{}), {} uploads ({:.2} GiB), {} staged ({} routes)",
-                100.0 * stats.hits as f64 / stats.routes.max(1) as f64,
-                stats.hits,
-                stats.routes,
-                stats.uploads,
-                stats.upload_bytes as f64 / (1u64 << 30) as f64,
-                stats.staged,
-                stats.staged_routes
-            )?;
+        let cache = self.stage.expert_cache.as_ref();
+        let stats = cache.map_or(&self.uncached_stats, |cache| &cache.stats);
+        writeln!(
+            output,
+            "expert cache: {:.2}% hits ({}/{}), {} uploads ({:.2} GiB), {} staged ({} routes), {} skipped routes",
+            100.0 * stats.hits as f64 / stats.routes.max(1) as f64,
+            stats.hits,
+            stats.routes,
+            stats.uploads,
+            stats.upload_bytes as f64 / (1u64 << 30) as f64,
+            stats.staged,
+            stats.staged_routes,
+            stats.skipped
+        )?;
+        writeln!(output, "misses by place: {:?}", stats.missed_by_place)?;
+        if let Some(cache) = cache {
             if cache.has_peers() {
                 for ordinal in cache.peer_ordinals() {
                     let hits = stats.device_hits.get(ordinal).copied().unwrap_or(0);
@@ -2723,8 +2785,9 @@ impl<'a> CudaState<'a> {
             .as_ref()
             .map_or(0, ExpertCache::device_count);
         if let Some(cache) = self.stage.expert_cache.as_mut() {
-            cache.reset_stats();
+            cache.stats.reset();
         }
+        self.uncached_stats.reset();
         self.timing = Timing {
             enabled: self.timing.enabled,
             ..Timing::default()
@@ -2776,8 +2839,9 @@ mod tests {
         let counts = RouteCounts {
             gpu: vec![120, 30],
             total: 200,
+            skipped: 10,
         };
-        assert_eq!(counts.cpu(), 50);
+        assert_eq!(counts.cpu(), 40);
         assert_eq!(RouteCounts::default().cpu(), 0);
     }
 
