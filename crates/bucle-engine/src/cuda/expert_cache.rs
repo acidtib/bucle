@@ -286,6 +286,121 @@ impl Policy {
         Ok(loads)
     }
 
+    /// Fills the empty slots of every slot class on every device, most useful first:
+    /// expert 0 of every layer in the class, then expert 1, and so on, for as many
+    /// experts as the class's layers hold. Each key goes to the device whose share of
+    /// this layer's preloaded experts is lowest against that device's slot count in
+    /// the class, so every layer splits across devices in proportion to their slots;
+    /// ties go to the lower ordinal. Preloaded residents keep `last_visit` 0 and zero
+    /// counts, so the existing eviction rule replaces them first. On two GTX 1080s,
+    /// filling every device raised chat prefill (110 tokens) from 46 to 76 tokens/s,
+    /// chat decode from 28.3 to 31.4 tokens/s, a 2,000-token code prompt's prefill
+    /// from 170 to 196 tokens/s, and cut the first 4,096 opencode tokens' prefill
+    /// from 22.08 to 20.95 s. It costs some decode speed: preloaded experts keep
+    /// their slot-count split, so more decode hits land on GPU 1 (65% against 53%)
+    /// and warm decode after a long prompt is 3 to 4% slower.
+    fn preload(&self) -> Result<Vec<Admission>> {
+        let mut admissions = Vec::new();
+        for (class, class_slots) in self.class_slots.iter().enumerate() {
+            // Devices of this class in ordinal order, with their slot counts.
+            let mut devices = Vec::<(usize, usize)>::new();
+            for &slot in class_slots {
+                let device = *self.devices.get(slot).context("cache slot device")?;
+                match devices.iter_mut().find(|(ordinal, _)| *ordinal == device) {
+                    Some((_, count)) => *count += 1,
+                    None => devices.push((device, 1)),
+                }
+            }
+            devices.sort_unstable_by_key(|&(ordinal, _)| ordinal);
+            let mut empty = vec![0usize; devices.len()];
+            for &slot in class_slots {
+                if self.resident.get(slot).context("cache slot")?.is_some() {
+                    continue;
+                }
+                let device = *self.devices.get(slot).context("cache slot device")?;
+                let index = devices
+                    .iter()
+                    .position(|&(ordinal, _)| ordinal == device)
+                    .context("cache device slots")?;
+                *empty.get_mut(index).context("cache device slots")? += 1;
+            }
+            if empty.iter().all(|&count| count == 0) {
+                continue;
+            }
+            let layers = self
+                .classes
+                .iter()
+                .enumerate()
+                .filter(|&(_, class_of_layer)| *class_of_layer == Some(class))
+                .map(|(layer, _)| layer)
+                .collect::<Vec<_>>();
+            let experts = layers.iter().try_fold(0, |experts, &layer| {
+                Ok::<_, anyhow::Error>(
+                    experts.max(self.recent.get(layer).context("cache layer")?.len()),
+                )
+            })?;
+            // Per layer, how many of its experts this plan has placed on each device.
+            let mut placed = vec![vec![0usize; devices.len()]; self.recent.len()];
+            let mut taken = vec![false; self.resident.len()];
+            'experts: for expert in 0..experts {
+                for &layer in &layers {
+                    if expert >= self.recent.get(layer).context("cache layer")?.len() {
+                        continue;
+                    }
+                    // Lowest share among devices with an empty slot left.
+                    let mut best = None::<usize>;
+                    for (index, &(_, slot_count)) in devices.iter().enumerate() {
+                        if *empty.get(index).context("cache device slots")? == 0 {
+                            continue;
+                        }
+                        let better = match best {
+                            None => true,
+                            Some(best) => {
+                                let counts = placed.get(layer).context("cache layer placements")?;
+                                let here = *counts.get(index).context("cache device placements")?;
+                                let there = *counts.get(best).context("cache device placements")?;
+                                let best_slots = devices.get(best).context("cache device slots")?.1;
+                                let share = here as u128 * best_slots as u128;
+                                let best_share = there as u128 * slot_count as u128;
+                                share < best_share
+                            }
+                        };
+                        if better {
+                            best = Some(index);
+                        }
+                    }
+                    let Some(best) = best else { break 'experts };
+                    let device = *devices.get(best).context("cache device slots")?;
+                    let mut chosen = None;
+                    for &slot in class_slots {
+                        if self.resident.get(slot).context("cache slot")?.is_some()
+                            || *taken.get(slot).context("cache slot")?
+                        {
+                            continue;
+                        }
+                        if *self.devices.get(slot).context("cache slot device")? == device.0 {
+                            chosen = Some(slot);
+                            break;
+                        }
+                    }
+                    let slot = chosen.context("empty cache slot on the chosen device")?;
+                    *taken.get_mut(slot).context("cache slot")? = true;
+                    *empty.get_mut(best).context("cache device slots")? -= 1;
+                    *placed
+                        .get_mut(layer)
+                        .context("cache layer placements")?
+                        .get_mut(best)
+                        .context("cache device placements")? += 1;
+                    admissions.push(Admission {
+                        slot,
+                        key: (layer, expert),
+                    });
+                }
+            }
+        }
+        Ok(admissions)
+    }
+
     fn install(&mut self, admission: Admission) -> Result<()> {
         let slot = self
             .resident
@@ -672,7 +787,7 @@ impl ExpertCache {
             peer.device.stream.synchronize()?;
         }
         let devices = slots.iter().map(|slot| slot.device).collect();
-        Ok(Self {
+        let mut cache = Self {
             policy: Policy::new(experts_per_layer, classes, class_slots, devices),
             slots,
             staged_keys: vec![None; staged.len()],
@@ -682,7 +797,26 @@ impl ExpertCache {
             peers,
             budgets_mib: budgets_mib.to_vec(),
             stats: CacheStats::new(budgets_mib.len()),
-        })
+        };
+        // Preload the cache at start: a chat prefill that reuses the prompt's experts
+        // misses 32% of its routes on an empty cache, and those misses run on the
+        // CPU. Every slot on every device is filled. On two GTX 1080s, that raised
+        // chat prefill (110 tokens) from 46 to 76 tokens/s, chat decode from 28.3 to
+        // 31.4 tokens/s, a 2,000-token code prompt's prefill from 170 to 196
+        // tokens/s, and cut the first 4,096 opencode tokens' prefill from 22.08 to
+        // 20.95 s. It costs some decode speed: preloaded experts keep their slot-count
+        // split, so more decode hits land on GPU 1 (65% against 53%) and warm decode
+        // after a long prompt is 3 to 4% slower. These copies are setup, not run-time
+        // traffic, so they stay out of `CacheStats`.
+        for admission in cache.policy.preload()? {
+            let layer = model
+                .layers
+                .get(admission.key.0)
+                .with_context(|| format!("expert cache preload layer {}", admission.key.0))?;
+            cache.copy_expert(model, layer, admission.slot, admission.key.1)?;
+            cache.policy.install(admission)?;
+        }
+        Ok(cache)
     }
 
     /// Plans this visit, launches its hits on every device that holds one, and returns
@@ -1443,6 +1577,127 @@ mod tests {
             .context("layer 1 expert")?;
         assert_eq!(admission.key, (1, 0));
         assert_eq!(admission.slot, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn preload_fills_every_slot_on_every_device_in_expert_layer_order() -> Result<()> {
+        // Class 0 (slots 0-7) holds layers 0 and 1; class 1 (slots 8-13) holds
+        // layers 2 and 3. Device 0 has 2 + 2 slots, device 1 has 2 + 2 and device 2
+        // has 4 + 2.
+        let mut policy = Policy::new(
+            [6, 6, 4, 4],
+            vec![Some(0), Some(0), Some(1), Some(1)],
+            vec![vec![0, 1, 2, 3, 4, 5, 6, 7], vec![8, 9, 10, 11, 12, 13]],
+            vec![0, 0, 1, 1, 2, 2, 2, 2, 0, 0, 1, 1, 2, 2],
+        );
+        let admissions = policy.preload()?;
+        let keys: Vec<_> = admissions.iter().map(|admission| admission.key).collect();
+        // Expert-major, layer-minor, class by class, on every device.
+        assert_eq!(
+            keys,
+            [
+                (0, 0),
+                (1, 0),
+                (0, 1),
+                (1, 1),
+                (0, 2),
+                (1, 2),
+                (0, 3),
+                (1, 3),
+                (2, 0),
+                (3, 0),
+                (2, 1),
+                (3, 1),
+                (2, 2),
+                (3, 2),
+            ]
+        );
+        assert_eq!(
+            keys.iter()
+                .copied()
+                .collect::<std::collections::HashSet<_>>()
+                .len(),
+            keys.len()
+        );
+        assert_eq!(admissions.len(), 14);
+        for admission in admissions {
+            policy.install(admission)?;
+        }
+        assert!(policy.resident.iter().all(Option::is_some));
+        for (class, slots) in policy.class_slots.iter().enumerate() {
+            for &slot in slots {
+                let Some(resident) = policy.resident.get(slot).and_then(Option::as_ref) else {
+                    continue;
+                };
+                assert_eq!(
+                    policy.classes.get(resident.key.0).copied().flatten(),
+                    Some(class)
+                );
+            }
+        }
+        // Class 0's devices hold 2, 2 and 4 slots, so each layer's four experts split
+        // 1:1:2. Class 1's devices hold 2 each, so its three experts split 1:1:1.
+        let mut split = std::collections::HashMap::<(usize, usize), usize>::new();
+        for (slot, resident) in policy.resident.iter().enumerate() {
+            let Some(resident) = resident else { continue };
+            *split
+                .entry((resident.key.0, policy.devices[slot]))
+                .or_default() += 1;
+        }
+        let expected = [
+            ((0, 0), 1),
+            ((0, 1), 1),
+            ((0, 2), 2),
+            ((1, 0), 1),
+            ((1, 1), 1),
+            ((1, 2), 2),
+            ((2, 0), 1),
+            ((2, 1), 1),
+            ((2, 2), 1),
+            ((3, 0), 1),
+            ((3, 1), 1),
+            ((3, 2), 1),
+        ];
+        assert_eq!(split.len(), expected.len());
+        for (key, count) in expected {
+            assert_eq!(split.get(&key), Some(&count));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn preload_leaves_slots_empty_when_experts_run_out() -> Result<()> {
+        // Two layers with two experts each against seven slots: only four keys
+        // exist, so three slots stay empty.
+        let mut policy = Policy::new(
+            [2, 2],
+            vec![Some(0), Some(0)],
+            vec![vec![0, 1, 2, 3, 4, 5, 6]],
+            vec![0, 0, 1, 1, 1, 1, 1],
+        );
+        let admissions = policy.preload()?;
+        let keys: Vec<_> = admissions.iter().map(|admission| admission.key).collect();
+        assert_eq!(keys, [(0, 0), (1, 0), (0, 1), (1, 1)]);
+        for admission in admissions {
+            policy.install(admission)?;
+        }
+        assert!(policy.resident[..4].iter().all(Option::is_some));
+        assert!(policy.resident[4..].iter().all(Option::is_none));
+        Ok(())
+    }
+
+    #[test]
+    fn preload_fills_every_slot_on_a_single_device() -> Result<()> {
+        // One device, one layer with more experts than slots: every slot is filled.
+        let mut policy = Policy::new([8], vec![Some(0)], vec![vec![0, 1, 2, 3]], vec![0; 4]);
+        let admissions = policy.preload()?;
+        let keys: Vec<_> = admissions.iter().map(|admission| admission.key).collect();
+        assert_eq!(keys, [(0, 0), (0, 1), (0, 2), (0, 3)]);
+        for admission in admissions {
+            policy.install(admission)?;
+        }
+        assert!(policy.resident.iter().all(Option::is_some));
         Ok(())
     }
 

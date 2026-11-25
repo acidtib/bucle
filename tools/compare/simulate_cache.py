@@ -5,6 +5,11 @@ The policy in crates/bucle-engine/src/cuda/expert_cache.rs is plain host logic, 
 rate for any budget follows from the routes alone. This predicts hit rates for
 budgets that do not fit on one 8 GB card (for example two cards).
 
+The engine preloads its expert cache at load in (expert, layer) order; `--preload`
+mirrors that. It fills every slot on every device, so preloaded experts keep their
+slot-count split across the cards. It is off by default so numbers recorded before
+the preload still reproduce.
+
 Check it first: at a budget that does fit, the predicted hits must equal the
 `expert cache:` lines that `bucle bench` prints for the same run.
 
@@ -12,12 +17,13 @@ Check it first: at a budget that does fit, the predicted hits must equal the
 numbers the engine prints at startup, and reports how the hit experts spread over the
 cards.
 
-Usage: simulate_cache.py ROUTES.i32 --prefill N [--format native|q8]
+Usage: simulate_cache.py ROUTES.i32 --prefill N [--format native|q8] [--preload]
        [--budgets MIB ... | --device-slots SLOTS ...]
 """
 
 import argparse
 from collections import defaultdict
+from fractions import Fraction
 
 import numpy as np
 
@@ -113,6 +119,44 @@ class Policy:
         self.visit = 0
         self.epoch = 0
 
+    def preload(self):
+        """Fill the empty slots of every class on every device, in (expert, layer) order.
+
+        Mirrors `Policy::preload`: expert 0 of every layer in the class, then expert
+        1, and so on. Each key goes to a device whose share of this layer's preloaded
+        experts is lowest against that device's slot count in the class, ties to the
+        lower ordinal, so every layer splits across devices in proportion to their
+        slots.
+
+        This replay no longer matches the engine's upload counts exactly (a 2,000-token
+        code prompt: 3,048 simulated against 3,094 engine prefill uploads), so use it
+        for direction, not exact counts.
+        """
+        for cls, slots in enumerate(self.class_slots):
+            devices = sorted({self.devices[slot] for slot in slots})
+            device_slots = {device: sum(1 for slot in slots if self.devices[slot] == device)
+                            for device in devices}
+            empty = {device: 0 for device in devices}
+            for slot in slots:
+                if self.devices[slot] in empty and self.resident[slot] is None:
+                    empty[self.devices[slot]] += 1
+            layers = [layer for layer, layer_class in enumerate(self.classes)
+                      if layer_class == cls]
+            experts = max((len(self.recent[layer]) for layer in layers), default=0)
+            keys = [(expert, layer) for expert in range(experts) for layer in layers
+                    if expert < len(self.recent[layer])]
+            placed = defaultdict(lambda: defaultdict(int))
+            for expert, layer in keys[:sum(empty.values())]:
+                device = min((device for device in devices if empty[device] > 0),
+                             key=lambda device: Fraction(placed[layer][device],
+                                                         device_slots[device]))
+                slot = next(slot for slot in slots
+                            if self.devices[slot] == device
+                            and self.resident[slot] is None)
+                self.install((slot, (layer, expert)))
+                empty[device] -= 1
+                placed[layer][device] += 1
+
     def plan(self, layer, position, prefill, groups):
         """groups: (expert, routes) sorted by expert.
 
@@ -205,8 +249,10 @@ class Policy:
 
 
 def simulate(routes, prefill, sizes, budget=None, admissions=1, decode_admissions=1,
-             devices=None):
+             devices=None, preload=False):
     policy = Policy(sizes, budget, admissions, devices)
+    if preload:
+        policy.preload()
     tokens = routes.shape[0]
     # Hits, routes, uploads, and the sum over visits of the maximum number of hit
     # experts on one device.
@@ -257,6 +303,8 @@ def main():
                         help="Experts admitted per multi-token visit (engine: PREFILL_ADMISSIONS).")
     parser.add_argument("--decode-admissions", type=int, default=1,
                         help="Experts admitted per single-token visit (engine: 1).")
+    parser.add_argument("--preload", action="store_true",
+                        help="Preload the expert cache at load, as the engine does.")
     args = parser.parse_args()
     if args.device_slots is not None and args.budgets is not None:
         parser.error("give --budgets or --device-slots, not both")
@@ -268,13 +316,13 @@ def main():
         devices = [device for device, count in enumerate(args.device_slots)
                    for _ in range(count)]
         phases = simulate(routes, args.prefill, sizes, None, args.admissions,
-                          args.decode_admissions, devices)
+                          args.decode_admissions, devices, preload=args.preload)
         label = f"{sum(args.device_slots):>6} slots ({' + '.join(map(str, args.device_slots))})"
         print(f"{label}  {report(phases, True)}")
         return
     for budget in args.budgets:
         phases = simulate(routes, args.prefill, sizes, budget * MIB, args.admissions,
-                          args.decode_admissions)
+                          args.decode_admissions, preload=args.preload)
         print(f"{budget:>6} MiB  {report(phases, False)}")
 
 
