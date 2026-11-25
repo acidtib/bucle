@@ -508,10 +508,14 @@ impl Device {
             _ => None,
         };
         if let Some((single, batched)) = repacked {
-            let (kernel, tile) = if batch == 1 {
-                (single, 1)
+            // The batched Q8_0 kernel gives each warp two rows and reuses each input
+            // load across them, so its blocks cover 8 rows instead of 4.
+            let (kernel, tile, row_blocks) = if batch == 1 {
+                (single, 1, blocks)
+            } else if matrix.kind == KIND_Q8_REPACKED {
+                (batched, 4, rows.div_ceil((THREADS / 32) * 2))
             } else {
-                (batched, 4)
+                (batched, 4, blocks)
             };
             let mut args = self.stream.launch_builder(kernel);
             args.arg(&matrix.data)
@@ -524,7 +528,7 @@ impl Device {
                 .arg(&cap);
             // SAFETY: matches the shared signature of the repacked projection kernels,
             // with live buffers sized for `rows` outputs per token.
-            unsafe { args.launch(grid(blocks, batch.div_ceil(tile), 0)) }
+            unsafe { args.launch(grid(row_blocks, batch.div_ceil(tile), 0)) }
                 .context("repacked projection")?;
         } else if matrix.kind <= 2 && rows <= WIDE_ROWS {
             let kernel = if batch == 1 {
@@ -737,8 +741,11 @@ impl Device {
         args.arg(&projections).arg(input).arg(&width).arg(&batch);
         let (row_blocks, threads) = if tiled {
             (most_rows.div_ceil(TILE_ROWS), TILE_THREADS)
-        } else {
+        } else if batch == 1 {
             (most_rows.div_ceil(THREADS / 32), THREADS)
+        } else {
+            // `matbatch_multi_q8r` gives each warp two rows and reuses the input loads.
+            (most_rows.div_ceil((THREADS / 32) * 2), THREADS)
         };
         let config = LaunchConfig {
             grid_dim: (row_blocks, batch.div_ceil(tile), matrices.len() as u32),
@@ -2721,6 +2728,77 @@ mod tests {
             &device.stream.clone_dtoh(&partial)?,
             &expected[0][..rows - 5],
         );
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a CUDA device"]
+    fn batched_q8_rows_match_single_token_bits() -> Result<()> {
+        // 1,000 rows leave 62 full 16-row blocks and 8 rows; 1,003 also leaves the last
+        // warp partly out of range.
+        let width = 2304;
+        let Some(device) = device()? else {
+            return Ok(());
+        };
+        let matrix = |seed: u32, rows: usize| -> Result<Matrix> {
+            let bytes: Vec<u8> = samples(seed, rows * width)
+                .as_chunks::<32>()
+                .0
+                .iter()
+                .flat_map(|block| {
+                    let scale = f16::from_f32(block[0] * 0.01);
+                    scale
+                        .to_le_bytes()
+                        .into_iter()
+                        .chain(block.iter().map(|x| (x * 127.0) as i8 as u8))
+                })
+                .collect();
+            let tensor = Tensor::new(Kind::Q8, &[width, rows], 0)?;
+            let matrix = device.matrix(&bytes, tensor)?;
+            assert_eq!(matrix.kind, KIND_Q8_REPACKED);
+            Ok(matrix)
+        };
+        let first = matrix(23, 1000)?;
+        let second = matrix(29, 1003)?;
+        let bits = |values: &[f32]| values.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        for batch in [2u32, 3, 4, 5, 8] {
+            let input = samples(31 + batch, batch as usize * width);
+            let all = device.stream.clone_htod(&input)?;
+            let batched = device
+                .stream
+                .clone_dtoh(&device.mat(&first, &all, (batch, false))?)?;
+            for (token, row) in input
+                .chunks_exact(width)
+                .zip(batched.chunks_exact(first.rows as usize))
+            {
+                let single = device.stream.clone_htod(token)?;
+                let expected =
+                    device
+                        .stream
+                        .clone_dtoh(&device.mat(&first, &single, (1, false))?)?;
+                assert_eq!(
+                    bits(row),
+                    bits(&expected),
+                    "batch {batch}: single and batched Q8_0 rows differ"
+                );
+            }
+            let batched = device.mats(&[&first, &second], &all, (batch, false))?;
+            for (token, values) in input.chunks_exact(width).enumerate() {
+                let single = device.stream.clone_htod(values)?;
+                let expected = device.mats(&[&first, &second], &single, (1, false))?;
+                for (index, (output, expected)) in batched.iter().zip(&expected).enumerate() {
+                    let rows = [first.rows, second.rows][index] as usize;
+                    let output = device.stream.clone_dtoh(output)?;
+                    let expected = device.stream.clone_dtoh(expected)?;
+                    assert_eq!(
+                        bits(&output[token * rows..(token + 1) * rows]),
+                        bits(&expected),
+                        "batch {batch}: single and batched multi-projection rows differ \
+                         for matrix {index}"
+                    );
+                }
+            }
+        }
         Ok(())
     }
 
