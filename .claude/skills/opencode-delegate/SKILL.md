@@ -108,8 +108,8 @@ writes `summary.json`, but does not undo edits already made.
 
 ## In this repository
 
-Work comes from GitHub issues on `acidtib/bucle`, written as `docs/tickets.md` describes. Put the
-issue's Problem and Done-when in the task and its number in the title.
+Work comes from pstack (`tools/agents/pstack`), whose Bucle overrides send every subagent here. Put
+the pstack brief's goal and bar in the task, and the `worker.md` line in `Context:`.
 
 - **Workers never touch the GPUs.** No CUDA tests (`--ignored`), `bench`, `serve`, `chat`,
   `compare_cuda.py` or other comparison scripts: they share two 8 GB cards with the orchestrator's
@@ -119,7 +119,7 @@ issue's Problem and Done-when in the task and its number in the title.
   the kernels with `nvcc` but runs nothing) and `cargo test`. The oracle gates, GPU tests and
   measurements stay with the orchestrator, after landing. Say so in `dont:`.
 - Numerics and forward-pass changes are the orchestrator's to design and verify (`AGENTS.md`,
-  "Numerics and correctness"). Delegate tests, CPU-side code, tooling, docs and bounded research.
+  "Proof for forward-pass changes"). Delegate tests, CPU-side code, tooling, docs and bounded research.
 - Give at most one worker `crates/bucle-engine/src/cuda.rs`,
   `crates/bucle-engine/src/cuda/expert_cache.rs` or `crates/bucle-engine/kernels/inference.cu` at a
   time, and none while the orchestrator is editing them.
@@ -127,8 +127,8 @@ issue's Problem and Done-when in the task and its number in the title.
   `CARGO_TARGET_DIR` to a directory on disk (for example `target/delegate`) in the launch
   environment and in each `--verify` command. A cold build with the CUDA feature takes minutes:
   pass a long `--timeout` and `--verify-timeout`.
-- The writing rules in `AGENTS.md` apply to everything a worker writes (no em or en dashes, plain
-  ASCII punctuation, no attribution trailers). Workers never commit.
+- pstack's **unslop** rules apply to everything a worker writes (no em or en dashes, plain ASCII
+  punctuation), and AGENTS.md bans attribution trailers. Workers never commit.
 - Models: the default (`opencode-go/deepseek-v4.1-flash#max`) for most work;
   `opencode/deepseek-v4.1-flash-free` for simple, well-specified tasks; `openai/gpt-6.2-sol` for
   harder ones, which uses the user's ChatGPT allowance.
