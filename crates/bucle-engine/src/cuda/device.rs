@@ -32,6 +32,7 @@ pub(super) use launch;
 
 macro_rules! kernels {
     ($($name:ident),+ $(,)?) => {
+        /// Cloning shares the CUDA context, compute stream and loaded kernels.
         #[derive(Clone)]
         pub(super) struct Device {
             pub(super) stream: Arc<CudaStream>,

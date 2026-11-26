@@ -21,6 +21,7 @@ use super::{
     device::{Device, THREADS, grid, launch},
     expert_cache::{ExpertCache, Key},
     experts::ExpertWork,
+    pool::Pool,
     weights::{KIND_MX8_REPACKED, KIND_NL4_REPACKED, KIND_NV4_REPACKED, KIND_Q8_REPACKED},
 };
 
@@ -634,13 +635,11 @@ pub(super) struct DecodeHits {
 }
 
 impl DecodeHits {
-    pub(super) fn new<'a>(
-        device: &Device,
-        peer_devices: impl IntoIterator<Item = (&'a Device, usize)>,
+    pub(super) fn new(
+        pool: &Pool,
         model: &Model,
         classes: &[Option<usize>],
         slots: &[(u32, [u64; 2])],
-        device_count: usize,
     ) -> Result<Self> {
         ensure!(
             i32::try_from(slots.len()).is_ok(),
@@ -674,10 +673,13 @@ impl DecodeHits {
             "invalid decode scratch dimensions"
         );
         let shape = (width, top, hidden);
+        let device = pool.primary();
         let primary = DecodeDevice::new(device, 0, slots, table.entries.len(), shape)?;
         let mut peers = Vec::new();
         let mut ordinals = Vec::new();
-        for (peer, ordinal) in peer_devices {
+        let peer_devices = pool.peers();
+        let device_count = 1 + peer_devices.len();
+        for (ordinal, peer) in peer_devices {
             if slots.iter().any(|&(target, _)| target as usize == ordinal) {
                 peers.push(Peer {
                     hits: DecodeDevice::new(peer, ordinal, slots, table.entries.len(), shape)?,

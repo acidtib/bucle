@@ -22,6 +22,7 @@ use super::{
     device::{Device, THREADS, grid, launch},
     experts::{ExpertWork, Group},
     host_memory::{GIB, HostMemory, plan_mirror},
+    pool::Pool,
     weights::{KIND_Q8_REPACKED, Matrix, repack_expert_part, repackable, repacked_len},
 };
 
@@ -890,6 +891,19 @@ fn policy_slot_counts(
     Ok(counts)
 }
 
+fn staging_device(budgets_mib: &[usize]) -> Option<usize> {
+    let first_budgeted_peer = budgets_mib
+        .iter()
+        .enumerate()
+        .skip(1)
+        .find(|&(_, &budget)| budget != 0);
+    match first_budgeted_peer {
+        None => Some(0),
+        Some((1, _)) => Some(1),
+        Some(_) => None,
+    }
+}
+
 pub(super) struct ExpertCache {
     policy: Policy,
     slots: Vec<Option<Slot>>,
@@ -921,11 +935,12 @@ impl ExpertCache {
 
     /// `budgets_mib` is one base slot budget per CUDA device, indexed by ordinal.
     /// Only GPU 0 can borrow `loan` bytes from the K/V cache.
-    pub fn new(device: &Device, model: &Model, budgets_mib: &[usize], loan: usize) -> Result<Self> {
+    pub fn new(pool: &Pool, model: &Model, budgets_mib: &[usize], loan: usize) -> Result<Self> {
         ensure!(
             budgets_mib.first().is_some_and(|&budget| budget != 0),
             "the expert cache needs a budget on CUDA device 0"
         );
+        let device = pool.primary();
         let mut experts_per_layer = Vec::new();
         let mut sizes = Vec::new();
         let mut scratch = 0;
@@ -999,16 +1014,6 @@ impl ExpertCache {
         })?;
         ensure!(total_demand > 0, "model has no expert weights");
 
-        let mut peer_devices = Vec::new();
-        for (ordinal, &budget_mib) in budgets_mib.iter().enumerate().skip(1) {
-            if budget_mib == 0 {
-                continue;
-            }
-            let peer = Device::new(ordinal).with_context(|| {
-                format!("could not open CUDA device {ordinal} for the expert cache")
-            })?;
-            peer_devices.push((ordinal, peer));
-        }
         let mut slots = Vec::new();
         let mut staged = Vec::new();
         let mut format_slots = vec![Vec::new(); formats.len()];
@@ -1016,14 +1021,7 @@ impl ExpertCache {
         let (largest_gate, largest_down) = formats
             .iter()
             .fold((0, 0), |(gate, down), &(g, d)| (gate.max(g), down.max(d)));
-        let staging_device = if peer_devices.is_empty() {
-            Some(0)
-        } else {
-            peer_devices
-                .iter()
-                .any(|(ordinal, _)| *ordinal == 1)
-                .then_some(1)
-        };
+        let staging_device = staging_device(budgets_mib);
         let staging_stride = largest_gate
             .checked_add(largest_down)
             .context("expert staging slot size overflow")?;
@@ -1066,14 +1064,7 @@ impl ExpertCache {
             if budget_mib == 0 {
                 continue;
             }
-            let target = if index == 0 {
-                device
-            } else {
-                match peer_devices.iter().find(|(ordinal, _)| *ordinal == index) {
-                    Some((_, target)) => target,
-                    None => continue,
-                }
-            };
+            let target = pool.get(index).context("missing expert cache device")?;
             let mut bytes: usize = counts
                 .iter()
                 .zip(&formats)
@@ -1125,15 +1116,7 @@ impl ExpertCache {
         }
         // Staging slots use the same index space, after the policy slots.
         if let Some(index) = staging_device {
-            let target = if index == 0 {
-                device
-            } else {
-                peer_devices
-                    .iter()
-                    .find(|(ordinal, _)| *ordinal == index)
-                    .map(|(_, device)| device)
-                    .context("missing expert staging device")?
-            };
+            let target = pool.get(index).context("missing expert staging device")?;
             for _ in 0..staging_count {
                 staged.push(slots.len());
                 let matrix = |bytes| -> Result<Matrix> {
@@ -1190,15 +1173,16 @@ impl ExpertCache {
             .max()
             .unwrap_or(0);
         let routes = PREFILL_CHUNK * top;
-        let peers = peer_devices
-            .into_iter()
+        let peers = pool
+            .peers()
+            .filter(|&(ordinal, _)| budgets_mib.get(ordinal).is_some_and(|&budget| budget != 0))
             .map(|(ordinal, device)| -> Result<Peer> {
                 Ok(Peer {
                     ordinal,
                     input: device.buffer(PREFILL_CHUNK * model.config.width)?,
-                    decode: DecodeHitPacket::new(&device, model.config.width, top)?,
-                    buffers: HitBuffers::new(&device, model.config.width, routes)?,
-                    device,
+                    decode: DecodeHitPacket::new(device, model.config.width, top)?,
+                    buffers: HitBuffers::new(device, model.config.width, routes)?,
+                    device: device.clone(),
                     hits: false,
                 })
             })
@@ -1393,7 +1377,7 @@ impl ExpertCache {
         Ok(removed.len())
     }
 
-    fn decode_slot_pointers(&self, device: &Device) -> Result<Vec<(u32, [u64; 2])>> {
+    fn decode_slot_pointers(&self, pool: &Pool) -> Result<Vec<(u32, [u64; 2])>> {
         // Staging slots too: after prefill they still hold its hottest misses, and
         // decode never rewrites them, so the table serves them as extra hits.
         self.slots
@@ -1402,16 +1386,7 @@ impl ExpertCache {
                 let Some(slot) = slot else {
                     return Ok((u32::MAX, [0, 0]));
                 };
-                let target = if slot.device == 0 {
-                    device
-                } else {
-                    &self
-                        .peers
-                        .iter()
-                        .find(|peer| peer.ordinal == slot.device)
-                        .context("decode slot device")?
-                        .device
-                };
+                let target = pool.get(slot.device).context("decode slot device")?;
                 Ok((
                     u32::try_from(slot.device)?,
                     [
@@ -1423,23 +1398,17 @@ impl ExpertCache {
             .collect()
     }
 
-    pub(super) fn decode_hits(&self, device: &Device, model: &Model) -> Result<DecodeHits> {
+    pub(super) fn decode_hits(&self, pool: &Pool, model: &Model) -> Result<DecodeHits> {
         DecodeHits::new(
-            device,
-            self.peers.iter().map(|peer| (&peer.device, peer.ordinal)),
+            pool,
             model,
             &self.policy.classes,
-            &self.decode_slot_pointers(device)?,
-            self.device_count(),
+            &self.decode_slot_pointers(pool)?,
         )
     }
 
-    pub(super) fn refresh_decode_slots(
-        &self,
-        device: &Device,
-        decode: &mut DecodeHits,
-    ) -> Result<()> {
-        decode.refresh_slots(&self.decode_slot_pointers(device)?)
+    pub(super) fn refresh_decode_slots(&self, pool: &Pool, decode: &mut DecodeHits) -> Result<()> {
+        decode.refresh_slots(&self.decode_slot_pointers(pool)?)
     }
 
     /// A slot is a hit once a whole token has passed since its upload started.
@@ -2234,6 +2203,14 @@ mod tests {
     use super::super::weights::repack_expert;
 
     use super::*;
+
+    #[test]
+    fn expert_staging_ignores_zero_budget_peers() {
+        assert_eq!(staging_device(&[128]), Some(0));
+        assert_eq!(staging_device(&[128, 0, 0]), Some(0));
+        assert_eq!(staging_device(&[128, 128, 0, 128]), Some(1));
+        assert_eq!(staging_device(&[128, 0, 128]), None);
+    }
 
     #[test]
     fn kv_loan_does_not_displace_peer_expert_slots() -> Result<()> {
