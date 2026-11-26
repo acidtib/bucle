@@ -46,8 +46,9 @@ enum Command {
         #[command(flatten)]
         decode_tokens: DecodeTokens,
         /// Greedy speculative decoding: draft up to this many tokens per step by prompt
-        /// lookup and verify them in one pass (CUDA only). With exact routing, output
-        /// equals plain greedy.
+        /// lookup and verify them in one pass (CUDA only). With exact routing and the
+        /// expert cache off, output equals plain greedy. With the cache on, speculation
+        /// changes which device computes an expert, which can break near-ties differently.
         #[arg(long, default_value_t = 0)]
         speculate: usize,
         /// DSpark drafter GGUF for --speculate (prompt lookup without it).

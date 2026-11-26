@@ -221,6 +221,18 @@ generation. The Python check needs the `openai` and `anthropic` SDKs and
 checks both streamed and non-streamed output against terminal chat. It
 starts its own localhost server; use `--draft` to exercise DSpark there.
 
+For an agent session through `serve`, replay a recorded opencode request and a
+follow-up turn after its tool call, then run `bench` on the same rendered prompt
+IDs. Reasoning, text and tool calls must equal bench's greedy tokens, and prompt
+token counts must match. With `--draft`, keep the expert cache in mind: with the
+cache on, speculation changes which device computes an expert, and FP32 rounding
+can break a near-tie differently from plain decode.
+
+```sh
+compare-output/pyenv/bin/python tools/compare/check_serve_bench.py target/release/bucle \
+  "$BUCLE_TEST_MODEL" compare-output/bench/exchanges.jsonl compare-output/serve-bench
+```
+
 For tool calls, build `llama-server` from the pinned checkout and compare
 parsed calls on the same GGUF. The script starts each server in turn, sends
 greedy requests with tools (one call, parallel calls, a tool result, no call,
