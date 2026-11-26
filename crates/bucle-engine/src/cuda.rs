@@ -148,6 +148,7 @@ struct Sources<'a> {
 mod decode_hits;
 mod device;
 mod dspark;
+pub use dspark::DRAFTER_VRAM_MIB;
 mod expert_cache;
 mod experts;
 mod host_attention;
@@ -2020,6 +2021,32 @@ impl<'a> CudaState<'a> {
     /// the window and belong to the fixed cost.
     pub fn context_bytes_per_token(model: &Model, format: KvFormat) -> Result<usize> {
         model.context_bytes_per_token(format)
+    }
+
+    /// GPU 0 bytes the sliding-window rings take beyond what a 256-token chunk
+    /// needs: rings hold `window + PREFILL_CHUNK_MAX - 1` rows so a 2,048-token
+    /// prefill chunk fits (#58). Memory planning adds this to the fixed engine cost.
+    pub fn large_chunk_ring_bytes(model: &Model, format: KvFormat) -> Result<usize> {
+        let format = if format == KvFormat::Q4 {
+            KvFormat::F16
+        } else {
+            format
+        };
+        let row: usize = model
+            .schedule
+            .physical_by_slot()
+            .iter()
+            .map(|&layer| {
+                let layer = model.layers.get(layer).context("invalid slot layer")?;
+                Ok(if layer.sliding {
+                    2 * format.row_bytes(layer.kv_width())
+                } else {
+                    0
+                })
+            })
+            .sum::<Result<usize>>()?;
+        row.checked_mul(PREFILL_CHUNK_MAX - PREFILL_CHUNK)
+            .context("sliding ring size overflow")
     }
 
     /// Builds a CUDA state with an F32 K/V cache.

@@ -115,9 +115,9 @@ pub(crate) fn with_session(
 // 15,754-token request peaked at 2.1 GB of it on a GTX 1080 with 64-token prefill
 // chunks; 256-token chunks add about 290 MiB and two chunks in flight (#31) about 130 MiB.
 // This leaves about 370 MiB spare. Measured with F32 sliding-window rings.
-// The DSpark drafter adds its own.
+// The DSpark drafter adds its own (`DRAFTER_VRAM_MIB`), and rings sized for large
+// prefill chunks add `CudaState::large_chunk_ring_bytes`.
 const FIXED_MIB: usize = 2900;
-const DRAFTER_MIB: usize = 600;
 // Keep room for desktop use on GPU 0 even if the current usage is low.
 const DESKTOP_RESERVE_MIB: usize = 768;
 // Peer GPUs keep this much VRAM for their desktop, CUDA context and work buffers.
@@ -155,7 +155,12 @@ fn memory_bandwidth(device: &CudaContext) -> Option<u64> {
     (bandwidth > 0).then_some(bandwidth)
 }
 
-fn kv_devices(model: &Model, draft: bool, attention: AttentionFormat) -> Result<Vec<KvDevice>> {
+fn kv_devices(
+    model: &Model,
+    draft: bool,
+    attention: AttentionFormat,
+    format: KvFormat,
+) -> Result<Vec<KvDevice>> {
     // SAFETY: This only probes for a loadable CUDA driver.
     ensure!(
         unsafe { cudarc::driver::sys::is_culib_present() },
@@ -164,7 +169,8 @@ fn kv_devices(model: &Model, draft: bool, attention: AttentionFormat) -> Result<
     let devices = usize::try_from(CudaContext::device_count().context("enumerate CUDA devices")?)
         .context("invalid CUDA device count")?;
     ensure!(devices > 0, "no CUDA devices available");
-    let fixed = ((FIXED_MIB + usize::from(draft) * DRAFTER_MIB) * MIB)
+    let fixed = ((FIXED_MIB + usize::from(draft) * bucle_engine::cuda::DRAFTER_VRAM_MIB) * MIB)
+        .saturating_add(CudaState::large_chunk_ring_bytes(model, format)?)
         .saturating_sub(attention.bytes_saved(model));
     let mut readings = (0..devices)
         .map(|ordinal| {
@@ -300,7 +306,7 @@ pub fn plan_memory(
     attention: AttentionFormat,
 ) -> Result<MemoryPlan> {
     let bytes_per_token = CudaState::context_bytes_per_token(model, format)?;
-    let devices = kv_devices(model, draft, attention)?;
+    let devices = kv_devices(model, draft, attention, format)?;
     let plan = plan_pool_memory(
         &devices,
         Some(CudaState::host_kv_device(model)?),

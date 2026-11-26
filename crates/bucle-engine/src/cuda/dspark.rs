@@ -51,6 +51,9 @@ struct Layer {
     values: Vector,
 }
 
+/// VRAM the drafter may use on GPU 0, weights and context K/V; memory planning reserves it.
+pub const DRAFTER_VRAM_MIB: usize = 600;
+
 pub(crate) struct Dspark {
     map: Mmap,
     layers: Vec<Layer>,
@@ -133,7 +136,10 @@ fn sigmoid(x: f32) -> f32 {
 }
 
 impl Dspark {
-    /// Loads the drafter for `model` with room for `capacity` context tokens.
+    /// Loads the drafter for `model` with room for up to `capacity` context tokens: as
+    /// many as its K/V fits in `DRAFTER_VRAM_MIB` after its weights. Past that the
+    /// drafter returns no drafts and verification decodes plainly, which never changes
+    /// the output: every draft is verified.
     pub fn load(device: &Device, model: &Model, path: &Path, capacity: usize) -> Result<Self> {
         let map = gguf::map(path)?;
         let file = Gguf::parse_as(&map, "dflash")?;
@@ -192,6 +198,10 @@ impl Dspark {
         let fuse = values("dspark_fuse.weight", &[taps.len(), layer_count + 1])?;
         let fuse: Vec<Vec<f32>> = fuse.chunks_exact(taps.len()).map(softmax).collect();
         let kv_width = kv_heads * head_width;
+        // Context keys and values: FP32, two per layer.
+        let per_token = layer_count * 2 * kv_width * std::mem::size_of::<f32>();
+        let kv_budget = (DRAFTER_VRAM_MIB * 1024 * 1024).saturating_sub(map.len());
+        let capacity = capacity.min(kv_budget / per_token.max(1)).max(block + 1);
         let mut layers = Vec::with_capacity(layer_count);
         for index in 0..layer_count {
             let name = |part: &str| format!("blk.{index}.{part}.weight");
@@ -308,6 +318,11 @@ impl Dspark {
         (self.context, self.feature.clone())
     }
 
+    /// Whether `rows` more context tokens, plus a draft block, would pass the K/V.
+    fn exhausted(&self, rows: usize) -> bool {
+        self.context + rows + self.block > self.capacity
+    }
+
     pub(super) fn restore(&mut self, (context, feature): &(usize, Vec<f32>)) {
         self.context = *context;
         self.feature.clone_from(feature);
@@ -322,10 +337,12 @@ impl Dspark {
         (stride, rows, position): (usize, usize, usize),
     ) -> Result<()> {
         ensure!(rows > 0 && rows <= stride, "DSpark: invalid feature rows");
-        ensure!(
-            position == self.context && position + rows + self.block <= self.capacity,
-            "DSpark context out of order or over capacity"
-        );
+        ensure!(position == self.context, "DSpark context out of order");
+        if self.exhausted(rows) {
+            // Past the drafter's K/V: keep the position so a rewind below it resumes.
+            self.context += rows;
+            return Ok(());
+        }
         let batch = rows as u32;
         let kv_width = (self.kv_heads * self.head_width) as usize;
         for index in 0..self.layers.len() {
@@ -395,6 +412,9 @@ impl Dspark {
         anchor: usize,
         count: usize,
     ) -> Result<Vec<usize>> {
+        if self.exhausted(0) {
+            return Ok(Vec::new());
+        }
         let rows = self.block;
         let batch = rows as u32;
         let width = self.width;
