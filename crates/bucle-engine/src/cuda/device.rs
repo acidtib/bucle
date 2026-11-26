@@ -136,6 +136,8 @@ kernels!(
     attend_tiled,
     attend_tiled_f16,
     attend_tiled_q8,
+    attend_page,
+    attend_merge,
     attend_combine,
     gate,
     add,

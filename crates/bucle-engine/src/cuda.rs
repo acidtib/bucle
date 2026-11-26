@@ -74,10 +74,13 @@ struct Projections {
 
 // SAFETY: plain integers with the C layout of the kernel's `Projections`.
 unsafe impl DeviceRepr for Projections {}
-/// Key distances per attention block. One block per head walked the whole context, so
+/// Key rows per decode attention block. One block per head walked the whole context, so
 /// decode used 24 blocks on 20 SMs and grew about 4 ms per token at 240 tokens.
-/// `split_max` in the kernel sizes its shared tiles for this many distances.
+/// `split_max` in the kernel sizes its shared tiles for this many rows.
 const ATTEND_SPLIT: u32 = 32;
+/// Rows per full-attention page, matching `KV_PAGE` in the kernels. Sliding slots
+/// use a single logical page over their ring regardless of the absolute position.
+const KV_PAGE: u32 = 8192;
 /// Most query heads per KV head `attend_split` serves, and widest relative bias it
 /// handles. `split_group` in the kernel holds one softmax warp per head.
 const ATTEND_GROUP: u32 = 4;
@@ -1273,11 +1276,15 @@ impl Device {
         inputs: [&Vector; 4],
         (keys, values): (&KvBuffer, &KvBuffer),
         shape: [u32; 7],
-        (position, batch, split): (u32, u32, u32),
+        (position, batch, sliding): (u32, u32, bool),
     ) -> Result<Vector> {
         let [q, relative, sinks, table] = inputs;
         let [width, heads, kv_heads, rel_width, extent, capacity, window] = shape;
         let group = heads / kv_heads;
+        let end = position + batch;
+        let pages = if sliding { 1 } else { end.div_ceil(KV_PAGE) };
+        let page_len = batch as usize * heads as usize * (width as usize + 2);
+        let mut partial = self.buffer::<f32>(page_len * pages as usize)?;
         if batch > SPLIT_BATCH
             && width == THREADS
             && rel_width == TILED_RELATIVE
@@ -1286,8 +1293,9 @@ impl Device {
             // A prefill chunk: tile queries so each key and value row is read once per
             // block instead of once per (token, head).
             let tokens = TILED_QUERIES / group;
-            let mut out = self.buffer(q.len())?;
-            let grid = grid(kv_heads, batch.div_ceil(tokens), 0);
+            let mut grid = grid(kv_heads, batch.div_ceil(tokens), 0);
+            grid.grid_dim.2 = pages;
+            let sliding = u32::from(sliding);
             launch_kv!(
                 self,
                 [attend_tiled, attend_tiled_f16, attend_tiled_q8],
@@ -1295,36 +1303,6 @@ impl Device {
                 [q, relative, sinks, table],
                 (keys, values),
                 [
-                    &mut out, &width, &heads, &kv_heads, &rel_width, &extent, &capacity, &window,
-                    &position, &batch, &tokens,
-                ]
-            );
-            return Ok(out);
-        }
-        let splits = (position + batch).min(window).div_ceil(split);
-        let mut partial =
-            self.buffer::<f32>((batch * heads * splits) as usize * (width as usize + 2))?;
-        if width == THREADS
-            && rel_width <= ATTEND_RELATIVE
-            && split <= ATTEND_SPLIT
-            && kv_heads > 0
-            && heads % kv_heads == 0
-            && group <= ATTEND_GROUP
-        {
-            // One block per KV head serves its whole GQA group, so each K/V row is
-            // fetched once instead of once per query head.
-            let grid = LaunchConfig {
-                grid_dim: (kv_heads, batch, splits),
-                block_dim: (THREADS, 1, 1),
-                shared_mem_bytes: 0,
-            };
-            launch_kv!(
-                self,
-                [attend_split, attend_split_f16, attend_split_q8],
-                grid,
-                [q, relative, sinks, table],
-                (keys, values),
-                [
                     &mut partial,
                     &width,
                     &heads,
@@ -1334,45 +1312,108 @@ impl Device {
                     &capacity,
                     &window,
                     &position,
-                    &split,
+                    &batch,
+                    &tokens,
+                    &sliding,
                 ]
             );
         } else {
-            let grid = LaunchConfig {
-                grid_dim: (heads, batch, splits),
-                block_dim: (THREADS, 1, 1),
-                shared_mem_bytes: 0,
+            // Larger chunks already fill the GPU with query heads. Keep the fallback
+            // block as wide as the window for a ring or one full page otherwise.
+            let split = if batch <= SPLIT_BATCH {
+                ATTEND_SPLIT
+            } else if sliding {
+                window
+            } else {
+                KV_PAGE
             };
-            launch_kv!(
+            let gqa = width == THREADS
+                && rel_width <= ATTEND_RELATIVE
+                && split <= ATTEND_SPLIT
+                && heads % kv_heads == 0
+                && group <= ATTEND_GROUP;
+            let first_block = if sliding {
+                (position + 1).saturating_sub(window) / split
+            } else {
+                0
+            };
+            let total_blocks = end.div_ceil(split) - first_block;
+            let blocks_per_page = if sliding {
+                total_blocks
+            } else {
+                KV_PAGE / split
+            };
+            let mut blocks = self.buffer::<f32>(page_len * total_blocks as usize)?;
+            let mut dims = grid(if gqa { kv_heads } else { heads }, batch, 0);
+            dims.grid_dim.2 = total_blocks;
+            if gqa {
+                // One block per KV head serves the whole GQA group.
+                launch_kv!(
+                    self,
+                    [attend_split, attend_split_f16, attend_split_q8],
+                    dims,
+                    [q, relative, sinks, table],
+                    (keys, values),
+                    [
+                        &mut blocks,
+                        &width,
+                        &heads,
+                        &kv_heads,
+                        &rel_width,
+                        &extent,
+                        &capacity,
+                        &window,
+                        &position,
+                        &split,
+                        &first_block,
+                    ]
+                );
+            } else {
+                launch_kv!(
+                    self,
+                    [attend, attend_f16, attend_q8],
+                    dims,
+                    [q, relative, sinks, table],
+                    (keys, values),
+                    [
+                        &mut blocks,
+                        &width,
+                        &heads,
+                        &kv_heads,
+                        &rel_width,
+                        &extent,
+                        &capacity,
+                        &window,
+                        &position,
+                        &split,
+                        &first_block,
+                    ]
+                );
+            }
+            let mut page_grid = grid(heads, batch, blocks_per_page.min(total_blocks) * 4);
+            page_grid.grid_dim.2 = pages;
+            launch!(
                 self,
-                [attend, attend_f16, attend_q8],
-                grid,
-                [q, relative, sinks, table],
-                (keys, values),
-                [
-                    &mut partial,
-                    &width,
-                    &heads,
-                    &kv_heads,
-                    &rel_width,
-                    &extent,
-                    &capacity,
-                    &window,
-                    &position,
-                    &split,
-                ]
+                attend_page,
+                page_grid,
+                &blocks,
+                &mut partial,
+                &width,
+                &heads,
+                &total_blocks,
+                &blocks_per_page
             );
         }
         let mut out = self.buffer(q.len())?;
         launch!(
             self,
-            attend_combine,
+            attend_merge,
             grid(heads, batch, 0),
             &partial,
             &mut out,
             &width,
             &heads,
-            &splits
+            &pages
         );
         Ok(out)
     }
@@ -2588,16 +2629,7 @@ impl<'a> CudaState<'a> {
             [
                 head_width, heads, kv_heads, rel_width, extent, capacity, window,
             ],
-            // A long prefill chunk already fills the GPU with heads x tokens blocks.
-            (
-                chunk.position,
-                chunk.batch,
-                if chunk.batch <= SPLIT_BATCH {
-                    ATTEND_SPLIT
-                } else {
-                    window
-                },
-            ),
+            (chunk.position, chunk.batch, slot.sliding),
         )?;
         let attention_end = timing.event(device)?;
 
@@ -4365,17 +4397,54 @@ mod tests {
         let Some(device) = device()? else {
             return Ok(());
         };
-        // Narrow heads, a relative width other than 16 and chunks of up to `SPLIT_BATCH`
-        // tokens take the split kernel.
-        check_attention(&device, (12, 6, 2, 9, 13, 39, 37), 3, 42)?;
-        check_attention(&device, (128, 6, 2, 9, 13, 43, 37), 7, 42)?;
-        check_attention(&device, (128, 6, 2, 9, 13, 64, 64), 5, 3)?;
+        // Narrow heads use the block-per-head fallback. The other short chunks
+        // use GQA splits.
+        check_attention(&device, (12, 6, 2, 9, 13, 39, 37), 3, 42, false)?;
+        check_attention(&device, (128, 6, 2, 9, 13, 43, 37), 7, 42, false)?;
+        check_attention(&device, (128, 6, 2, 9, 13, 64, 64), 5, 3, false)?;
         // The tiled prefill kernel: two blocks of eight tokens (the second partial) over
         // a wrapped ring, one at the start of the sequence, and a GQA 3:1 window of
         // several key tiles whose distances pass the bias extent.
-        check_attention(&device, (128, 6, 2, 16, 13, 43, 31), 13, 42)?;
-        check_attention(&device, (128, 6, 2, 16, 13, 64, 64), 11, 3)?;
-        check_attention(&device, (128, 24, 8, 16, 40, 140, 120), 21, 150)
+        check_attention(&device, (128, 6, 2, 16, 13, 43, 31), 13, 42, false)?;
+        check_attention(&device, (128, 6, 2, 16, 13, 64, 64), 11, 3, false)?;
+        check_attention(&device, (128, 24, 8, 16, 40, 140, 120), 21, 150, false)
+    }
+
+    #[test]
+    fn paged_attention_matches_fp64_across_page_boundary() -> Result<()> {
+        let Some(device) = device()? else {
+            return Ok(());
+        };
+        let boundary = KV_PAGE as usize;
+        let capacity = boundary + 16;
+        let shape = (128, 3, 1, 16, 40, capacity, capacity);
+        check_attention(&device, shape, 1, boundary + 2, false)?;
+        // Verification and tiled prefill both include queries for which page 1 is empty.
+        check_attention(&device, shape, 7, boundary - 3, false)?;
+        check_attention(&device, shape, 13, boundary - 9, false)?;
+        check_attention(
+            &device,
+            (12, 3, 1, 9, 40, capacity, capacity),
+            9,
+            boundary - 3,
+            false,
+        )
+    }
+
+    #[test]
+    fn paged_attention_repeats_bit_for_bit() -> Result<()> {
+        let Some(device) = device()? else {
+            return Ok(());
+        };
+        let boundary = KV_PAGE as usize;
+        let capacity = boundary + 4;
+        check_attention(
+            &device,
+            (128, 3, 1, 16, 40, capacity, capacity),
+            1,
+            boundary + 2,
+            true,
+        )
     }
 
     fn check_attention(
@@ -4391,6 +4460,7 @@ mod tests {
         ),
         batch: usize,
         position: usize,
+        repeat: bool,
     ) -> Result<()> {
         let width_kv = width * kv_heads;
         let query = samples(40, width * heads * batch);
@@ -4440,24 +4510,40 @@ mod tests {
                     (width_kv as u32, cap, offset as u32, batch as u32),
                 )?;
             }
-            // A split of 3 distances exercises several splits, a partial last split and
-            // splits past a token's context.
-            let out = device.attend(
-                [&q, &relative_gpu, &sinks_gpu, &table_gpu],
-                (&keys_gpu, &values_gpu),
-                [
-                    channel_count,
-                    head_count,
-                    kv_count,
-                    bias_width,
-                    bias_extent,
-                    cap,
-                    win,
-                ],
-                (pos, batch as u32, 3),
-            )?;
-            outputs.push(stream.clone_dtoh(&out)?);
+            let run = || -> Result<Vec<f32>> {
+                let out = device.attend(
+                    [&q, &relative_gpu, &sinks_gpu, &table_gpu],
+                    (&keys_gpu, &values_gpu),
+                    [
+                        channel_count,
+                        head_count,
+                        kv_count,
+                        bias_width,
+                        bias_extent,
+                        cap,
+                        win,
+                    ],
+                    (pos, batch as u32, capacity != window),
+                )?;
+                Ok(stream.clone_dtoh(&out)?)
+            };
+            let out = run()?;
+            if repeat {
+                let again = run()?;
+                assert!(
+                    out.iter()
+                        .zip(&again)
+                        .all(|(a, b)| a.to_bits() == b.to_bits())
+                );
+            }
+            outputs.push(out);
         }
+        let dot64 = |a: &[f32], b: &[f32]| {
+            a.iter()
+                .zip(b)
+                .map(|(&a, &b)| f64::from(a) * f64::from(b))
+                .sum::<f64>()
+        };
         let reference = |keys: &[f32], values: &[f32]| {
             let mut expected = Vec::new();
             for token in 0..batch {
@@ -4473,27 +4559,27 @@ mod tests {
                         .map(|distance| {
                             let kv = kv_at(distance);
                             let bias = if distance < extent {
-                                dot(
+                                dot64(
                                     rel,
                                     &table[distance * rel_width..(distance + 1) * rel_width],
                                 )
                             } else {
                                 0.0
                             };
-                            dot(q, &keys[kv..kv + width]) / (width as f32).sqrt() + bias
-                                - sinks[row]
+                            dot64(q, &keys[kv..kv + width]) / (width as f64).sqrt() + bias
+                                - f64::from(sinks[row])
                         })
                         .collect();
-                    let max = scores.iter().copied().fold(0.0, f32::max);
+                    let max = scores.iter().copied().fold(0.0, f64::max);
                     let weights: Vec<_> = scores.iter().map(|x| (x - max).exp()).collect();
-                    let total = (-max).exp() + weights.iter().sum::<f32>();
+                    let total = (-max).exp() + weights.iter().sum::<f64>();
                     for channel in 0..width {
                         expected.push(
                             weights
                                 .iter()
                                 .enumerate()
                                 .map(|(distance, weight)| {
-                                    weight / total * values[kv_at(distance) + channel]
+                                    weight / total * f64::from(values[kv_at(distance) + channel])
                                 })
                                 .sum(),
                         );
@@ -4502,12 +4588,29 @@ mod tests {
             }
             expected
         };
-        near(&outputs[0], &reference(&keys, &values));
+        let assert_relative = |actual: &[f32], expected: &[f64]| {
+            assert_eq!(actual.len(), expected.len());
+            for (row, (actual, expected)) in actual
+                .chunks_exact(width)
+                .zip(expected.chunks_exact(width))
+                .enumerate()
+            {
+                let error = actual
+                    .iter()
+                    .zip(expected)
+                    .map(|(&actual, &expected)| (f64::from(actual) - expected).powi(2))
+                    .sum::<f64>();
+                let norm = expected.iter().map(|value| value.powi(2)).sum::<f64>();
+                let relative_l2 = (error / norm).sqrt();
+                assert!(relative_l2 < 1e-5, "{row}: relative L2 error {relative_l2}");
+            }
+        };
+        assert_relative(&outputs[0], &reference(&keys, &values));
         near_half(&outputs[1], &outputs[0]);
         // Q8 is exact against attention over the round-tripped rows: the kernels compute
         // in FP32 on the same dequantized values.
         if q8 {
-            near(
+            assert_relative(
                 &outputs[2],
                 &reference(&q8_round_trip(&keys), &q8_round_trip(&values)),
             );
@@ -4578,10 +4681,13 @@ mod tests {
             width, heads, kv_heads, rel_width, extent, capacity, window, position,
         ]
         .map(|x| x as u32);
-        let splits = total.min(window).div_ceil(split);
+        let first_block = (position + 1).saturating_sub(window) / split;
+        let splits = total.div_ceil(split) - first_block;
         let state_len = batch * heads * splits * (width + 2);
         let split = split as u32;
         let splits = splits as u32;
+        let first_block = first_block as u32;
+        let pages = 1u32;
         let block = LaunchConfig {
             grid_dim: (head_count, batch as u32, splits),
             block_dim: (THREADS, 1, 1),
@@ -4610,6 +4716,8 @@ mod tests {
             }
             let mut reference = device.buffer::<f32>(state_len)?;
             let mut candidate = device.buffer::<f32>(state_len)?;
+            let mut reference_page = device.buffer::<f32>(batch * heads * (width + 2))?;
+            let mut candidate_page = device.buffer::<f32>(batch * heads * (width + 2))?;
             let mut reference_out = device.buffer::<f32>(width * heads * batch)?;
             let mut candidate_out = device.buffer::<f32>(width * heads * batch)?;
             launch_kv!(
@@ -4629,6 +4737,7 @@ mod tests {
                     &win,
                     &pos,
                     &split,
+                    &first_block,
                 ]
             );
             launch_kv!(
@@ -4648,27 +4757,51 @@ mod tests {
                     &win,
                     &pos,
                     &split,
+                    &first_block,
                 ]
+            );
+            let page_grid = grid(head_count, batch as u32, splits * 4);
+            launch!(
+                device,
+                attend_page,
+                page_grid,
+                &reference,
+                &mut reference_page,
+                &channel_width,
+                &head_count,
+                &splits,
+                &splits
             );
             launch!(
                 device,
-                attend_combine,
+                attend_page,
+                page_grid,
+                &candidate,
+                &mut candidate_page,
+                &channel_width,
+                &head_count,
+                &splits,
+                &splits
+            );
+            launch!(
+                device,
+                attend_merge,
                 grid(head_count, batch as u32, 0),
-                &reference,
+                &reference_page,
                 &mut reference_out,
                 &channel_width,
                 &head_count,
-                &splits
+                &pages
             );
             launch!(
                 device,
-                attend_combine,
+                attend_merge,
                 grid(head_count, batch as u32, 0),
-                &candidate,
+                &candidate_page,
                 &mut candidate_out,
                 &channel_width,
                 &head_count,
-                &splits
+                &pages
             );
             plain.push(stream.clone_dtoh(&reference_out)?);
             split_out.push(stream.clone_dtoh(&candidate_out)?);
