@@ -478,6 +478,64 @@ __device__ void project_mx8r(const char *weights, const float *input, float *out
     }
 }
 
+// Q5_0 repacked at load (kind 9): row-major u32s of eight consecutive low
+// nibbles, then row-major u32 masks with bit j holding the fifth bit of code j
+// in each 32-value block, then row-major FP16 scales, one per block.
+__device__ float q5_scale(const char *weights, uint width, uint stored, uint row, uint block) {
+    const __half *scales =
+        reinterpret_cast<const __half *>(weights + size_t(stored) * (width / 2 + width / 8));
+    return __half2float(__ldg(scales + size_t(row) * (width / 32) + block));
+}
+
+__device__ void q5_unpack(const char *weights, uint width, uint stored, uint row,
+                          uint chunk, float *w) {
+    const uint *low = reinterpret_cast<const uint *>(weights + size_t(row) * (width / 2));
+    const uint *high = reinterpret_cast<const uint *>(weights + size_t(stored) * (width / 2)) +
+                       size_t(row) * (width / 32);
+    const uint packed = __ldg(low + chunk);
+    const uint bits = __ldg(high + chunk / 4) >> (8 * (chunk % 4));
+    #pragma unroll
+    for (uint j = 0; j < 8; ++j) {
+        const uint code = ((packed >> (4 * j)) & 15u) | (((bits >> j) & 1u) << 4);
+        w[j] = static_cast<int>(code) - 16;
+    }
+}
+
+template <uint tile>
+__device__ void project_q5r(const char *weights, const float *input, float *out,
+                            uint width, uint stored, uint rows, uint batch, float cap) {
+    const uint row = (blockIdx.x * blockDim.x + threadIdx.x) / warp;
+    if (row >= rows) return;
+    const uint lane = threadIdx.x % warp, token = blockIdx.y * tile;
+    const uint chunks = width / 8;
+    float sums[tile] = {};
+    // Each lane scales its own eight-value partial dot. Cross-lane shuffles per
+    // block cost more than the 5-bit weights saved in bandwidth on Pascal. The
+    // lane order does not depend on tile.
+    #pragma unroll 2
+    for (uint chunk = lane; chunk < chunks; chunk += warp) {
+        float w[8];
+        q5_unpack(weights, width, stored, row, chunk, w);
+        const float scale = q5_scale(weights, width, stored, row, chunk / 4);
+        #pragma unroll
+        for (uint i = 0; i < tile; ++i) {
+            if (token + i < batch) {
+                const float4 *x = reinterpret_cast<const float4 *>(
+                    input + size_t(token + i) * width) + 2 * chunk;
+                const float4 a = __ldg(x), b = __ldg(x + 1);
+                sums[i] += scale * ((((w[0] * a.x + w[1] * a.y) + w[2] * a.z) + w[3] * a.w) +
+                                    (((w[4] * b.x + w[5] * b.y) + w[6] * b.z) + w[7] * b.w));
+            }
+        }
+    }
+    #pragma unroll
+    for (uint i = 0; i < tile; ++i) {
+        const float sum = warp_sum(sums[i]);
+        if (lane == 0 && token + i < batch)
+            out[size_t(token + i) * rows + row] = cap == 0 ? sum : cap * tanhf(sum / cap);
+    }
+}
+
 #define NATIVE_ENTRY(name, body, tile)                                                          \
     extern "C" __global__ void name(const char *weights, const float *input, float *out,     \
                                     uint width, uint stored, uint rows, uint batch,          \
@@ -490,6 +548,18 @@ NATIVE_ENTRY(matvec_nl4r, project_nl4r, 1)
 NATIVE_ENTRY(matbatch_nl4r, project_nl4r, 4)
 NATIVE_ENTRY(matvec_mx8r, project_mx8r, 1)
 NATIVE_ENTRY(matbatch_mx8r, project_mx8r, 4)
+NATIVE_ENTRY(matvec_q5r, project_q5r, 1)
+NATIVE_ENTRY(matbatch_q5r, project_q5r, 4)
+
+#define Q5_MULTI_ENTRY(name, tile)                                                         \
+    extern "C" __global__ void name(Projections projections, const float *input,            \
+                                    uint width, uint batch) {                              \
+        const uint z = blockIdx.z;                                                          \
+        project_q5r<tile>(projections.weights[z], input, projections.out[z], width,          \
+                          projections.stored[z], projections.stored[z], batch, 0.0f);      \
+    }
+Q5_MULTI_ENTRY(matvec_multi_q5r, 1)
+Q5_MULTI_ENTRY(matbatch_multi_q5r, 4)
 
 // Tiled projections for prefill chunks. The batched kernels above reuse each weight
 // for four tokens, so a 64-token chunk reads every matrix 16 times and runs far below
@@ -502,11 +572,11 @@ NATIVE_ENTRY(matbatch_mx8r, project_mx8r, 4)
 constexpr uint tile_rows = 64, tile_tokens = 64, tile_depth = 32, tile_threads = 256;
 // Padding keeps float4 rows 16-byte aligned.
 constexpr uint tile_pitch = 68;
-enum : uint { format_q8 = 0, format_nv4 = 1, format_mx8 = 2, format_nl4 = 3 };
+enum : uint { format_q8 = 0, format_nv4 = 1, format_mx8 = 2, format_nl4 = 3, format_q5 = 4 };
 
 // Eight dequantized weights of `row` starting at `column` (a multiple of 8). NVFP4's
-// per-row factor is applied to the finished sums instead, and IQ4_NL leaves its
-// codes unscaled until each 32-column tile dot is complete.
+// per-row factor is applied to the finished sums instead. IQ4_NL and Q5_0 leave
+// their codes unscaled until each 32-column tile dot is complete.
 template <uint format>
 __device__ void tile_weights(const char *weights, uint width, uint stored, uint row,
                              uint column, float *w) {
@@ -534,6 +604,8 @@ __device__ void tile_weights(const char *weights, uint width, uint stored, uint 
         const uint packed = __ldg(reinterpret_cast<const uint *>(
             weights + size_t(row) * (width / 2) + column / 2));
         nl4_unpack(packed, w);
+    } else if (format == format_q5) {
+        q5_unpack(weights, width, stored, row, column / 8, w);
     } else {
         const uint2 packed = __ldg(reinterpret_cast<const uint2 *>(weights + size_t(row) * width + column));
         const unsigned char *scales = reinterpret_cast<const unsigned char *>(weights) + size_t(stored) * width;
@@ -551,7 +623,8 @@ __device__ void project_tiled(const char *weights, const float *input, float *ou
                               uint stored, uint rows, uint batch, float cap) {
     __shared__ __align__(16) float tile_w[tile_depth][tile_pitch];
     __shared__ __align__(16) float tile_x[tile_depth][tile_pitch];
-    __shared__ float tile_scales[format == format_nl4 ? tile_rows : 1];
+    constexpr bool scale_block = format == format_nl4 || format == format_q5;
+    __shared__ float tile_scales[scale_block ? tile_rows : 1];
     const uint row_base = blockIdx.x * tile_rows, token_base = blockIdx.y * tile_tokens;
     if (row_base >= rows || token_base >= batch) return;
     const uint t = threadIdx.x;
@@ -566,6 +639,9 @@ __device__ void project_tiled(const char *weights, const float *input, float *ou
         if (row < rows) tile_weights<format>(weights, width, stored, row, depth + load_depth, w);
         if (format == format_nl4 && load_depth == 0) {
             tile_scales[load_line] = row < rows ? nl4_scale(weights, width, stored, row, depth / 32) : 0.0f;
+        }
+        if (format == format_q5 && load_depth == 0) {
+            tile_scales[load_line] = row < rows ? q5_scale(weights, width, stored, row, depth / 32) : 0.0f;
         }
         float x[8] = {};
         const uint token = token_base + load_line;
@@ -591,11 +667,11 @@ __device__ void project_tiled(const char *weights, const float *input, float *ou
             for (uint i = 0; i < 4; ++i)
                 #pragma unroll
                 for (uint j = 0; j < 4; ++j) {
-                    if (format == format_nl4) block_sums[i][j] += wr[i] * xr[j];
+                    if (scale_block) block_sums[i][j] += wr[i] * xr[j];
                     else sums[i][j] += wr[i] * xr[j];
                 }
         }
-        if (format == format_nl4) {
+        if (scale_block) {
             #pragma unroll
             for (uint i = 0; i < 4; ++i) {
                 const float scale = tile_scales[row_group * 4 + i];
@@ -633,11 +709,19 @@ TILED_ENTRY(tiled_q8r, format_q8)
 TILED_ENTRY(tiled_nv4r, format_nv4)
 TILED_ENTRY(tiled_nl4r, format_nl4)
 TILED_ENTRY(tiled_mx8r, format_mx8)
+TILED_ENTRY(tiled_q5r, format_q5)
 
 extern "C" __global__ void tiled_multi_q8r(Projections projections, const float *input,
                                            uint width, uint batch) {
     const uint z = blockIdx.z;
     project_tiled<format_q8>(projections.weights[z], input, projections.out[z], width,
+                             projections.stored[z], projections.stored[z], batch, 0.0f);
+}
+
+extern "C" __global__ void tiled_multi_q5r(Projections projections, const float *input,
+                                           uint width, uint batch) {
+    const uint z = blockIdx.z;
+    project_tiled<format_q5>(projections.weights[z], input, projections.out[z], width,
                              projections.stored[z], projections.stored[z], batch, 0.0f);
 }
 

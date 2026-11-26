@@ -96,6 +96,8 @@ caches get the VRAM that is left. Startup prints both.
 - `--expert-cache-mib N` sets GPU 0's expert cache. 0 keeps every expert on the CPU.
 - `--draft dspark.gguf` turns on DSpark speculative decoding.
 - `--kv-format q8_0` stores K/V in 8 bits for about 1.9 times the context.
+- `--attn-format q5_0` stores attention weights in 5 bits. It frees 230 MiB for experts and
+  decodes 4% faster on one card, but it changes the output and is slower on two cards.
 - `--tail-skip N` skips some low-ranked experts for faster decode. It changes the output
   slightly.
 

@@ -1,12 +1,13 @@
 use anyhow::{Context, Result, ensure};
 use cudarc::driver::CudaSlice;
+use half::f16;
 
 use crate::{
     model::Layer,
     tensor::{Kind, Tensor},
 };
 
-use super::{Vector, device::Device};
+use super::{AttentionFormat, Vector, device::Device};
 
 pub(super) struct Matrix {
     pub(super) data: CudaSlice<u8>,
@@ -26,10 +27,15 @@ pub(super) const KIND_F32_COLUMNS: u32 = 7;
 /// IQ4_NL codes row-major, eight consecutive values per u32 (low nibble first),
 /// then FP16 scales row-major (one per 32 values). There is no per-row factor.
 pub(super) const KIND_NL4_REPACKED: u32 = 8;
+/// Q5_0 in three row-major planes: consecutive low nibbles (low nibble first),
+/// then fifth-bit masks (one LE u32 per 32 values, first value in bit 0),
+/// then one FP16 scale per 32 values. Codes decode as (code - 16) * scale.
+pub(super) const KIND_Q5_REPACKED: u32 = 9;
 /// Widest F32 matrix that `Device::stacked` stores column-major.
 const NARROW_WIDTH: usize = 128;
 const Q8_BLOCK: usize = 32;
 const Q8_BLOCK_BYTES: usize = 34;
+const Q5_BLOCK_BYTES: usize = 22;
 
 /// Whether a Q8_0 matrix of this width can use the repacked projection kernels,
 /// where each warp step covers 128 values.
@@ -237,6 +243,79 @@ pub(super) fn repack_q8(raw: &[u8], width: usize, rows: usize, out: &mut [u8]) -
     Ok(())
 }
 
+/// ggml's quantize_row_q5_0_ref rule. Keep the sign of the first maximum,
+/// and compute codes with the unrounded FP32 scale and truncation after +16.5.
+fn quantize_q5(values: [f32; Q8_BLOCK]) -> ([u8; Q8_BLOCK], f16) {
+    let max =
+        values.iter().copied().fold(
+            0.0f32,
+            |max, value| {
+                if value.abs() > max.abs() { value } else { max }
+            },
+        );
+    let scale = max / -16.0;
+    let inverse = if scale != 0.0 { 1.0 / scale } else { 0.0 };
+    let codes = values.map(|value| ((value * inverse + 16.5) as u8).min(31));
+    (codes, f16::from_f32(scale))
+}
+
+/// Requantize Q8_0 through FP32 and write Q5_0 directly into the three device planes.
+fn requantize_q5(raw: &[u8], width: usize, rows: usize) -> Result<Vec<u8>> {
+    let blocks = rows * (width / Q8_BLOCK);
+    ensure!(
+        width.is_multiple_of(Q8_BLOCK) && raw.len() == blocks * Q8_BLOCK_BYTES,
+        "Q5_0 requantization shape mismatch"
+    );
+    let mut packed = vec![0; blocks * Q5_BLOCK_BYTES];
+    let (low, rest) = packed.split_at_mut(blocks * 16);
+    let (high, scales) = rest.split_at_mut(blocks * 4);
+    for (((block, low), high), scale) in raw
+        .as_chunks::<Q8_BLOCK_BYTES>()
+        .0
+        .iter()
+        .zip(low.as_chunks_mut::<16>().0)
+        .zip(high.as_chunks_mut::<4>().0)
+        .zip(scales.as_chunks_mut::<2>().0)
+    {
+        let [lo, hi, values @ ..] = *block;
+        let d = f16::from_le_bytes([lo, hi]).to_f32();
+        ensure!(d.is_finite(), "non-finite Q8_0 scale in attention weights");
+        let (codes, d) = quantize_q5(values.map(|x| f32::from(x as i8) * d));
+        let mut mask = 0u32;
+        for (pair, (&[a, b], byte)) in codes.as_chunks::<2>().0.iter().zip(low).enumerate() {
+            *byte = (a & 15) | (b << 4);
+            mask |= u32::from((a >> 4) | ((b >> 4) << 1)) << (2 * pair);
+        }
+        *high = mask.to_le_bytes();
+        *scale = d.to_le_bytes();
+    }
+    Ok(packed)
+}
+
+impl Layer {
+    fn attention_projections(&self) -> [Tensor; 7] {
+        [
+            self.q,
+            self.k,
+            self.v,
+            self.attention_out,
+            self.gate,
+            self.sink,
+            self.relative,
+        ]
+    }
+}
+
+pub(super) fn attention_bytes_saved(layer: &Layer) -> usize {
+    layer
+        .attention_projections()
+        .into_iter()
+        .chain(layer.dynamic.into_iter().flatten())
+        .filter(|tensor| matches!(tensor.shape().0, Kind::Q8))
+        .map(|tensor| tensor.range().len() / Q8_BLOCK_BYTES * (Q8_BLOCK_BYTES - Q5_BLOCK_BYTES))
+        .sum()
+}
+
 pub(super) struct Controller {
     pub(super) down: Matrix,
     /// Gain rows, then forget rows: both read the same hidden vector, so one launch
@@ -267,6 +346,26 @@ pub(super) struct LayerWeights {
 }
 
 impl Device {
+    pub(super) fn attention_matrix(
+        &self,
+        map: &[u8],
+        tensor: Tensor,
+        format: AttentionFormat,
+    ) -> Result<Matrix> {
+        let (kind, width, rows) = tensor.shape();
+        if format != AttentionFormat::Q5 || !matches!(kind, Kind::Q8) {
+            return self.matrix(map, tensor);
+        }
+        let raw = map.get(tensor.range()).context("invalid tensor range")?;
+        let packed = requantize_q5(raw, width, rows)?;
+        Ok(Matrix {
+            data: self.stream.clone_htod(&packed)?,
+            kind: KIND_Q5_REPACKED,
+            width: u32::try_from(width).context("CUDA matrix is too wide")?,
+            rows: u32::try_from(rows).context("CUDA matrix has too many rows")?,
+        })
+    }
+
     /// Upload a projection matrix, repacking Q8_0 for the aligned kernels when the
     /// width allows it.
     pub(super) fn matrix(&self, map: &[u8], tensor: Tensor) -> Result<Matrix> {
@@ -346,22 +445,28 @@ impl Device {
         })
     }
 
-    pub(super) fn layer(&self, map: &[u8], layer: &Layer) -> Result<LayerWeights> {
+    pub(super) fn layer(
+        &self,
+        map: &[u8],
+        layer: &Layer,
+        format: AttentionFormat,
+    ) -> Result<LayerWeights> {
         let matrix = |name, tensor| {
-            self.matrix(map, tensor)
+            self.attention_matrix(map, tensor, format)
                 .with_context(|| format!("could not upload {name}.weight"))
         };
         let vector = |values: &[f32]| Ok::<_, anyhow::Error>(self.stream.clone_htod(values)?);
+        let [q, k, v, attention_out, gate, sink, relative] = layer.attention_projections();
         let [conv_k, conv_v, conv_attention, conv_mlp] = &layer.conv;
         let [norm_q, norm_k, norm_v] = &layer.attention_norm;
         Ok(LayerWeights {
-            q: matrix("attn_q", layer.q)?,
-            k: matrix("attn_k", layer.k)?,
-            v: matrix("attn_v", layer.v)?,
-            attention_out: matrix("attn_output", layer.attention_out)?,
-            gate: matrix("attn_gate", layer.gate)?,
-            sink: matrix("attn_sink_proj", layer.sink)?,
-            relative: matrix("attn_rel", layer.relative)?,
+            q: matrix("attn_q", q)?,
+            k: matrix("attn_k", k)?,
+            v: matrix("attn_v", v)?,
+            attention_out: matrix("attn_output", attention_out)?,
+            gate: matrix("attn_gate", gate)?,
+            sink: matrix("attn_sink_proj", sink)?,
+            relative: matrix("attn_rel", relative)?,
             relative_bias: vector(&layer.relative_bias)?,
             q_scale: vector(&layer.q_scale)?,
             relative_scale: vector(&layer.relative_scale)?,
@@ -387,7 +492,7 @@ impl Device {
                 .transpose()?,
             mlp_query: vector(&layer.mlp_query)?,
             mlp_norm: vector(&layer.mlp_norm)?,
-            router: matrix("ffn_gate_inp", layer.router)?,
+            router: self.matrix(map, layer.router).context("could not upload ffn_gate_inp.weight")?,
             router_bias: layer.router_bias.as_deref().map(vector).transpose()?,
             messages: layer
                 .loop_weights
@@ -424,10 +529,107 @@ impl Device {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::tensor::IQ4_NL_VALUES;
-    use half::f16;
+
+    // Direct port of ggml's quantize_row_q5_0_ref, retaining the GGML block layout.
+    fn ggml_q5_block(x: &[f32; 32]) -> ([u8; 2], u32, [u8; 16]) {
+        let (mut amax, mut max) = (0.0f32, 0.0f32);
+        for &v in x {
+            if amax < v.abs() {
+                amax = v.abs();
+                max = v;
+            }
+        }
+        let d = max / -16.0;
+        let id = if d != 0.0 { 1.0 / d } else { 0.0 };
+        let mut qh = 0;
+        let mut qs = [0; 16];
+        for j in 0..16 {
+            let xi0 = 31i8.min((x[j] * id + 16.5) as i8) as u8;
+            let xi1 = 31i8.min((x[j + 16] * id + 16.5) as i8) as u8;
+            qs[j] = (xi0 & 15) | ((xi1 & 15) << 4);
+            qh |= u32::from((xi0 & 16) >> 4) << j;
+            qh |= u32::from((xi1 & 16) >> 4) << (j + 16);
+        }
+        (f16::from_f32(d).to_le_bytes(), qh, qs)
+    }
+
+    fn ggml_q5_code(qh: u32, qs: &[u8; 16], j: usize) -> u8 {
+        let nibble = if j < 16 { qs[j] & 15 } else { qs[j - 16] >> 4 };
+        nibble | (((qh >> j) & 1) as u8) << 4
+    }
+
+    /// Q8_0 -> FP32 -> canonical Q5_0 -> FP32, for CPU expectations in GPU tests.
+    pub(in crate::cuda) fn ggml_q5_values(raw: &[u8]) -> Vec<f32> {
+        raw.as_chunks::<Q8_BLOCK_BYTES>()
+            .0
+            .iter()
+            .flat_map(|&[lo, hi, values @ ..]| {
+                let d = f16::from_le_bytes([lo, hi]).to_f32();
+                let (d, qh, qs) = ggml_q5_block(&values.map(|x| f32::from(x as i8) * d));
+                let d = f16::from_le_bytes(d).to_f32();
+                (0..32).map(move |j| f32::from(ggml_q5_code(qh, &qs, j) as i8 - 16) * d)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn q5_quantizer_matches_ggml_reference() {
+        let mixed = std::array::from_fn(|j| j as f32 - 15.5);
+        let mut positive_first = mixed;
+        positive_first[..2].copy_from_slice(&[16.0, -16.0]);
+        let mut negative_first = mixed;
+        negative_first[..2].copy_from_slice(&[-16.0, 16.0]);
+        for input in [
+            [-0.0; 32],
+            positive_first,
+            negative_first,
+            mixed,
+            mixed.map(|v| v * 0.000_017),
+        ] {
+            let (codes, scale) = quantize_q5(input);
+            let (d, qh, qs) = ggml_q5_block(&input);
+            assert_eq!(scale.to_le_bytes(), d);
+            for (j, code) in codes.into_iter().enumerate() {
+                assert_eq!(code, ggml_q5_code(qh, &qs, j), "code {j}, input {input:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn q5_repack_matches_ggml_dequantization_bit_for_bit() -> Result<()> {
+        let (width, rows) = (96, 5);
+        let blocks = rows * (width / 32);
+        let raw: Vec<u8> = (0..blocks)
+            .flat_map(|block| {
+                let d = [0u16, 1, 0xad32, 0x3921, 0x5710][block % 5];
+                d.to_le_bytes()
+                    .into_iter()
+                    .chain((0..32).map(move |j| (block * 19 + j * 47) as u8))
+            })
+            .collect();
+        let packed = requantize_q5(&raw, width, rows)?;
+        assert_eq!(packed.len(), blocks * 22);
+        let (low, rest) = packed.split_at(blocks * 16);
+        let (high, scales) = rest.split_at(blocks * 4);
+        let actual = (0..blocks).flat_map(|block| {
+            let high = u32::from_le_bytes(high.as_chunks::<4>().0[block]);
+            let d = f16::from_le_bytes(scales.as_chunks::<2>().0[block]).to_f32();
+            (0..32).map(move |j| {
+                let byte = low[block * 16 + j / 2];
+                let code = ((byte >> (4 * (j % 2))) & 15) | (((high >> j) & 1) as u8) << 4;
+                f32::from(code as i8 - 16) * d
+            })
+        });
+        assert!(
+            actual
+                .map(f32::to_bits)
+                .eq(ggml_q5_values(&raw).into_iter().map(f32::to_bits))
+        );
+        Ok(())
+    }
 
     #[test]
     fn iq4_nl_repacked_weights_match_tensor_rows_bit_for_bit() -> Result<()> {

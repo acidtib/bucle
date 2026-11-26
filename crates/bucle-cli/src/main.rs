@@ -133,6 +133,10 @@ struct Input {
     #[cfg(feature = "cuda")]
     #[arg(long, value_enum)]
     kv_format: Option<bucle_cli::KvFormatArg>,
+    /// CUDA attention weight storage (default: q8_0). q5_0 is lossy and opt-in.
+    #[cfg(feature = "cuda")]
+    #[arg(long, value_name = "q8_0|q5_0")]
+    attn_format: Option<bucle_engine::cuda::AttentionFormat>,
     /// Lossy, opt-in: in decode and verification, skip a routed expert that is resident on
     /// no GPU and that every token ranks below place N. Prefill and --routes runs use exact routing.
     #[cfg(feature = "cuda")]
@@ -314,6 +318,11 @@ fn main() -> Result<()> {
         input.tail_skip.is_none() || matches!(input.device, Device::Cuda),
         "--tail-skip requires --device cuda"
     );
+    #[cfg(feature = "cuda")]
+    ensure!(
+        input.attn_format.is_none() || matches!(input.device, Device::Cuda),
+        "--attn-format requires --device cuda"
+    );
     let mut model = Model::load(&input.model)?;
     if let Some(path) = &input.experts {
         model.attach_experts(path)?;
@@ -339,15 +348,17 @@ fn main() -> Result<()> {
             .kv_format
             .unwrap_or(bucle_cli::KvFormatArg::F16)
             .into();
+        let attention = input.attn_format.unwrap_or_default();
         let (_, budgets) = bucle_cli::plan_memory(
             &model,
             draft,
             Some(capacity),
             input.expert_cache_mib,
             format,
+            attention,
         )?;
-        let mut state = bucle_engine::cuda::CudaState::with_expert_cache_format(
-            &model, capacity, benchmark, &budgets, format,
+        let mut state = bucle_engine::cuda::CudaState::with_expert_cache_formats(
+            &model, capacity, benchmark, &budgets, format, attention,
         )?;
         state.set_tail_skip(input.tail_skip)?;
         if let Command::Bench {
@@ -356,7 +367,7 @@ fn main() -> Result<()> {
         {
             state.attach_drafter(path)?;
         }
-        bucle_cli::print_expert_pool(&state)?;
+        bucle_cli::print_expert_pool(&state, &model, attention)?;
         return run(&command, input, &mut state);
     }
     #[cfg(feature = "cuda")]

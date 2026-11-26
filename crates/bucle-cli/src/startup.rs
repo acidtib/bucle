@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use anyhow::{Context, Result, ensure};
 use bucle_engine::{
     Model,
-    cuda::{CudaState, KvFormat},
+    cuda::{AttentionFormat, CudaState, KvFormat},
 };
 use bucle_tokens::{ChatTemplate, Tokenizer};
 use clap::Args;
@@ -54,6 +54,9 @@ pub(crate) struct ModelArgs {
     /// compute attention in FP32.
     #[arg(long, value_enum, default_value = "f16")]
     kv_format: KvFormatArg,
+    /// Attention weight storage. q8_0 keeps checkpoint precision; q5_0 is lossy and opt-in.
+    #[arg(long, value_name = "q8_0|q5_0", default_value = "q8_0")]
+    attn_format: AttentionFormat,
     /// Lossy, opt-in: in decode and verification, skip a routed expert that is resident on
     /// no GPU and that every token ranks below place N. Prefill and --routes runs use exact routing.
     #[arg(long, value_name = "N")]
@@ -80,6 +83,7 @@ pub(crate) fn with_session(
         args.context,
         args.expert_cache_mib,
         format,
+        args.attn_format,
     )?;
     eprintln!(
         "Context {context} tokens{}",
@@ -89,7 +93,14 @@ pub(crate) fn with_session(
             ""
         }
     );
-    let state = CudaState::with_expert_cache_format(&model, context, false, &budgets, format);
+    let state = CudaState::with_expert_cache_formats(
+        &model,
+        context,
+        false,
+        &budgets,
+        format,
+        args.attn_format,
+    );
     let mut state = state.with_context(|| {
         format!(
             "allocate CUDA state for {context} tokens with expert cache budgets {budgets:?} MiB; \
@@ -102,7 +113,7 @@ pub(crate) fn with_session(
             .attach_drafter(draft)
             .context("load DSpark drafter; reduce the first GPU cache if VRAM is low")?;
     }
-    print_expert_pool(&state)?;
+    print_expert_pool(&state, &model, args.attn_format)?;
     run(
         &mut Session::new(state, tokenizer, template, context, args.draft.is_some()),
         &budgets,
@@ -172,6 +183,7 @@ pub fn plan_memory(
     context: Option<usize>,
     expert_cache_mib: Option<usize>,
     format: KvFormat,
+    attention: AttentionFormat,
 ) -> Result<(usize, Vec<usize>)> {
     // SAFETY: This only probes for a loadable CUDA driver.
     ensure!(
@@ -194,7 +206,14 @@ pub fn plan_memory(
             auto_context_tokens(total, fixed, keep, per_token, model.context_length())?
         }
     };
-    let budgets = plan_budgets(&free, expert_cache_mib, fixed, context_mib(context))?;
+    // Keep the automatic context unchanged so the savings go to the expert cache on GPU 0.
+    let saved_mib = attention.bytes_saved(model) / (1024 * 1024);
+    let budgets = plan_budgets(
+        &free,
+        expert_cache_mib,
+        fixed.saturating_sub(saved_mib),
+        context_mib(context),
+    )?;
     Ok((context, budgets))
 }
 
@@ -239,7 +258,13 @@ fn plan_budgets(
 
 /// Prints the expert pool once, at startup: every device that holds slots and the CPU,
 /// which keeps every expert memory-mapped.
-pub fn print_expert_pool(state: &CudaState<'_>) -> Result<()> {
+pub fn print_expert_pool(
+    state: &CudaState<'_>,
+    model: &Model,
+    attention: AttentionFormat,
+) -> Result<()> {
+    let saved_mib = attention.bytes_saved(model) as f64 / (1024.0 * 1024.0);
+    eprintln!("Attention weights: {attention}, {saved_mib:.1} MiB VRAM saved on GPU 0");
     let pool = state.expert_pool();
     if pool.is_empty() {
         let name = CudaContext::new(0)?.name()?;

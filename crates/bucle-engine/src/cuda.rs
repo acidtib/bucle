@@ -92,8 +92,52 @@ use expert_cache::{Admission, CacheStats, ExpertCache, HitBuffers};
 use experts::{ExpertWeights, ExpertWork};
 use weights::{
     Controller, KIND_F32_COLUMNS, KIND_MX8_REPACKED, KIND_NL4_REPACKED, KIND_NV4_REPACKED,
-    KIND_Q8_REPACKED, LayerWeights, Matrix,
+    KIND_Q5_REPACKED, KIND_Q8_REPACKED, LayerWeights, Matrix,
 };
+
+/// GPU storage for attention projections sourced from Q8_0. Other formats are unchanged.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AttentionFormat {
+    #[default]
+    Q8,
+    /// Lossy Q8_0 to Q5_0 requantization at load.
+    Q5,
+}
+
+impl std::str::FromStr for AttentionFormat {
+    type Err = &'static str;
+
+    fn from_str(value: &str) -> std::result::Result<Self, Self::Err> {
+        match value {
+            "q8_0" => Ok(Self::Q8),
+            "q5_0" => Ok(Self::Q5),
+            _ => Err("expected q8_0 or q5_0"),
+        }
+    }
+}
+
+impl std::fmt::Display for AttentionFormat {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Q8 => "q8_0",
+            Self::Q5 => "q5_0",
+        })
+    }
+}
+
+impl AttentionFormat {
+    /// Bytes saved on GPU 0, which holds the dense weights once per physical layer.
+    pub fn bytes_saved(self, model: &Model) -> usize {
+        match self {
+            Self::Q8 => 0,
+            Self::Q5 => model
+                .layers
+                .iter()
+                .map(weights::attention_bytes_saved)
+                .sum(),
+        }
+    }
+}
 
 /// One K or V cache in its stored format. The variant picks the kernel instantiation.
 enum KvBuffer {
@@ -628,6 +672,7 @@ impl Device {
         let blocks = rows.div_ceil(THREADS / 32);
         let tiled_kernel = match matrix.kind {
             KIND_Q8_REPACKED => Some(&self.tiled_q8r),
+            KIND_Q5_REPACKED => Some(&self.tiled_q5r),
             KIND_NV4_REPACKED => Some(&self.tiled_nv4r),
             KIND_NL4_REPACKED => Some(&self.tiled_nl4r),
             KIND_MX8_REPACKED => Some(&self.tiled_mx8r),
@@ -656,6 +701,7 @@ impl Device {
         }
         let repacked = match matrix.kind {
             KIND_Q8_REPACKED => Some((&self.matvec_q8r, &self.matbatch_q8r)),
+            KIND_Q5_REPACKED => Some((&self.matvec_q5r, &self.matbatch_q5r)),
             KIND_NV4_REPACKED => Some((&self.matvec_nv4r, &self.matbatch_nv4r)),
             KIND_NL4_REPACKED => Some((&self.matvec_nl4r, &self.matbatch_nl4r)),
             KIND_MX8_REPACKED => Some((&self.matvec_mx8r, &self.matbatch_mx8r)),
@@ -853,7 +899,7 @@ impl Device {
         self.project(matrix, input, batch, matrix.rows, 0.0)
     }
 
-    /// Projects one input through several matrices. Repacked Q8_0 matrices of one width
+    /// Projects one input through several matrices. Repacked matrices of one format and width
     /// share a launch: about half of a decode visit's projections are small (sinks 24
     /// rows, dynamic convolution 32, relative 384), and a launch costs about 6 us however
     /// little it reads. Outputs are bit-identical to `mat`.
@@ -863,18 +909,19 @@ impl Device {
         input: &Vector,
         (batch, tiled): (u32, bool),
     ) -> Result<Vec<Vector>> {
-        let shared = matrices.first().is_some_and(|first| {
+        let shared = matrices.first().filter(|first| {
             matrices.len() <= MAX_PROJECTIONS
+                && matches!(first.kind, KIND_Q8_REPACKED | KIND_Q5_REPACKED)
                 && matrices
                     .iter()
-                    .all(|matrix| matrix.kind == KIND_Q8_REPACKED && matrix.width == first.width)
+                    .all(|matrix| matrix.kind == first.kind && matrix.width == first.width)
         });
-        if !shared {
+        let Some(first) = shared else {
             return matrices
                 .iter()
                 .map(|matrix| self.mat(matrix, input, (batch, tiled)))
                 .collect();
-        }
+        };
         let mut outputs = matrices
             .iter()
             .map(|matrix| self.buffer(matrix.rows as usize * batch as usize))
@@ -892,19 +939,21 @@ impl Device {
         let tiled = tiled
             && batch >= TILED_MIN_BATCH
             && matrices.iter().all(|m| m.width.is_multiple_of(32));
-        let (kernel, tile) = if tiled {
-            (&self.tiled_multi_q8r, TILE_TOKENS)
-        } else if batch == 1 {
-            (&self.matvec_multi_q8r, 1)
-        } else {
-            (&self.matbatch_multi_q8r, 4)
+        let q5 = first.kind == KIND_Q5_REPACKED;
+        let (kernel, tile) = match (q5, tiled, batch == 1) {
+            (false, true, _) => (&self.tiled_multi_q8r, TILE_TOKENS),
+            (true, true, _) => (&self.tiled_multi_q5r, TILE_TOKENS),
+            (false, false, true) => (&self.matvec_multi_q8r, 1),
+            (true, false, true) => (&self.matvec_multi_q5r, 1),
+            (false, false, false) => (&self.matbatch_multi_q8r, 4),
+            (true, false, false) => (&self.matbatch_multi_q5r, 4),
         };
-        let width = matrices.first().map_or(0, |matrix| matrix.width);
+        let width = first.width;
         let mut args = self.stream.launch_builder(kernel);
         args.arg(&projections).arg(input).arg(&width).arg(&batch);
         let (row_blocks, threads) = if tiled {
             (most_rows.div_ceil(TILE_ROWS), TILE_THREADS)
-        } else if batch == 1 {
+        } else if batch == 1 || q5 {
             (most_rows.div_ceil(THREADS / 32), THREADS)
         } else {
             // `matbatch_multi_q8r` gives each warp two rows and reuses the input loads.
@@ -1341,6 +1390,25 @@ impl<'a> CudaState<'a> {
         expert_cache_mib: &[usize],
         format: KvFormat,
     ) -> Result<Self> {
+        Self::with_expert_cache_formats(
+            model,
+            capacity,
+            benchmark,
+            expert_cache_mib,
+            format,
+            AttentionFormat::Q8,
+        )
+    }
+
+    /// Like `with_expert_cache_format`, with an explicit attention weight format as well.
+    pub fn with_expert_cache_formats(
+        model: &'a Model,
+        capacity: usize,
+        benchmark: bool,
+        expert_cache_mib: &[usize],
+        format: KvFormat,
+        attention: AttentionFormat,
+    ) -> Result<Self> {
         // `max_past` in the convolution kernels keeps the history ring in registers.
         ensure!(
             model.config.kernel <= 9,
@@ -1398,7 +1466,7 @@ impl<'a> CudaState<'a> {
             .iter()
             .enumerate()
             .map(|(index, layer)| {
-                device.layer(map, layer).with_context(|| {
+                device.layer(map, layer, attention).with_context(|| {
                     format!("could not upload CUDA weights for physical layer {index}")
                 })
             })
@@ -2989,7 +3057,7 @@ impl<'a> CudaState<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::weights::{repack_expert, repack_q8, repacked_len};
+    use super::weights::{repack_expert, repack_q8, repacked_len, tests::ggml_q5_values};
     use super::*;
     use crate::tensor::{Kind, Tensor};
     use cudarc::driver::CudaContext;
@@ -3263,6 +3331,62 @@ mod tests {
                          for matrix {index}"
                     );
                 }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a CUDA device"]
+    fn q5_matvec_and_matbatch_match_cpu_and_each_other() -> Result<()> {
+        let (width, rows, batch) = (1184, 37, 9);
+        let bytes: Vec<u8> = samples(61, width * rows)
+            .as_chunks::<32>()
+            .0
+            .iter()
+            .flat_map(|block| {
+                f16::from_f32(block[0] * 0.01)
+                    .to_le_bytes()
+                    .into_iter()
+                    .chain(block.iter().map(|x| (x * 127.0) as i8 as u8))
+            })
+            .collect();
+        let weights = ggml_q5_values(&bytes);
+        let tensor = Tensor::new(Kind::Q8, &[width, rows], 0)?;
+        let Some(device) = device()? else {
+            return Ok(());
+        };
+        let matrix = device.attention_matrix(&bytes, tensor, AttentionFormat::Q5)?;
+        assert_eq!(matrix.kind, KIND_Q5_REPACKED);
+        let input = samples(67, width * batch);
+        let all = device.stream.clone_htod(&input)?;
+        let batched =
+            device
+                .stream
+                .clone_dtoh(&device.mat(&matrix, &all, (batch as u32, false))?)?;
+        let grouped = device.mats(&[&matrix, &matrix], &all, (batch as u32, false))?;
+        let bits = |values: &[f32]| values.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        for output in &grouped {
+            assert_eq!(bits(&device.stream.clone_dtoh(output)?), bits(&batched));
+        }
+        for (token, row) in input.chunks_exact(width).zip(batched.chunks_exact(rows)) {
+            let single = device.stream.clone_htod(token)?;
+            let decoded = device
+                .stream
+                .clone_dtoh(&device.mat(&matrix, &single, (1, false))?)?;
+            // The kernel scales each 32-value block dot, the reference each weight, so
+            // bound the rounding by the dot's absolute magnitude rather than its value.
+            for (w, &actual) in weights.chunks_exact(width).zip(&decoded) {
+                let magnitude: f32 = w.iter().zip(token).map(|(w, x)| (w * x).abs()).sum();
+                let expected = dot(w, token);
+                assert!(
+                    (actual - expected).abs() < 1e-6 * (1.0 + magnitude),
+                    "{actual} vs {expected}, magnitude {magnitude}"
+                );
+            }
+            assert_eq!(bits(&decoded), bits(row));
+            for output in device.mats(&[&matrix, &matrix], &single, (1, false))? {
+                assert_eq!(bits(&device.stream.clone_dtoh(&output)?), bits(row));
             }
         }
         Ok(())
@@ -3554,6 +3678,33 @@ mod tests {
                     &tiled,
                 )?;
             }
+        }
+        let tensor = Tensor::new(Kind::Q8, &[width, rows], 0)?;
+        let matrix = device.attention_matrix(&q8, tensor, AttentionFormat::Q5)?;
+        assert_eq!(matrix.kind, KIND_Q5_REPACKED);
+        let tiled =
+            device
+                .stream
+                .clone_dtoh(&device.mat(&matrix, &all, (batch as u32, true))?)?;
+        let weights = ggml_q5_values(&q8);
+        for (token, row) in input.chunks_exact(width).zip(tiled.chunks_exact(rows)) {
+            for (&actual, weights) in row.iter().zip(weights.chunks_exact(width)) {
+                let expected = dot(weights, token);
+                let scale: f32 = weights.iter().zip(token).map(|(w, x)| (w * x).abs()).sum();
+                assert!(
+                    (actual - expected).abs() <= 1e-6 * scale.max(1.0),
+                    "Q5_0: {actual} vs {expected} (sum of |terms| {scale})"
+                );
+            }
+        }
+        for output in device.mats(&[&matrix, &matrix], &all, (batch as u32, true))? {
+            let output = device.stream.clone_dtoh(&output)?;
+            assert!(
+                output
+                    .iter()
+                    .map(|x| x.to_bits())
+                    .eq(tiled.iter().map(|x| x.to_bits()))
+            );
         }
         Ok(())
     }
