@@ -3,6 +3,8 @@ use bucle_engine::cuda::{CudaState, PoolDevice, RouteCounts};
 use bucle_tokens::{ChatTemplate, Sampler, Sampling, TextStream, Tokenizer};
 use serde_json::{Value, json};
 
+use crate::DraftDepth;
+
 pub(crate) struct Options {
     pub max_tokens: usize,
     pub sampling: Sampling,
@@ -287,6 +289,11 @@ impl<'model> Session<'model> {
         let mut stopped = false;
         let mut generated = 0;
         let mut cancelled = false;
+        let mut depth = DraftDepth::new(if self.use_draft && sampler.greedy() {
+            3
+        } else {
+            0
+        });
         event(GenerationEvent::Decoding {
             context: self.cached.len(),
             input: self.cached.len() - prefix,
@@ -298,10 +305,12 @@ impl<'model> Session<'model> {
                 break;
             }
             let anchor = sampler.sample(&logits)?;
-            let draft_count = (max_tokens - generated - 1).min(3);
-            if self.use_draft && sampler.greedy() && draft_count > 0 && anchor != end {
+            let want = depth.want(max_tokens - generated - 1);
+            if want > 0 && anchor != end {
+                let drafts = self.state.draft(anchor, want)?;
+                let drafted = drafts.len();
                 let mut proposed = vec![anchor];
-                proposed.extend(self.state.draft(anchor, draft_count)?);
+                proposed.extend(drafts);
                 let verified = self.state.verify(&proposed)?;
                 let mut accepted = 0;
                 for (id, row) in proposed.into_iter().zip(verified) {
@@ -318,12 +327,14 @@ impl<'model> Session<'model> {
                     }
                 }
                 self.state.commit(accepted)?;
+                depth.record(drafted, accepted - 1);
             } else {
                 generated += 1;
                 self.cached.push(anchor);
                 stopped =
                     anchor == end || output.token(self.tokenizer.piece(anchor)?, &mut event)?;
                 logits = self.state.decode(anchor)?;
+                depth.record(0, 0);
             }
             event(GenerationEvent::Progress {
                 generated,

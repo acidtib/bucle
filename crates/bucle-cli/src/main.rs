@@ -4,6 +4,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail, ensure};
+use bucle_cli::DraftDepth;
 #[cfg(feature = "cuda")]
 use bucle_cli::{ChatArgs, ServeArgs};
 use bucle_engine::{Model, State};
@@ -480,14 +481,11 @@ fn run(command: &Command, input: &Input, state: &mut impl Inference) -> Result<(
                 let mut context = input.tokens.clone();
                 let mut next = argmax(&logits)?;
                 let (mut passes, mut drafted, mut accepted_drafts) = (0, 0, 0);
-                // Draft depth adapts: a rejected pass costs more than plain decode, so
-                // drafts shrink after misses and grow after full acceptance. At depth 0
-                // a draft is retried every few steps.
-                let (mut depth, mut idle) = (speculate, 0);
+                let mut depth = DraftDepth::new(speculate);
                 while decoded_ids.len() < *steps {
                     context.push(next);
                     let room = *steps - decoded_ids.len() - 1;
-                    let want = depth.min(room);
+                    let want = depth.want(room);
                     let drafts = if want == 0 {
                         Vec::new()
                     } else {
@@ -513,16 +511,7 @@ fn run(command: &Command, input: &Input, state: &mut impl Inference) -> Result<(
                     passes += 1;
                     drafted += drafts.len();
                     accepted_drafts += accepted - 1;
-                    if depth == 0 {
-                        idle += 1;
-                        if idle >= 4 {
-                            (depth, idle) = (1, 0);
-                        }
-                    } else if accepted == ids.len() {
-                        depth = (depth + 1).min(speculate);
-                    } else if accepted == 1 {
-                        depth -= 1;
-                    }
+                    depth.record(drafts.len(), accepted - 1);
                 }
                 eprintln!(
                     "speculation: {passes} passes, {drafted} drafted, {accepted_drafts} accepted"
