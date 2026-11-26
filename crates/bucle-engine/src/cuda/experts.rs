@@ -25,6 +25,8 @@ pub(super) struct ExpertWork {
     pub groups: Vec<Group>,
     ranks: Vec<RouteOutput>,
     cpu_groups: Vec<usize>,
+    /// Empty on the ordinary path; otherwise maps token indices to compact input rows.
+    cpu_row_by_token: Vec<usize>,
     /// Values per row in `activated` and `cpu_output`: the widest CPU group of the
     /// visit. Sizing lanes to the chunk instead made decode (one lane) move 64 times
     /// the data it uses.
@@ -54,6 +56,7 @@ pub(super) struct Group {
 
 impl ExpertWork {
     pub fn group(&mut self, choices: &[u32], top: usize) {
+        self.cpu_row_by_token.clear();
         self.routes.clear();
         self.routes.extend(choices.iter().copied().zip(0..));
         self.routes.sort_unstable();
@@ -90,6 +93,28 @@ impl ExpertWork {
             .context("expert route group")?
             .iter()
             .map(|&(_, rank)| rank))
+    }
+
+    /// Gather each token needed by a CPU expert once, in token order. A token
+    /// routed to several CPU experts still uses the same input row in each group.
+    pub fn cpu_input_rows(&mut self, top: usize) -> Result<Vec<u32>> {
+        let mut rows = vec![usize::MAX; self.routes.len() / top];
+        for group in &self.groups {
+            if group.cache_slot.is_none() && !group.skipped {
+                for rank in self.route_positions(group)? {
+                    *rows.get_mut(rank / top).context("CPU expert token")? = 0;
+                }
+            }
+        }
+        let mut indices = Vec::new();
+        for (token, row) in rows.iter_mut().enumerate() {
+            if *row == 0 {
+                *row = indices.len();
+                indices.push(token as u32);
+            }
+        }
+        self.cpu_row_by_token = rows;
+        Ok(indices)
     }
 
     pub fn compute(
@@ -153,6 +178,7 @@ impl ExpertWork {
         let groups = &self.groups;
         let routes = &self.routes;
         let cpu_groups = &self.cpu_groups;
+        let cpu_row_by_token = &self.cpu_row_by_token;
         for_each_chunk(&mut self.activated, ROW_BLOCK * lanes, |job, output| {
             if profile {
                 first_worker.get_or_init(Instant::now);
@@ -180,7 +206,16 @@ impl ExpertWork {
                 (wide_inputs.as_mut_slice(), wide_up.as_mut_slice())
             };
             for (input, &(_, rank)) in input_rows.iter_mut().zip(ranks) {
-                let start = rank / top * width;
+                let token = rank / top;
+                let row = if cpu_row_by_token.is_empty() {
+                    token
+                } else {
+                    *cpu_row_by_token
+                        .get(token)
+                        .filter(|&&row| row != usize::MAX)
+                        .context("missing gathered CPU expert row")?
+                };
+                let start = row * width;
                 *input = inputs.get(start..start + width).context("gate input row")?;
             }
             let rows = ROW_BLOCK.min(hidden - row);
@@ -371,6 +406,27 @@ impl ExpertWork {
 mod tests {
     use super::*;
 
+    #[test]
+    fn cpu_input_rows_are_unique_ordered_and_exclude_hits_and_skips() -> Result<()> {
+        let mut work = ExpertWork::default();
+        work.group(&[1, 2, 0, 0, 2, 3, 3, 0, 0, 0, 1, 3], 2);
+        for group in &mut work.groups {
+            group.cache_slot = (group.expert == 0).then_some(0);
+            group.skipped = group.expert == 3;
+        }
+        assert_eq!(work.cpu_input_rows(2)?, [0, 2, 5]);
+        assert_eq!(
+            work.cpu_row_by_token,
+            [0, usize::MAX, 1, usize::MAX, usize::MAX, 2]
+        );
+        for group in &mut work.groups {
+            group.cache_slot = Some(0);
+        }
+        assert!(work.cpu_input_rows(2)?.is_empty());
+        work.group(&[0, 1], 2);
+        assert!(work.cpu_row_by_token.is_empty());
+        Ok(())
+    }
     #[test]
     fn grouping_preserves_every_route_rank() -> Result<()> {
         let mut work = ExpertWork::default();

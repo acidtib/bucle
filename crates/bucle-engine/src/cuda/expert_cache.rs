@@ -17,11 +17,12 @@ use crate::{
 };
 
 use super::{
-    PREFILL_CHUNK, PREFILL_CHUNK_MAX, Vector,
+    ExpertInput, PREFILL_CHUNK, PREFILL_CHUNK_MAX, Vector,
     decode_hits::{DecodeHits, SlotTable},
     device::{Device, THREADS, grid, launch},
     experts::{ExpertWork, Group},
     host_memory::{GIB, HostMemory, plan_mirror},
+    kv_pages::Placement,
     pool::Pool,
     weights::{KIND_Q8_REPACKED, Matrix, repack_expert_part, repackable, repacked_len},
 };
@@ -44,7 +45,140 @@ const PREFILL_ADMISSIONS: usize = 32;
 /// in CPU work (docs/milestone-6-report.md).
 const STAGED_SLOTS: usize = 32;
 const STAGE_MIN_ROUTES: usize = 24;
+/// Prefetch after the chunk has staged at least half its layer experts, averaged
+/// over the visits already planned. Do not speculate on short tail chunks.
+const PREFILL_STAGE_FRACTION: usize = 2;
+/// GTX 1080 PCIe 3.0 x8, about 6 GB/s per card in issue #58.
+const PREFILL_LINK_BYTES_PER_NS: usize = 6;
+/// About 5 us per route: #58's single-card profile spent 7.9 s in
+/// experts_tiled_nv4r over 4,096 tokens x 48 visits x 8 routes. This is a
+/// fixed scheduling estimate, not a measurement taken during a run.
+const PREFILL_GPU_NS_PER_ROUTE: usize = 5_000;
+/// Issue #58 step 2, GTX 1080, 8,451 tokens x 48 visits: 13.0 s dense and
+/// 6.5 s attention, or about 32 us and 16 us per token per visit.
+const PREFILL_DENSE_NS_PER_TOKEN_VISIT: usize = 32_000;
+const PREFILL_ATTENTION_NS_PER_TOKEN_VISIT: usize = 16_000;
 pub(super) type Key = (usize, usize);
+
+#[derive(Clone, Copy)]
+pub(super) struct PrefillWork<'a> {
+    pub(super) placement: &'a Placement,
+    pub(super) page_rows: usize,
+    pub(super) position: usize,
+    pub(super) tokens: usize,
+}
+
+impl PrefillWork<'_> {
+    fn visit_ns(self, device: usize, sliding: bool) -> usize {
+        let attention = self.tokens * PREFILL_ATTENTION_NS_PER_TOKEN_VISIT;
+        let dense = if device == 0 {
+            self.tokens * PREFILL_DENSE_NS_PER_TOKEN_VISIT
+        } else {
+            0
+        };
+        if sliding {
+            return if device == 0 { dense + attention } else { 0 };
+        }
+        // Full attention splits the estimate by visible K/V rows at the end of
+        // the chunk. Future rows count for nothing; host rows do not load a GPU.
+        let end = self.position + self.tokens;
+        let pages = self.placement.indices(device);
+        let full = end / self.page_rows;
+        let owned = pages.partition_point(|&page| (page as usize) < full);
+        let tail = pages.get(owned).filter(|&&page| page as usize == full);
+        let rows = owned * self.page_rows + tail.map_or(0, |_| end % self.page_rows);
+        dense + (attention as u64 * rows as u64 / end.max(1) as u64) as usize
+    }
+}
+
+#[derive(Default)]
+pub(super) struct PrefillProgress {
+    staged: usize,
+    experts: usize,
+}
+
+impl PrefillProgress {
+    pub(super) fn observe(&mut self, tokens: usize, staged: usize, experts: usize) -> bool {
+        self.staged += staged;
+        self.experts += experts;
+        tokens > PREFILL_CHUNK
+            && self.experts != 0
+            && self.staged >= self.experts.div_ceil(PREFILL_STAGE_FRACTION)
+    }
+}
+
+fn parity_half(slots: usize, visit: usize) -> Range<usize> {
+    // The next visit can upload while this visit is still reading its weights.
+    // Both chunks use the same halves because a visit has the same physical layer.
+    let mid = slots.div_ceil(2);
+    if visit.is_multiple_of(2) {
+        0..mid
+    } else {
+        mid..slots
+    }
+}
+
+#[derive(Default)]
+struct StreamLoad {
+    visit_ns: usize,
+    bytes: usize,
+    routes: usize,
+    /// Free staging positions, in reverse eviction order.
+    free: Vec<usize>,
+}
+
+fn stream_device(
+    loads: &[StreamLoad],
+    bytes: usize,
+    routes: usize,
+    eligible: impl Fn(usize, &StreamLoad) -> bool,
+) -> Option<usize> {
+    loads
+        .iter()
+        .enumerate()
+        .filter(|&(ordinal, load)| eligible(ordinal, load))
+        .min_by_key(|&(ordinal, load)| {
+            let transfer = (load.bytes + bytes).div_ceil(PREFILL_LINK_BYTES_PER_NS);
+            let compute = (load.routes + routes) * PREFILL_GPU_NS_PER_ROUTE;
+            (load.visit_ns + transfer + compute, ordinal)
+        })
+        .map(|(ordinal, _)| ordinal)
+}
+
+fn staging_device_for_load(loads: &[StreamLoad], bytes: usize, routes: usize) -> Option<usize> {
+    stream_device(loads, bytes, routes, |_, load| !load.free.is_empty())
+}
+
+/// Predict one parity half's share with uniform routes and a cold layer, since
+/// lending can evict residents. Use the same cost and tie-break as live staging.
+fn prefill_ring_shares(
+    mut loads: Vec<StreamLoad>,
+    active: &[bool],
+    experts: usize,
+    bytes: usize,
+    routes: usize,
+) -> Result<Vec<usize>> {
+    let mut shares = vec![0; loads.len()];
+    let routes = routes.div_ceil(experts);
+    for _ in 0..experts {
+        let device = stream_device(&loads, bytes, routes, |ordinal, _| {
+            active.get(ordinal) == Some(&true)
+        })
+        .context("no prefill staging device")?;
+        let load = loads.get_mut(device).context("prefill staging load")?;
+        load.bytes += bytes;
+        load.routes += routes;
+        *shares.get_mut(device).context("prefill ring share")? += 1;
+    }
+    Ok(shares)
+}
+
+#[derive(Default)]
+struct PrefillRing {
+    positions: Vec<usize>,
+    /// Visit and bytes speculatively queued into each half.
+    prefetched: [Option<(usize, usize)>; 2],
+}
 
 struct Resident {
     key: Key,
@@ -834,13 +968,30 @@ fn expert_shapes(model: &Model, layer: &Layer) -> ((usize, usize), (usize, usize
     )
 }
 
-/// A peer GPU that holds only expert slots (`docs/milestone-4-report.md`). Each visit's
-/// MoE input rows are already on the host for the CPU misses, so they are copied here
-/// directly; no peer access between the cards is needed.
+fn expert_part_bytes(model: &Model, layer: &Layer) -> (usize, usize) {
+    let (gate_shape, down_shape) = expert_shapes(model, layer);
+    let count = layer.router.rows();
+    (
+        repacked_len(
+            layer.gate_up.shape().0,
+            layer.gate_up.range().len() / count,
+            gate_shape.1,
+        ),
+        repacked_len(
+            layer.down.shape().0,
+            layer.down.range().len() / count,
+            down_shape.1,
+        ),
+    )
+}
+
+/// A peer GPU that holds expert slots and its own hit buffers.
 struct Peer {
     ordinal: usize,
     device: Device,
     input: Vector,
+    // Keep an untracked cross-device copy's source alive even on a launch error.
+    prefill_source: Option<Arc<Vector>>,
     decode: DecodeHitPacket,
     buffers: HitBuffers,
     hits: bool,
@@ -1031,6 +1182,8 @@ pub(super) struct ExpertCache {
     /// used. Weights belong to the physical layer, so a later pass over the same layer
     /// reuses a staged expert that is still held without copying it again.
     staged_keys: Vec<Option<(Key, usize)>>,
+    staging_shape: (usize, usize),
+    prefill_rings: Option<Vec<PrefillRing>>,
     stage_clock: usize,
     /// Decode tokens snapshotted so far; tags slot uploads for `snapshot_decode`.
     decode_tokens: u64,
@@ -1297,6 +1450,7 @@ impl ExpertCache {
                 Ok(Peer {
                     ordinal,
                     input: device.buffer(PREFILL_CHUNK_MAX * model.config.width)?,
+                    prefill_source: None,
                     decode: DecodeHitPacket::new(device, model.config.width, top)?,
                     buffers: HitBuffers::new(device, model.config.width, routes)?,
                     device: device.clone(),
@@ -1425,6 +1579,8 @@ impl ExpertCache {
             }),
             staged_keys: vec![None; staged.len()],
             staged,
+            staging_shape: (largest_gate, largest_down),
+            prefill_rings: None,
             stage_clock: 0,
             decode_tokens: 0,
             mirror,
@@ -1453,36 +1609,6 @@ impl ExpertCache {
         Ok(cache)
     }
 
-    /// `device` must be the pool device that allocated the slots. Their frees may
-    /// be queued on its compute stream; order any allocation on another stream
-    /// after that stream before reusing the memory.
-    /// Staging slots after the policy slots, and their device.
-    pub(super) fn staging(&self) -> Result<Option<(usize, usize)>> {
-        let Some(&first) = self.staged.first() else {
-            return Ok(None);
-        };
-        let device = self
-            .slots
-            .get(first)
-            .and_then(Option::as_ref)
-            .context("staging slot")?
-            .device;
-        Ok(Some((device, self.staged.len())))
-    }
-
-    /// Bytes of one staging slot.
-    pub(super) fn staging_stride(&self) -> Result<usize> {
-        let Some(&first) = self.staged.first() else {
-            return Ok(0);
-        };
-        let slot = self
-            .slots
-            .get(first)
-            .and_then(Option::as_ref)
-            .context("staging slot")?;
-        Ok(slot.gate_up.data.len() + slot.down.data.len())
-    }
-
     fn drain(&self, pool: &Pool, ordinal: usize) -> Result<()> {
         pool.get(ordinal)
             .context("expert cache device")?
@@ -1494,25 +1620,80 @@ impl ExpertCache {
         Ok(())
     }
 
-    /// Frees at least `bytes` of GPU 0's highest policy slots and adds `extra` staging
-    /// slots on the staging device, freeing their bytes on that device first.
+    /// Reserves `bytes` for GPU 0's chunk buffers, then borrows the rest from each
+    /// cache for its share of two visits' worth of staging slots.
     /// `return_prefill` undoes both. Count-based, so the same call lends the same slots.
     pub(super) fn lend_for_prefill(
         &mut self,
         pool: &Pool,
         bytes: usize,
-        extra: usize,
+        model: &Model,
+        workload: PrefillWork<'_>,
     ) -> Result<PrefillLease> {
-        let staging = self.staging()?;
-        let extra = if staging.is_some() { extra } else { 0 };
-        let stride = self.staging_stride()?;
-        let staging_device = staging.map(|(device, _)| device);
-        let mut want = vec![0usize; self.uploaders.len()];
-        *want.first_mut().context("expert cache device")? = bytes;
-        if let Some(device) = staging_device {
-            let slot = want.get_mut(device).context("expert staging device")?;
-            *slot = slot.saturating_add(extra.saturating_mul(stride));
+        ensure!(self.prefill_rings.is_none(), "expert cache already lent");
+        let (gate, down) = self.staging_shape;
+        let stride = gate + down;
+        let active: Vec<_> = self.uploaders.iter().map(Option::is_some).collect();
+        let mut shares = vec![0; active.len()];
+        if self.peers.is_empty() {
+            // Keep the existing whole-layer ring when only one cache can stage.
+            let experts = model
+                .layers
+                .iter()
+                .map(|layer| layer.router.rows())
+                .max()
+                .context("model has no layers")?;
+            for (share, &active) in shares.iter_mut().zip(&active) {
+                *share = if active { experts } else { 0 };
+            }
+        } else {
+            // Full and sliding visits, and different expert formats, can favor
+            // different devices. Keep the largest predicted share on each.
+            for layer in &model.layers {
+                let (gate, down) = expert_part_bytes(model, layer);
+                let predicted = prefill_ring_shares(
+                    self.visit_loads(workload, layer.sliding),
+                    &active,
+                    layer.router.rows(),
+                    gate + down,
+                    workload.tokens * layer.experts_used,
+                )?;
+                for (share, predicted) in shares.iter_mut().zip(predicted) {
+                    *share = (*share).max(predicted);
+                }
+            }
         }
+        let mut rings: Vec<_> = self
+            .uploaders
+            .iter()
+            .map(|_| PrefillRing::default())
+            .collect();
+        for (position, &index) in self.staged.iter().enumerate() {
+            let slot = self
+                .slots
+                .get(index)
+                .and_then(Option::as_ref)
+                .context("staging slot")?;
+            rings
+                .get_mut(slot.device)
+                .context("staging device")?
+                .positions
+                .push(position);
+        }
+        let extra: Vec<_> = rings
+            .iter()
+            .zip(shares)
+            .map(|(ring, share)| (2 * share).saturating_sub(ring.positions.len()))
+            .collect();
+        let want: Vec<_> = extra
+            .iter()
+            .enumerate()
+            .map(|(ordinal, &extra)| {
+                extra
+                    .saturating_mul(stride)
+                    .saturating_add(if ordinal == 0 { bytes } else { 0 })
+            })
+            .collect();
         for (ordinal, &bytes) in want.iter().enumerate() {
             if bytes != 0 {
                 self.drain(pool, ordinal)?;
@@ -1546,15 +1727,16 @@ impl ExpertCache {
             *have += gate + down;
             lent.push((index, class, device, gate, down));
         }
-        if let Some(device) = staging_device {
+        let mut extra_staging = 0;
+        for (device, ((ring, extra), freed)) in rings.iter_mut().zip(extra).zip(freed).enumerate() {
+            // A small cache might not cover the whole loan. Do not grow the
+            // staging allocation past the bytes this device actually lent.
+            let spare = freed.saturating_sub(if device == 0 { bytes } else { 0 });
+            let extra = extra.min(spare / stride);
+            if extra == 0 {
+                continue;
+            }
             let target = pool.get(device).context("expert staging device")?;
-            let (gate, down) = self
-                .staged
-                .first()
-                .and_then(|&first| self.slots.get(first))
-                .and_then(Option::as_ref)
-                .map(|slot| (slot.gate_up.data.len(), slot.down.data.len()))
-                .context("staging slot")?;
             for _ in 0..extra {
                 let matrix = |bytes| -> Result<Matrix> {
                     Ok(Matrix {
@@ -1566,9 +1748,7 @@ impl ExpertCache {
                         rows: 0,
                     })
                 };
-                self.staged.push(self.slots.len());
-                self.staged_keys.push(None);
-                self.slots.push(Some(Slot {
+                let slot = Slot {
                     device,
                     gate_up: matrix(gate)?,
                     down: matrix(down)?,
@@ -1576,12 +1756,18 @@ impl ExpertCache {
                     ready: None,
                     uploaded_token: 0,
                     released: None,
-                }));
+                };
+                ring.positions.push(self.staged.len());
+                self.staged.push(self.slots.len());
+                self.staged_keys.push(None);
+                self.slots.push(Some(slot));
+                extra_staging += 1;
             }
         }
+        self.prefill_rings = Some(rings);
         Ok(PrefillLease {
             lent,
-            extra_staging: extra,
+            extra_staging,
         })
     }
 
@@ -1595,11 +1781,14 @@ impl ExpertCache {
         model: &Model,
         lease: PrefillLease,
     ) -> Result<usize> {
-        let staging_device = self.staging()?.map(|(device, _)| device);
-        self.drain(pool, 0)?;
-        if let Some(device) = staging_device {
-            self.drain(pool, device)?;
+        self.prefill_rings = None;
+        for (device, uploader) in self.uploaders.iter().enumerate() {
+            if device == 0 || uploader.is_some() {
+                self.drain(pool, device)?;
+            }
         }
+        pool.primary().stream.context().bind_to_thread()?;
+        self.release_prefill_sources();
         for _ in 0..lease.extra_staging {
             let index = self.staged.pop().context("prefill staging slot")?;
             self.staged_keys.pop();
@@ -1608,9 +1797,6 @@ impl ExpertCache {
                 "prefill staging slots must be the last slots"
             );
             self.slots.pop();
-        }
-        for &(_, _, device, _, _) in &lease.lent {
-            self.drain(pool, device)?;
         }
         let mut restored = Vec::with_capacity(lease.lent.len());
         for &(index, class, device, gate, down) in &lease.lent {
@@ -1864,18 +2050,14 @@ impl ExpertCache {
         Ok(())
     }
 
-    /// Plans this visit, launches its hits on every device that holds one, and returns
-    /// the uploads to run and whether the engine's own device has hits. `host_input`
-    /// is the visit's MoE input on the host, `input` the same rows on device 0.
-    pub fn launch_hits(
+    /// Assigns the visit's routes before either the CPU input gather or GPU launches.
+    pub fn plan_hits(
         &mut self,
-        device: &Device,
-        buffers: &mut HitBuffers,
-        (input, host_input): (&Vector, &[f32]),
         work: &mut ExpertWork,
-        (config, staging): (&Config, Option<(&Model, &Layer)>),
+        staging: Option<(&Model, &Layer)>,
+        stream: Option<(usize, PrefillWork<'_>)>,
         visit: (usize, usize, usize, bool, Option<usize>),
-    ) -> Result<(Vec<Admission>, bool)> {
+    ) -> Result<(Vec<Admission>, usize)> {
         let (layer, position, top, tiled, skip) = visit;
         let tokens = work
             .groups
@@ -1884,23 +2066,66 @@ impl ExpertCache {
             .sum::<usize>()
             / top;
         let limit = if tokens > 1 { PREFILL_ADMISSIONS } else { 1 };
-        let admissions =
+        let mut admissions =
             self.policy
                 .plan(layer, position, tokens > 1, &mut work.groups, limit, skip)?;
         // Only prefill tiles can use staging, and prefill never skips routes.
-        if let (true, Some((model, weights))) = (tiled, staging) {
-            self.stage(model, (layer, weights), work)?;
-        }
-        let mut hits = vec![0; self.device_count().max(1)];
+        let staged = match (tiled, staging, stream) {
+            (true, Some((model, weights)), Some(stream)) => {
+                let staged = self.stage_prefill(model, (layer, weights), work, stream)?;
+                // Do not queue a second upload of a weight that just streamed.
+                admissions.retain(|admission| {
+                    work.groups
+                        .binary_search_by_key(&admission.key.1, |group| group.expert)
+                        .ok()
+                        .and_then(|index| work.groups.get(index))
+                        .is_none_or(|group| group.cache_slot.is_none())
+                });
+                staged
+            }
+            (true, Some((model, weights)), None) => {
+                self.stage(model, (layer, weights), work)?;
+                0
+            }
+            _ => 0,
+        };
         for group in &mut work.groups {
             if let Some(index) = group.cache_slot {
-                let slot = self
-                    .slots
-                    .get(index)
-                    .and_then(Option::as_ref)
-                    .context("GPU expert slot")?;
-                group.cache_device = slot.device;
-                *hits.get_mut(slot.device).context("expert cache device")? += group.routes.len();
+                group.cache_device = self.slot_device(index)?;
+            }
+        }
+        self.stats.record_routes(work, top)?;
+        Ok((admissions, staged))
+    }
+
+    fn slot_device(&self, index: usize) -> Result<usize> {
+        Ok(self
+            .slots
+            .get(index)
+            .and_then(Option::as_ref)
+            .context("GPU expert slot")?
+            .device)
+    }
+
+    /// Launches a planned visit. Only the legacy path sends peer input through
+    /// host memory; streaming prefill uses a cross-context CUDA copy instead.
+    pub fn launch_hits(
+        &mut self,
+        device: &Device,
+        buffers: &mut HitBuffers,
+        (input, host_input): (&ExpertInput, Option<&[f32]>),
+        work: &ExpertWork,
+        config: &Config,
+        (top, tiled): (usize, bool),
+    ) -> Result<bool> {
+        let mut hits = vec![0; self.device_count().max(1)];
+        let mut routes = 0;
+        for group in &work.groups {
+            routes += group.routes.len();
+            if group.cache_slot.is_some() {
+                *hits
+                    .get_mut(group.cache_device)
+                    .context("expert cache device")? += group.routes.len();
             }
         }
         if self.stats.device_hits.len() < hits.len() {
@@ -1910,18 +2135,29 @@ impl ExpertCache {
         for (total, count) in self.stats.device_hits.iter_mut().zip(&hits) {
             *total += count;
         }
-        self.stats.record_routes(work, top)?;
-        // Start every peer first: their work also waits on a host-to-device copy.
+        let streaming = host_input.is_none();
+        // Start every peer first: their work also waits on an input copy.
         for peer in &mut self.peers {
             peer.hits = hits.get(peer.ordinal).copied().unwrap_or(0) > 0;
             if peer.hits {
-                let decode = if tokens == 1 {
-                    Some((host_input, &mut peer.decode))
-                } else {
-                    peer.device
-                        .stream
-                        .memcpy_htod(host_input, &mut peer.input)?;
-                    None
+                let decode = match host_input {
+                    Some(input) if routes == top => Some((input, &mut peer.decode)),
+                    Some(input) => {
+                        peer.device.stream.memcpy_htod(input, &mut peer.input)?;
+                        None
+                    }
+                    None => {
+                        // The visit's route event has already completed. cudarc
+                        // orders the copy on the peer stream before its kernels.
+                        let ExpertInput::Streamed(input) = input else {
+                            anyhow::bail!("missing streamed peer input");
+                        };
+                        peer.prefill_source = Some(Arc::clone(input));
+                        peer.device
+                            .stream
+                            .memcpy_dtod(input.as_ref(), &mut peer.input)?;
+                        None
+                    }
                 };
                 launch_device_hits(
                     &peer.device,
@@ -1932,7 +2168,7 @@ impl ExpertCache {
                     &peer.input,
                     decode,
                     config,
-                    (top, tiled),
+                    (top, tiled, streaming),
                 )?;
             }
         }
@@ -1943,13 +2179,13 @@ impl ExpertCache {
                 &mut self.slots,
                 work,
                 buffers,
-                input,
+                input.as_ref(),
                 None,
                 config,
-                (top, tiled),
+                (top, tiled, streaming),
             )?;
         }
-        Ok((admissions, hits.first().copied().unwrap_or(0) > 0))
+        Ok(hits.first().copied().unwrap_or(0) > 0)
     }
 
     pub fn has_peers(&self) -> bool {
@@ -1969,6 +2205,12 @@ impl ExpertCache {
         match self.peers.iter().find(|peer| peer.ordinal == ordinal) {
             Some(peer) if peer.hits => Ok(Some(peer.buffers.output()?)),
             _ => Ok(None),
+        }
+    }
+
+    pub(super) fn release_prefill_sources(&mut self) {
+        for peer in &mut self.peers {
+            peer.prefill_source = None;
         }
     }
 
@@ -2017,6 +2259,286 @@ impl ExpertCache {
         self.stats.uploads += 1;
         self.stats.upload_bytes += bytes;
         self.policy.install(admission)
+    }
+
+    fn visit_loads(&self, workload: PrefillWork<'_>, sliding: bool) -> Vec<StreamLoad> {
+        (0..self.device_count())
+            .map(|device| StreamLoad {
+                visit_ns: if self.peers.is_empty() {
+                    0
+                } else {
+                    workload.visit_ns(device, sliding)
+                },
+                ..StreamLoad::default()
+            })
+            .collect()
+    }
+
+    fn prefill_loads(
+        &self,
+        (layer, weights): (usize, &Layer),
+        visit: usize,
+        mirrored: bool,
+        workload: PrefillWork<'_>,
+    ) -> Result<(Vec<StreamLoad>, Vec<Option<usize>>)> {
+        let rings = self
+            .prefill_rings
+            .as_ref()
+            .context("missing prefill rings")?;
+        let mut held = vec![None; weights.router.rows()];
+        let mut loads = self.visit_loads(workload, weights.sliding);
+        for (device, (ring, load)) in rings.iter().zip(&mut loads).enumerate() {
+            if mirrored
+                || self
+                    .uploaders
+                    .get(device)
+                    .and_then(Option::as_ref)
+                    .is_some_and(|uploader| !uploader.staging.is_empty())
+            {
+                let half = parity_half(ring.positions.len(), visit);
+                load.free
+                    .extend_from_slice(ring.positions.get(half).context("prefill ring half")?);
+                for &position in &load.free {
+                    if let Some(((physical, expert), _)) =
+                        self.staged_keys.get(position).copied().flatten()
+                        && physical == layer
+                    {
+                        *held.get_mut(expert).context("staged expert ID")? = Some(position);
+                    }
+                }
+                // Pop the oldest slot first, with its position breaking ties.
+                load.free.sort_unstable_by_key(|&position| {
+                    let used = self
+                        .staged_keys
+                        .get(position)
+                        .copied()
+                        .flatten()
+                        .map_or(0, |(_, used)| used);
+                    std::cmp::Reverse((used, position))
+                });
+            }
+            load.bytes = ring
+                .prefetched
+                .get(visit % 2)
+                .copied()
+                .flatten()
+                .filter(|&(index, _)| index == visit)
+                .map_or(0, |(_, bytes)| bytes);
+        }
+        Ok((loads, held))
+    }
+
+    pub(super) fn begin_prefill_pair(&mut self) -> Result<()> {
+        let rings = self
+            .prefill_rings
+            .as_mut()
+            .context("missing prefill rings")?;
+        for ring in rings {
+            ring.prefetched = [None; 2];
+        }
+        Ok(())
+    }
+
+    fn stage_prefill(
+        &mut self,
+        model: &Model,
+        (layer_index, layer): (usize, &Layer),
+        work: &mut ExpertWork,
+        (visit, workload): (usize, PrefillWork<'_>),
+    ) -> Result<usize> {
+        let mirrored = self
+            .mirror
+            .as_ref()
+            .is_some_and(|mirror| mirror.has_layer(layer_index));
+        let (mut loads, held) =
+            self.prefill_loads((layer_index, layer), visit, mirrored, workload)?;
+        let (gate, down) = expert_part_bytes(model, layer);
+        let bytes = gate + down;
+        self.stage_clock += 1;
+        let clock = self.stage_clock;
+        let mut staged = 0;
+        let mut candidates = Vec::new();
+        for (index, group) in work.groups.iter_mut().enumerate() {
+            let routes = group.routes.len();
+            if let Some(slot) = group.cache_slot {
+                let device = self.slot_device(slot)?;
+                loads
+                    .get_mut(device)
+                    .context("resident expert device")?
+                    .routes += routes;
+            } else if !group.skipped {
+                if let Some(&position) = held.get(group.expert).and_then(Option::as_ref) {
+                    let slot = *self.staged.get(position).context("prefill staging slot")?;
+                    let device = self.slot_device(slot)?;
+                    loads
+                        .get_mut(device)
+                        .context("staged expert device")?
+                        .routes += routes;
+                    group.cache_slot = Some(slot);
+                    *self
+                        .staged_keys
+                        .get_mut(position)
+                        .context("prefill staging key")? =
+                        Some(((layer_index, group.expert), clock));
+                    self.stats.staged_routes += routes;
+                    staged += 1;
+                } else if routes >= STAGE_MIN_ROUTES {
+                    candidates.push((index, routes));
+                }
+            }
+        }
+        for load in &mut loads {
+            load.free.retain(|&position| {
+                self.staged_keys
+                    .get(position)
+                    .copied()
+                    .flatten()
+                    .is_none_or(|(_, used)| used != clock)
+            });
+        }
+        // Largest groups first, in expert order when their counts match.
+        candidates.sort_by_key(|&(_, routes)| std::cmp::Reverse(routes));
+        for (index, routes) in candidates {
+            let Some(device) = staging_device_for_load(&loads, bytes, routes) else {
+                break;
+            };
+            let load = loads.get_mut(device).context("prefill staging load")?;
+            let position = load.free.pop().context("prefill staging position")?;
+            let group = work.groups.get_mut(index).context("prefill expert group")?;
+            let slot = self.stream_expert(model, layer, position, (layer_index, group.expert))?;
+            group.cache_slot = Some(slot);
+            load.bytes += bytes;
+            load.routes += routes;
+            self.stats.staged_routes += routes;
+            staged += 1;
+        }
+        Ok(staged)
+    }
+
+    /// Speculate only from the pinned mirror: fallback repacking would block the
+    /// host waiting for pinned transfer buffers, on the routing critical path.
+    pub(super) fn prefetch(
+        &mut self,
+        model: &Model,
+        visit: usize,
+        workload: PrefillWork<'_>,
+    ) -> Result<()> {
+        let Some(next) = model.schedule.visits().get(visit) else {
+            return Ok(());
+        };
+        let Some(rings) = &self.prefill_rings else {
+            return Ok(());
+        };
+        let parity = visit % 2;
+        if !self
+            .mirror
+            .as_ref()
+            .is_some_and(|mirror| mirror.has_layer(next.layer))
+            || rings.iter().any(|ring| {
+                ring.prefetched
+                    .get(parity)
+                    .copied()
+                    .flatten()
+                    .is_some_and(|(index, _)| index == visit)
+            })
+        {
+            return Ok(());
+        }
+        let layer = model
+            .layers
+            .get(next.layer)
+            .context("prefetched physical layer")?;
+        let experts = layer.router.rows();
+        let (mut loads, held) = self.prefill_loads((next.layer, layer), visit, true, workload)?;
+        let (gate, down) = expert_part_bytes(model, layer);
+        let bytes = gate + down;
+        let routes = workload.tokens * layer.experts_used;
+        let counts = self
+            .policy
+            .total
+            .get(next.layer)
+            .context("prefetched route history")?;
+        let total = counts.iter().sum::<usize>();
+        // Before routing, use the physical layer's prior visits as the split
+        // estimate. On its first visit each expert has the same expected load.
+        let predicted = |count: usize| {
+            if total == 0 {
+                routes.div_ceil(experts)
+            } else {
+                routes.saturating_mul(count).div_ceil(total)
+            }
+        };
+        // Keep weights already held in this half. Resident weights need no copy.
+        for load in &mut loads {
+            load.free.retain(|&position| {
+                self.staged_keys
+                    .get(position)
+                    .copied()
+                    .flatten()
+                    .is_none_or(|(key, _)| {
+                        key.0 != next.layer || self.policy.lookup.contains_key(&key)
+                    })
+            });
+        }
+        let mut candidates = Vec::new();
+        for (expert, (held, &count)) in held.into_iter().zip(counts).enumerate() {
+            let key = (next.layer, expert);
+            let routes = predicted(count);
+            let slot = self
+                .policy
+                .lookup
+                .get(&key)
+                .copied()
+                .or_else(|| held.and_then(|position| self.staged.get(position).copied()));
+            if let Some(slot) = slot {
+                let device = self.slot_device(slot)?;
+                loads
+                    .get_mut(device)
+                    .context("prefetch device load")?
+                    .routes += routes;
+            } else {
+                candidates.push((key, routes));
+            }
+        }
+        candidates.sort_by_key(|&(_, routes)| std::cmp::Reverse(routes));
+        for (key, routes) in candidates {
+            let Some(device) = staging_device_for_load(&loads, bytes, routes) else {
+                break;
+            };
+            let load = loads.get_mut(device).context("prefetch device load")?;
+            let position = load.free.pop().context("prefetch staging position")?;
+            self.stream_expert(model, layer, position, key)?;
+            load.bytes += bytes;
+            load.routes += routes;
+        }
+        let rings = self
+            .prefill_rings
+            .as_mut()
+            .context("missing prefill rings")?;
+        for (ring, load) in rings.iter_mut().zip(loads) {
+            *ring
+                .prefetched
+                .get_mut(parity)
+                .context("prefill staging half")? = Some((visit, load.bytes));
+        }
+        Ok(())
+    }
+
+    fn stream_expert(
+        &mut self,
+        model: &Model,
+        layer: &Layer,
+        position: usize,
+        key: Key,
+    ) -> Result<usize> {
+        let slot = *self.staged.get(position).context("prefill staging slot")?;
+        self.copy_expert(model, layer, slot, key)?;
+        *self
+            .staged_keys
+            .get_mut(position)
+            .context("prefill staging key")? = Some((key, self.stage_clock));
+        self.stats.staged += 1;
+        Ok(slot)
     }
 
     /// Runs this visit's missed experts on the staging slots instead of the
@@ -2152,17 +2674,7 @@ impl ExpertCache {
                 // These buffers fit the largest format. Fill and copy just the
                 // current expert's bytes while retaining the pinned allocation.
                 let map = model.expert_map();
-                let count = layer.router.rows();
-                let gate_len = repacked_len(
-                    layer.gate_up.shape().0,
-                    layer.gate_up.range().len() / count,
-                    gate_shape.1,
-                );
-                let down_len = repacked_len(
-                    layer.down.shape().0,
-                    layer.down.range().len() / count,
-                    down_shape.1,
-                );
+                let (gate_len, down_len) = expert_part_bytes(model, layer);
                 let gate_kind = repack_expert_part(
                     layer.gate_up,
                     map,
@@ -2256,7 +2768,7 @@ fn launch_device_hits(
     input: &Vector,
     mut decode: Option<(&[f32], &mut DecodeHitPacket)>,
     config: &Config,
-    (top, tiled): (usize, bool),
+    (top, tiled, streaming): (usize, bool, bool),
 ) -> Result<()> {
     let ranks = buffers.ranks.as_mut_slice()?;
     let mut packed = 0;
@@ -2277,7 +2789,7 @@ fn launch_device_hits(
             .get(index)
             .and_then(Option::as_ref)
             .context("GPU expert slot")?;
-        if let Some(ready) = &slot.ready {
+        if !streaming && let Some(ready) = &slot.ready {
             device.stream.wait(ready)?;
         }
         ensure!(
@@ -2389,6 +2901,19 @@ fn launch_device_hits(
     ];
 
     let offset = 0u32;
+    // Pageable metadata uploads may wait for earlier work on this compute
+    // stream. Only weight reads, not metadata or the gather, need slot uploads.
+    if streaming {
+        for &index in &used {
+            let slot = slots
+                .get(index)
+                .and_then(Option::as_ref)
+                .context("GPU expert slot")?;
+            if let Some(ready) = &slot.ready {
+                device.stream.wait(ready)?;
+            }
+        }
+    }
     let mut gates = device.buffer(gate_rows as usize * packed as usize)?;
     for (start, end, set_widest, set_experts, set_tiled) in sets {
         device.experts(
@@ -2524,6 +3049,140 @@ mod tests {
     use super::super::weights::repack_expert;
 
     use super::*;
+
+    #[test]
+    fn prefetch_uses_staged_fraction_over_the_chunks_planned_visits() {
+        let mut progress = PrefillProgress::default();
+        assert!(!progress.observe(2048, 63, 128));
+        assert!(progress.observe(2048, 65, 128));
+        assert!(!progress.observe(2048, 32, 128));
+        assert!(progress.observe(2048, 96, 128));
+        assert!(!PrefillProgress::default().observe(PREFILL_CHUNK, 128, 128));
+        assert!(!PrefillProgress::default().observe(2048, 0, 0));
+    }
+
+    #[test]
+    fn prefill_ring_halves_are_disjoint_and_repeat_by_visit_parity() {
+        for slots in [0, 1, 31, 32, 127, 128] {
+            let even = parity_half(slots, 0);
+            let odd = parity_half(slots, 1);
+            assert_eq!(
+                even.clone().chain(odd.clone()).collect::<Vec<_>>(),
+                (0..slots).collect::<Vec<_>>()
+            );
+            assert_eq!(parity_half(slots, 4), even);
+            assert_eq!(parity_half(slots, 5), odd);
+            assert!(even.len().abs_diff(odd.len()) <= 1);
+        }
+    }
+
+    #[test]
+    fn prefill_split_balances_equal_devices_with_stable_ties() -> Result<()> {
+        let split = || -> Result<Vec<usize>> {
+            let mut loads = [StreamLoad::default(), StreamLoad::default()];
+            for load in &mut loads {
+                load.free.extend(0..4);
+            }
+            let mut chosen = Vec::new();
+            for _ in 0..8 {
+                let device =
+                    staging_device_for_load(&loads, 6_000_000, 64).context("streaming device")?;
+                let load = loads.get_mut(device).context("streaming device load")?;
+                load.free.pop();
+                load.bytes += 6_000_000;
+                load.routes += 64;
+                chosen.push(device);
+            }
+            assert_eq!(staging_device_for_load(&loads, 6_000_000, 64), None);
+            Ok(chosen)
+        };
+        assert_eq!(split()?, [0, 1, 0, 1, 0, 1, 0, 1]);
+        assert_eq!(split()?, split()?);
+        let mut loads = [
+            StreamLoad {
+                bytes: 6_000_000,
+                free: vec![0],
+                ..StreamLoad::default()
+            },
+            StreamLoad {
+                routes: 201,
+                free: vec![1],
+                ..StreamLoad::default()
+            },
+        ];
+        assert_eq!(staging_device_for_load(&loads, 6_000_000, 64), Some(0));
+        loads.get_mut(1).context("second streaming device")?.routes = 199;
+        assert_eq!(staging_device_for_load(&loads, 6_000_000, 64), Some(1));
+        Ok(())
+    }
+
+    #[test]
+    fn busy_primary_gets_no_staged_experts_or_ring_loan() -> Result<()> {
+        let placement = Placement::new(&[super::super::KvLocation::Gpu(0)], 1, 2)?;
+        let workload = PrefillWork {
+            placement: &placement,
+            page_rows: 8192,
+            position: 0,
+            tokens: 2048,
+        };
+        let loads = || {
+            (0..2)
+                .map(|device| StreamLoad {
+                    visit_ns: workload.visit_ns(device, true),
+                    free: (0..8).collect(),
+                    ..StreamLoad::default()
+                })
+                .collect::<Vec<_>>()
+        };
+        let split = || -> Result<Vec<usize>> {
+            let mut loads = loads();
+            let mut chosen = Vec::new();
+            for _ in 0..8 {
+                let device =
+                    staging_device_for_load(&loads, 6_000_000, 64).context("streaming device")?;
+                let load = loads.get_mut(device).context("streaming device load")?;
+                load.free.pop();
+                load.bytes += 6_000_000;
+                load.routes += 64;
+                chosen.push(device);
+            }
+            Ok(chosen)
+        };
+        assert_eq!(split()?, vec![1; 8]);
+        assert_eq!(split()?, split()?);
+        let shares = || prefill_ring_shares(loads(), &[true, true], 8, 6_000_000, 8 * 64);
+        assert_eq!(shares()?, [0, 8]);
+        assert_eq!(shares()?, shares()?);
+
+        let mut single = loads();
+        single.pop();
+        assert_eq!(staging_device_for_load(&single, 6_000_000, 64), Some(0));
+        assert_eq!(
+            prefill_ring_shares(single, &[true], 8, 6_000_000, 8 * 64)?,
+            [8]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn full_attention_load_counts_only_visible_rows_on_each_gpu() -> Result<()> {
+        use super::super::KvLocation::{Gpu, Host};
+
+        let placement = Placement::new(&[Gpu(0), Host, Gpu(1), Gpu(0)], 4, 2)?;
+        let workload = PrefillWork {
+            placement: &placement,
+            page_rows: 256,
+            position: 512,
+            tokens: 128,
+        };
+        let dense = workload.tokens * PREFILL_DENSE_NS_PER_TOKEN_VISIT;
+        let attention = workload.tokens * PREFILL_ATTENTION_NS_PER_TOKEN_VISIT;
+        assert_eq!(workload.visit_ns(0, false), dense + attention * 2 / 5);
+        assert_eq!(workload.visit_ns(1, false), attention / 5);
+        assert_eq!(workload.visit_ns(0, true), dense + attention);
+        assert_eq!(workload.visit_ns(1, true), 0);
+        Ok(())
+    }
 
     #[test]
     fn expert_staging_ignores_zero_budget_peers() {
@@ -3179,6 +3838,8 @@ mod tests {
             kv_loan: None,
             staged: Vec::new(),
             staged_keys: Vec::new(),
+            staging_shape: (0, 0),
+            prefill_rings: None,
             stage_clock: 0,
             decode_tokens: 0,
             uploaders: vec![None],
@@ -3190,15 +3851,16 @@ mod tests {
             slot: 0,
             key: (0, cached),
         })?;
-        let input = device.stream.clone_htod(&inputs)?;
+        let input = ExpertInput::Local(device.stream.clone_htod(&inputs)?);
         let mut hits = HitBuffers::new(&device, width, chosen.len())?;
-        let (_, mixed) = cache.launch_hits(
+        cache.plan_hits(&mut work, None, None, (0, 0, top, false, None))?;
+        let mixed = cache.launch_hits(
             &device,
             &mut hits,
-            (&input, &inputs),
-            &mut work,
-            (&config, None),
-            (0, 0, top, false, None),
+            (&input, Some(&inputs)),
+            &work,
+            &config,
+            (top, false),
         )?;
         assert!(mixed);
         assert_eq!(cache.stats.hits, batch);

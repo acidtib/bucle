@@ -161,7 +161,9 @@ mod workers;
 use decode_hits::{DecodeHits, Message as DecodeMessage, VisitRing};
 use device::{Device, THREADS, grid, launch};
 pub use expert_cache::PoolDevice;
-use expert_cache::{Admission, CacheStats, ExpertCache, HitBuffers, PrefillLease};
+use expert_cache::{
+    Admission, CacheStats, ExpertCache, HitBuffers, PrefillLease, PrefillProgress, PrefillWork,
+};
 use experts::{ExpertWeights, ExpertWork};
 use kv_pages::{PeerAttention, PeerSlot, Placement};
 pub use kv_plan::{KvDevice, KvLocation, KvPlan, plan_kv};
@@ -678,6 +680,7 @@ struct Output {
 
 struct ExpertBuffers {
     input: PinnedHostSlice<f32>,
+    input_downloaded: Option<CudaEvent>,
     chosen: PinnedHostSlice<u32>,
     weights: PinnedHostSlice<f32>,
     output: PinnedHostSlice<f32>,
@@ -689,6 +692,7 @@ impl ExpertBuffers {
     fn new(device: &Device, width: usize, top: usize, batch: usize, cache: bool) -> Result<Self> {
         Ok(Self {
             input: device.pinned(width * batch)?,
+            input_downloaded: None,
             chosen: device.pinned(top * batch)?,
             weights: device.pinned(top * batch)?,
             output: device.pinned(width * batch)?,
@@ -697,6 +701,54 @@ impl ExpertBuffers {
                 .then(|| HitBuffers::new(device, width, top * batch))
                 .transpose()?,
         })
+    }
+
+    fn download_cpu_rows(
+        &mut self,
+        device: &Device,
+        input: &Vector,
+        indices: &[u32],
+        width: usize,
+    ) -> Result<usize> {
+        if indices.is_empty() {
+            return Ok(0);
+        }
+        let elements = indices.len() * width;
+        let mut rows = device.buffer::<f32>(elements)?;
+        let indices = device.stream.clone_htod(indices)?;
+        // `top = 1` makes the existing gather read token indices instead of ranks.
+        let width = width as u32;
+        launch!(
+            device,
+            expert_gather,
+            grid(width.div_ceil(THREADS), indices.len() as u32, 0),
+            input,
+            &indices,
+            &mut rows,
+            &0u32,
+            &width,
+            &1u32
+        );
+        let dest = self
+            .input
+            .as_mut_slice()?
+            .get_mut(..elements)
+            .context("CPU expert input buffer")?;
+        device.stream.memcpy_dtoh(&rows, dest)?;
+        self.input_downloaded = Some(device.stream.record_event(None)?);
+        Ok(elements)
+    }
+}
+
+impl Drop for ExpertBuffers {
+    fn drop(&mut self) {
+        // A failed visit can unwind after queuing a compact download but before
+        // consuming it. The pinned prefix passed to CUDA has no tracked event.
+        if let Some(event) = &self.input_downloaded
+            && let Err(error) = event.synchronize()
+        {
+            eprintln!("warning: could not finish CPU expert input download: {error}");
+        }
     }
 }
 
@@ -726,18 +778,34 @@ struct ChunkRun {
     features: Option<Vector>,
     buffers: ExpertBuffers,
     handoff: Option<Handoff>,
+    prefill: Option<PrefillProgress>,
+}
+
+enum ExpertInput {
+    Local(Vector),
+    Streamed(Arc<Vector>),
+}
+
+impl AsRef<Vector> for ExpertInput {
+    fn as_ref(&self) -> &Vector {
+        match self {
+            Self::Local(input) => input,
+            Self::Streamed(input) => input,
+        }
+    }
 }
 
 /// A visit between its dense phase and its post phase.
 struct Handoff {
     /// The MoE input on the device, for cache hits.
-    mlp: Vector,
+    mlp: ExpertInput,
     downloaded: Arc<CudaEvent>,
     /// The fast decode path keeps the chosen IDs and scales in VRAM.
     device_routes: Option<(CudaSlice<u32>, Vector)>,
     events: VisitEvents,
     admissions: Vec<Admission>,
     hits: bool,
+    input_elements: usize,
     expert_begin: Instant,
 }
 
@@ -763,6 +831,34 @@ fn capture(
 }
 
 /// A visit's host experts, alongside the uploads of its cache admissions.
+fn compute_prefill_experts(
+    model: &Model,
+    layer: &Layer,
+    work: &mut ExpertWork,
+    cache: Option<&mut ExpertCache>,
+    admissions: Vec<Admission>,
+    (buffers, elements): (&ExpertBuffers, usize),
+    mut timing: Option<&mut ExpertTiming>,
+) -> Result<()> {
+    if let Some(event) = &buffers.input_downloaded {
+        let begin = Instant::now();
+        event.synchronize()?;
+        if let Some(timing) = &mut timing {
+            timing.download_wait += begin.elapsed().as_secs_f64();
+        }
+    }
+    let inputs = if elements == 0 {
+        &[]
+    } else {
+        buffers
+            .input
+            .as_slice()?
+            .get(..elements)
+            .context("CPU expert input rows")?
+    };
+    compute_experts(model, layer, work, cache, admissions, inputs, timing)
+}
+
 fn compute_experts(
     model: &Model,
     layer: &Layer,
@@ -2612,8 +2708,8 @@ impl<'a> CudaState<'a> {
     }
 
     /// For a prefill call longer than one 256-token chunk with the expert cache on:
-    /// the chunk size, and the expert-cache VRAM lent to its buffers and to a staging
-    /// ring of one layer's experts. Count-based, so the same call lends the same slots.
+    /// the chunk size, and the expert-cache VRAM lent to its buffers and to the
+    /// device pool's staging rings. Count-based, so the same call lends the same slots.
     fn lend_for_prefill(&mut self, len: usize) -> Result<Option<(PrefillLease, usize)>> {
         if len <= PREFILL_CHUNK || self.pending.is_some() {
             return Ok(None);
@@ -2632,12 +2728,6 @@ impl<'a> CudaState<'a> {
             .map(|layer| layer.experts_used)
             .max()
             .context("model has no layers")?;
-        let experts = model
-            .layers
-            .iter()
-            .map(|layer| layer.router.rows())
-            .max()
-            .context("model has no layers")?;
         let pages = (self.position + len).div_ceil(self.context.page_rows);
         let partials = model
             .layers
@@ -2651,22 +2741,29 @@ impl<'a> CudaState<'a> {
         let bytes = (tokens - PREFILL_CHUNK)
             .checked_mul(per_token)
             .context("prefill loan overflow")?;
-        let staged = cache.staging()?.map_or(0, |(_, count)| count);
         // Old chunk buffers are reallocated at the new size; free them first.
         self.stage.expert_buffers = [None, None];
         // Freed slots leave stale pointers in the decode slot table. Only decode reads
         // it, never during this call, and `return_prefill` refreshes it; the extra
         // staging slots would not fit the table anyway.
-        let lease =
-            match cache.lend_for_prefill(&self.stage.pool, bytes, experts.saturating_sub(staged)) {
-                Ok(lease) => lease,
-                Err(error) => {
-                    if let Some(decode) = &mut self.stage.decode_hits {
-                        decode.poison();
-                    }
-                    return Err(error);
+        // Size for a full-sized chunk against the request's final visible pages.
+        // The short tail can use this ring too, but does not size it.
+        let batch = tokens.min(len);
+        let workload = PrefillWork {
+            placement: &self.placement,
+            page_rows: self.context.page_rows,
+            position: self.position + len - batch,
+            tokens: batch,
+        };
+        let lease = match cache.lend_for_prefill(&self.stage.pool, bytes, model, workload) {
+            Ok(lease) => lease,
+            Err(error) => {
+                if let Some(decode) = &mut self.stage.decode_hits {
+                    decode.poison();
                 }
-            };
+                return Err(error);
+            }
+        };
         eprintln!(
             "prefill chunk {tokens} tokens, {} expert slots lent, {} staging slots added",
             lease.lent_slots(),
@@ -2738,12 +2835,17 @@ impl<'a> CudaState<'a> {
             rows => rows,
         };
         let visits = self.model.schedule.visits().len();
+        let streaming = chunk_tokens > PREFILL_CHUNK;
         let mut index = 0;
         while let Some(&first) = chunks.get(index) {
+            if streaming && let Some(cache) = &mut self.stage.expert_cache {
+                cache.begin_prefill_pair()?;
+            }
             let second = chunks.get(index + 1).filter(|_| self.pending.is_none());
-            let run = self.begin_chunk(first, self.position, trace, rows(index), 0)?;
+            let run = self.begin_chunk(first, self.position, trace, rows(index), 0, streaming)?;
             if first.len() == 1
                 && second.is_none()
+                && !streaming // The lease temporarily invalidates the decode slot table.
                 && allow_tail_skip // Decode (and verify, which sets `pending`).
                 && self.tail_skip.is_none()
                 && self.recorded_routes.is_none()
@@ -2760,7 +2862,14 @@ impl<'a> CudaState<'a> {
             let mut runs = vec![run];
             if let Some(&second) = second {
                 let position = self.position + first.len();
-                runs.push(self.begin_chunk(second, position, trace, rows(index + 1), 1)?);
+                runs.push(self.begin_chunk(
+                    second,
+                    position,
+                    trace,
+                    rows(index + 1),
+                    1,
+                    streaming,
+                )?);
             }
             match runs.as_mut_slice() {
                 [run] => {
@@ -2881,7 +2990,7 @@ impl<'a> CudaState<'a> {
                             .map_err(|_| anyhow::anyhow!("decode miss thread exited"))?;
                         decode.gpu.launch(
                             (entry, &handoff.downloaded),
-                            (&handoff.mlp, &chosen, &scales),
+                            (handoff.mlp.as_ref(), &chosen, &scales),
                             (table, visit.layer, first + index as u64),
                             &mut run.buffers.device_output,
                             &model.config,
@@ -2926,6 +3035,7 @@ impl<'a> CudaState<'a> {
         trace: bool,
         rows: Logits,
         buffer_set: usize,
+        streaming: bool,
     ) -> Result<ChunkRun> {
         let model = self.model;
         let config = &model.config;
@@ -3003,11 +3113,12 @@ impl<'a> CudaState<'a> {
             features,
             buffers,
             handoff: None,
+            prefill: streaming.then(PrefillProgress::default),
         })
     }
 
     /// One visit up to its experts: the loop reset, the attention path, the MLP mix and
-    /// the router, ending with the queued download of the expert inputs and routes.
+    /// the router, ending with the queued route download (and inputs on the legacy path).
     fn visit_dense(
         &mut self,
         run: &mut ChunkRun,
@@ -3381,7 +3492,9 @@ impl<'a> CudaState<'a> {
                 .as_mut_slice()?
                 .get_mut(..routes)
                 .context("expert route buffer")?;
-            device.stream.memcpy_dtoh(&mlp, &mut buffers.input)?;
+            if run.prefill.is_none() {
+                device.stream.memcpy_dtoh(&mlp, &mut buffers.input)?;
+            }
             device.stream.memcpy_dtoh(&chosen, chosen_rows)?;
             let weight_rows = buffers
                 .weights
@@ -3406,7 +3519,11 @@ impl<'a> CudaState<'a> {
             None
         };
         run.handoff = Some(Handoff {
-            mlp,
+            mlp: if run.prefill.is_some() {
+                ExpertInput::Streamed(Arc::new(mlp))
+            } else {
+                ExpertInput::Local(mlp)
+            },
             downloaded,
             device_routes,
             events: VisitEvents {
@@ -3424,13 +3541,13 @@ impl<'a> CudaState<'a> {
             },
             admissions: Vec::new(),
             hits: false,
+            input_elements: if run.prefill.is_some() { 0 } else { len },
             expert_begin: Instant::now(),
         });
         Ok(())
     }
 
-    /// Waits for a visit's expert inputs, groups its routes and launches its cache
-    /// hits.
+    /// Waits for routes, plans the visit, and queues only the CPU inputs it needs.
     fn visit_launch(
         &mut self,
         run: &mut ChunkRun,
@@ -3460,7 +3577,6 @@ impl<'a> CudaState<'a> {
         let wait_begin = Instant::now();
         handoff.downloaded.synchronize()?;
         handoff.expert_begin = Instant::now();
-        let inputs = buffers.input.as_slice()?;
         let choices = buffers
             .chosen
             .as_slice()?
@@ -3468,24 +3584,69 @@ impl<'a> CudaState<'a> {
             .context("expert route buffer")?;
         let work = &mut stage.expert_work;
         work.group(choices, top);
-        handoff.events.hit_begin = timing.event(device)?;
-        (handoff.admissions, handoff.hits) = match (&mut stage.expert_cache, &mut buffers.hits) {
-            (Some(cache), Some(buffers)) => cache.launch_hits(
-                device,
-                buffers,
-                (&handoff.mlp, inputs),
-                work,
-                (config, Some((model, layer))),
-                (visit.layer, run.position, top, run.chunk.tiled(), skip),
-            )?,
+        let tiled = run.chunk.tiled();
+        let stream_visit = run.prefill.as_ref().map(|_| {
+            (
+                visit_index,
+                PrefillWork {
+                    placement: &self.placement,
+                    page_rows: self.context.page_rows,
+                    position: run.position,
+                    tokens: run.chunk.batch as usize,
+                },
+            )
+        });
+        if stream_visit.is_none() {
+            handoff.events.hit_begin = timing.event(device)?;
+        }
+        match &mut stage.expert_cache {
+            Some(cache) if buffers.hits.is_some() => {
+                let (admissions, staged) = cache.plan_hits(
+                    work,
+                    Some((model, layer)),
+                    stream_visit,
+                    (visit.layer, run.position, top, tiled, skip),
+                )?;
+                handoff.admissions = admissions;
+                if let (Some(progress), Some((_, workload))) = (&mut run.prefill, stream_visit)
+                    && progress.observe(workload.tokens, staged, layer.router.rows())
+                {
+                    // Current weights are queued. The next visit uses the other
+                    // half, so it can start uploading before its router runs.
+                    cache.prefetch(model, visit_index + 1, workload)?;
+                }
+            }
             _ => {
                 for group in &mut work.groups {
                     ExpertWork::mark_skip(group, skip);
                 }
                 self.uncached_stats.record_routes(work, top)?;
-                (Vec::new(), false)
             }
-        };
+        }
+        if stream_visit.is_some() {
+            let indices = work.cpu_input_rows(top)?;
+            handoff.input_elements =
+                buffers.download_cpu_rows(device, handoff.mlp.as_ref(), &indices, config.width)?;
+            handoff.events.hit_begin = timing.event(device)?;
+        }
+        if let (Some(cache), Some(hit_buffers)) = (&mut stage.expert_cache, &mut buffers.hits) {
+            let host_input = if stream_visit.is_some() {
+                None
+            } else {
+                Some(buffers.input.as_slice()?)
+            };
+            handoff.hits = cache.launch_hits(
+                device,
+                hit_buffers,
+                (&handoff.mlp, host_input),
+                work,
+                config,
+                (top, tiled),
+            )?;
+            if handoff.hits {
+                handoff.events.hit_end = timing.event(device)?;
+            }
+        }
         if skip.is_some() {
             self.skipped += work
                 .groups
@@ -3493,9 +3654,6 @@ impl<'a> CudaState<'a> {
                 .filter(|group| group.skipped)
                 .map(|group| group.routes.len())
                 .sum::<usize>();
-        }
-        if handoff.hits {
-            handoff.events.hit_end = timing.event(device)?;
         }
         if timing.enabled {
             timing.expert_phases.download_wait += handoff
@@ -3527,10 +3685,10 @@ impl<'a> CudaState<'a> {
             .context("invalid physical layer")?;
         let handoff = run.handoff.as_mut().context("visit without dense phase")?;
         let admissions = std::mem::take(&mut handoff.admissions);
-        let inputs = run.buffers.input.as_slice()?;
+        let inputs = (&run.buffers, handoff.input_elements);
         let profile = self.timing.enabled;
         let Some((other, other_visit)) = next else {
-            return compute_experts(
+            compute_prefill_experts(
                 model,
                 layer,
                 &mut stage.expert_work,
@@ -3538,7 +3696,9 @@ impl<'a> CudaState<'a> {
                 admissions,
                 inputs,
                 profile.then_some(&mut self.timing.expert_phases),
-            );
+            )?;
+            run.buffers.input_downloaded = None;
+            return Ok(());
         };
         // The dense phase uses none of these, so lend them to the expert thread.
         let mut work = std::mem::take(&mut stage.expert_work);
@@ -3546,7 +3706,7 @@ impl<'a> CudaState<'a> {
         let mut phases = std::mem::take(&mut self.timing.expert_phases);
         let (computed, queued) = std::thread::scope(|scope| {
             let experts = scope.spawn(|| {
-                compute_experts(
+                compute_prefill_experts(
                     model,
                     layer,
                     &mut work,
@@ -3563,6 +3723,7 @@ impl<'a> CudaState<'a> {
         self.stage.expert_cache = cache;
         self.timing.expert_phases = phases;
         computed.map_err(|_| anyhow::anyhow!("expert thread panicked"))??;
+        run.buffers.input_downloaded = None;
         queued
     }
 
@@ -3644,6 +3805,13 @@ impl<'a> CudaState<'a> {
                 }
             }
             timing.expert += merge_end.duration_since(handoff.expert_begin).as_secs_f64();
+        }
+        // All peer downloads have completed, so their input copies have too.
+        // The handoff still owns the primary input.
+        if run.prefill.is_some()
+            && let Some(cache) = &mut stage.expert_cache
+        {
+            cache.release_prefill_sources();
         }
         if let Some(recorded) = &mut run.recorded {
             let choices = buffers
@@ -4396,6 +4564,57 @@ mod tests {
             "cache-on K/V growth changed logit bits between runs"
         );
         Ok(())
+    }
+
+    fn assert_streamed_prefill_repeats(model: &Model, devices: usize) -> Result<()> {
+        const TOKENS: usize = 3000;
+        let prompt: Vec<_> = [13225, 11, 2375, 198, 47, 0]
+            .into_iter()
+            .cycle()
+            .take(TOKENS)
+            .collect();
+        let run = || -> Result<Vec<u32>> {
+            let pages = page_count(TOKENS, KV_PAGE);
+            let mut state = CudaState::with_page_plan(
+                model,
+                KvPlan::new(TOKENS, vec![0; pages]),
+                pages,
+                false,
+                (&vec![3072 << 20; devices], &vec![0; devices]),
+                KvFormat::F16,
+                AttentionFormat::Q8,
+            )?;
+            let row = state.prefill_last(&prompt)?;
+            let cache = state
+                .stage
+                .expert_cache
+                .as_ref()
+                .context("missing expert cache")?;
+            assert!(cache.stats.staged_routes > 0, "prefill did not use staging");
+            Ok(row.into_iter().map(f32::to_bits).collect())
+        };
+        assert!(
+            run()? == run()?,
+            "streamed prefill logit bits differ on {devices} device(s)"
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires the Inkling 2 Mini GGUF and a CUDA device"]
+    fn streamed_prefill_is_bit_deterministic_on_one_device() -> Result<()> {
+        let path =
+            std::env::var_os("BUCLE_TEST_MODEL").context("set BUCLE_TEST_MODEL to the GGUF")?;
+        assert_streamed_prefill_repeats(&Model::load(path)?, 1)
+    }
+
+    #[test]
+    #[ignore = "requires the Inkling 2 Mini GGUF and two CUDA devices"]
+    fn streamed_prefill_is_bit_deterministic_on_two_devices() -> Result<()> {
+        let Some(model) = peer_page_test_model()? else {
+            return Ok(());
+        };
+        assert_streamed_prefill_repeats(&model, 2)
     }
 
     fn samples(seed: u32, count: usize) -> Vec<f32> {
