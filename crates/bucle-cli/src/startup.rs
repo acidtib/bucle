@@ -376,8 +376,15 @@ mod tests {
         let limit = auto_context_tokens(8_100, FIXED_MIB, MIN_AUTO_CACHE_MIB, row_bytes, 65_536)?;
         assert_eq!(limit, 43_008);
         let base = plan_budgets(&free, None, FIXED_MIB, (limit, row_bytes))?;
+        let partial_page = plan_budgets(
+            &free,
+            None,
+            FIXED_MIB,
+            (5 * INITIAL_KV_TOKENS + 1, row_bytes),
+        )?;
         let small = plan_budgets(&free, None, FIXED_MIB, (INITIAL_KV_TOKENS, row_bytes))?;
         assert_eq!(base, [3_072, 7_168]);
+        assert_eq!(partial_page, [3_200, 7_168]);
         assert_eq!(small, [4_224, 7_168]);
         Ok(())
     }

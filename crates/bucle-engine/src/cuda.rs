@@ -23,30 +23,54 @@ const WIDE_ROWS: u32 = 512;
 const WIDE_THREADS: u32 = 512;
 /// Most tokens one `verify` call takes.
 const VERIFY_TOKENS: usize = 64;
+/// Maximum rows per full-attention page, also the stride between page starts.
+pub const KV_PAGE: usize = 8192;
 /// Full-attention rows reserved before a conversation starts.
-pub const INITIAL_KV_TOKENS: usize = 8192;
+pub const INITIAL_KV_TOKENS: usize = KV_PAGE;
+
+fn page_count(rows: usize, page_rows: usize) -> usize {
+    rows.div_ceil(page_rows)
+}
+
+/// Row count for an existing page. Only the last page can be short.
+fn page_len(capacity: usize, page_rows: usize, page: usize) -> usize {
+    (capacity - page * page_rows).min(page_rows)
+}
 
 #[derive(Clone, Copy)]
 struct ContextCapacity {
     limit: usize,
-    allocated: usize,
+    page_rows: usize,
+    pages: usize,
 }
 
 impl ContextCapacity {
+    fn new(limit: usize, pages: usize) -> Self {
+        Self {
+            limit,
+            page_rows: KV_PAGE,
+            pages,
+        }
+    }
+
+    fn max_pages(self) -> usize {
+        page_count(self.limit, self.page_rows)
+    }
+
+    fn allocated_rows(self) -> usize {
+        self.pages.saturating_mul(self.page_rows).min(self.limit)
+    }
+
     fn for_call(self, position: usize, count: usize) -> Result<usize> {
         let needed = position
             .checked_add(count)
             .filter(|&needed| needed <= self.limit)
             .context("CUDA request context capacity exceeded")?;
-        Ok(if needed > self.allocated {
-            needed.max(self.allocated.saturating_mul(2)).min(self.limit)
-        } else {
-            self.allocated
-        })
+        Ok(self.pages.max(page_count(needed, self.page_rows)))
     }
 
     fn expert_loan(self, bytes_per_token: usize) -> Result<usize> {
-        (self.limit - self.allocated)
+        (self.limit - self.allocated_rows())
             .checked_mul(bytes_per_token)
             .context("CUDA K/V loan size overflow")
     }
@@ -78,9 +102,8 @@ unsafe impl DeviceRepr for Projections {}
 /// decode used 24 blocks on 20 SMs and grew about 4 ms per token at 240 tokens.
 /// `split_max` in the kernel sizes its shared tiles for this many rows.
 const ATTEND_SPLIT: u32 = 32;
-/// Rows per full-attention page, matching `KV_PAGE` in the kernels. Sliding slots
-/// use a single logical page over their ring regardless of the absolute position.
-const KV_PAGE: u32 = 8192;
+// Full pages hold whole decode splits and prefill tiles (both 32 rows).
+const _: () = assert!(KV_PAGE.is_multiple_of(ATTEND_SPLIT as usize));
 /// Most query heads per KV head `attend_split` serves, and widest relative bias it
 /// handles. `split_group` in the kernel holds one softmax warp per head.
 const ATTEND_GROUP: u32 = 4;
@@ -172,7 +195,7 @@ impl AttentionFormat {
     }
 }
 
-/// One K or V cache in its stored format. The variant picks the kernel instantiation.
+/// One page's keys or values in their stored format.
 enum KvBuffer {
     F32(Vector),
     F16(CudaSlice<Half>),
@@ -184,27 +207,23 @@ enum KvBuffer {
     },
 }
 
-/// Launches the instantiation of a K/V kernel for the buffers' format. The K/V pair goes
-/// between the `before` and `after` arguments; Q8 passes key codes, key scales, value
-/// codes and value scales there.
+/// Launches a K/V kernel with the slot's page table and row layout.
 macro_rules! launch_kv {
     ($device:expr, [$f32:ident, $f16:ident, $q8:ident], $grid:expr,
      [$($before:expr),* $(,)?], $kv:expr, [$($after:expr),* $(,)?]) => {
-        match $kv {
-            (KvBuffer::F32(keys), KvBuffer::F32(values)) => {
-                launch!($device, $f32, $grid, $($before,)* keys, values, $($after),*)
+        {
+            let kv = $kv;
+            macro_rules! run {
+                ($kernel:ident) => {
+                    launch!($device, $kernel, $grid, $($before,)* &kv.table, &kv.page_rows,
+                        &kv.capacity, $($after),*)
+                };
             }
-            (KvBuffer::F16(keys), KvBuffer::F16(values)) => {
-                launch!($device, $f16, $grid, $($before,)* keys, values, $($after),*)
+            match kv.format {
+                KvFormat::F32 => run!($f32),
+                KvFormat::F16 => run!($f16),
+                KvFormat::Q8 => run!($q8),
             }
-            (
-                KvBuffer::Q8 { codes: key_codes, scales: key_scales },
-                KvBuffer::Q8 { codes: value_codes, scales: value_scales },
-            ) => launch!(
-                $device, $q8, $grid, $($before,)* key_codes, key_scales, value_codes,
-                value_scales, $($after),*
-            ),
-            _ => bail!(concat!(stringify!($f32), " with mixed K/V formats")),
         }
     };
 }
@@ -223,38 +242,15 @@ impl KvBuffer {
         })
     }
 
-    fn grow(&mut self, device: &Device, filled: usize, len: usize) -> Result<()> {
-        fn grow_slice<T: DeviceRepr>(
-            device: &Device,
-            buffer: &mut CudaSlice<T>,
-            filled: usize,
-            len: usize,
-        ) -> Result<()> {
-            // Replace one allocation at a time, so peak VRAM is at most one old
-            // allocation above the final size. A retry can keep completed copies.
-            if buffer.len() < len {
-                let mut larger = device.buffer(len)?;
-                if filled != 0 {
-                    let prefix = buffer.try_slice(..filled).context("filled K/V prefix")?;
-                    device.stream.memcpy_dtod(&prefix, &mut larger)?;
-                }
-                *buffer = larger;
-            }
-            Ok(())
-        }
-        match self {
-            Self::F32(buffer) => grow_slice(device, buffer, filled, len),
-            Self::F16(buffer) => grow_slice(device, buffer, filled, len),
-            Self::Q8 { codes, scales } => {
-                grow_slice(device, codes, filled, len)?;
-                grow_slice(
-                    device,
-                    scales,
-                    filled / KvFormat::Q8_BLOCK,
-                    len / KvFormat::Q8_BLOCK,
-                )
-            }
-        }
+    fn addresses(&self, device: &Device) -> KvAddresses {
+        // Page buffers and every kernel that uses them stay on this compute stream.
+        let stream = &device.stream;
+        let (data, scales) = match self {
+            Self::F32(buffer) => (buffer.device_ptr(stream).0, 0),
+            Self::F16(buffer) => (buffer.device_ptr(stream).0, 0),
+            Self::Q8 { codes, scales } => (codes.device_ptr(stream).0, scales.device_ptr(stream).0),
+        };
+        KvAddresses { data, scales }
     }
 
     fn checkpoint(&self, device: &Device) -> Result<KvHost> {
@@ -319,12 +315,95 @@ enum KvHost {
     },
 }
 
-struct Slot {
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct KvAddresses {
+    data: u64,
+    scales: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct KvPageEntry {
+    keys: KvAddresses,
+    values: KvAddresses,
+}
+
+// SAFETY: plain integers with the C layout of the kernel's `kv_page`.
+unsafe impl DeviceRepr for KvPageEntry {}
+
+struct KvPage {
     keys: KvBuffer,
     values: KvBuffer,
-    capacity: usize,
+}
+
+struct KvPages {
+    pages: Vec<KvPage>,
+    table: CudaSlice<KvPageEntry>,
+    format: KvFormat,
+    page_rows: u32,
+    capacity: u32,
+    width: usize,
+}
+
+impl KvPages {
+    fn new(
+        device: &Device,
+        format: KvFormat,
+        width: usize,
+        capacity: usize,
+        page_rows: usize,
+        pages: usize,
+    ) -> Result<Self> {
+        // Reserve space for the small table up front; only its populated prefix is read.
+        let mut kv = Self {
+            pages: Vec::new(),
+            table: device.buffer(page_count(capacity, page_rows))?,
+            format,
+            page_rows: u32::try_from(page_rows)?,
+            capacity: u32::try_from(capacity)?,
+            width,
+        };
+        kv.add_pages(device, pages)?;
+        Ok(kv)
+    }
+
+    fn add_pages(&mut self, device: &Device, pages: usize) -> Result<()> {
+        if pages <= self.pages.len() {
+            return Ok(());
+        }
+        ensure!(pages <= self.table.len(), "CUDA K/V page table is full");
+        // Keep any pages already installed, even if a later slot fails to grow.
+        // This slot is updated only once all of its new allocations succeed.
+        let new_pages = (self.pages.len()..pages)
+            .map(|page| {
+                let len = page_len(self.capacity as usize, self.page_rows as usize, page)
+                    .checked_mul(self.width)
+                    .context("CUDA K/V page size overflow")?;
+                Ok(KvPage {
+                    keys: KvBuffer::new(device, self.format, len)?,
+                    values: KvBuffer::new(device, self.format, len)?,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let entries: Vec<_> = self
+            .pages
+            .iter()
+            .chain(&new_pages)
+            .map(|page| KvPageEntry {
+                keys: page.keys.addresses(device),
+                values: page.values.addresses(device),
+            })
+            .collect();
+        device.stream.memcpy_htod(&entries, &mut self.table)?;
+        self.pages.extend(new_pages);
+        Ok(())
+    }
+}
+
+struct Slot {
+    kv: KvPages,
     sliding: bool,
-    kv_width: usize,
     conv: [Vector; 4],
 }
 
@@ -678,16 +757,14 @@ impl Device {
     ) -> Result<Slot> {
         // A chunk appends all K/V before attention, so leave room for its
         // future positions without evicting keys needed by its first token.
-        let capacity = if layer.sliding {
-            context.limit.min(model.config.window + PREFILL_CHUNK - 1)
+        let (capacity, page_rows, pages) = if layer.sliding {
+            let ring = context.limit.min(model.config.window + PREFILL_CHUNK - 1);
+            (ring, ring, 1)
         } else {
-            context.allocated
+            (context.limit, context.page_rows, context.pages)
         };
         let alloc = |len| self.stream.alloc_zeros::<f32>(len);
         let kv = layer.kv_width();
-        let cache = capacity
-            .checked_mul(kv)
-            .context("CUDA KV cache size overflow")?;
         let past = model.config.kernel - 1;
         let hidden = model.config.width;
         // Q8 scales cover 32 consecutive channels of one row.
@@ -697,14 +774,9 @@ impl Device {
             KvFormat::Q8_BLOCK
         );
         // Attention reads only positions already written by append_kv.
-        let keys = KvBuffer::new(self, format, cache)?;
-        let values = KvBuffer::new(self, format, cache)?;
         Ok(Slot {
-            keys,
-            values,
-            capacity,
+            kv: KvPages::new(self, format, kv, capacity, page_rows, pages)?,
             sliding: layer.sliding,
-            kv_width: kv,
             conv: [
                 alloc(kv * past)?,
                 alloc(kv * past)?,
@@ -1251,10 +1323,10 @@ impl Device {
         &self,
         k: &Vector,
         v: &Vector,
-        keys: &mut KvBuffer,
-        values: &mut KvBuffer,
-        (width, capacity, position, rows): (u32, u32, u32, u32),
+        kv: &KvPages,
+        (position, rows): (u32, u32),
     ) -> Result<()> {
+        let width = kv.width as u32;
         // THREADS is whole warps and Q8 widths are whole blocks, so each warp of
         // append_kv_q8 quantizes one block.
         launch_kv!(
@@ -1262,27 +1334,31 @@ impl Device {
             [append_kv, append_kv_f16, append_kv_q8],
             grid(width.div_ceil(THREADS), rows, 0),
             [k, v],
-            (keys, values),
-            [&width, &capacity, &position]
+            kv,
+            [&width, &position]
         );
         Ok(())
     }
 
     /// Attention for `batch` queries at `position`. `inputs` are q, relative, sinks and
     /// the relative bias table; `shape` is (head width, heads, KV heads, relative width,
-    /// extent, KV capacity, window).
+    /// extent, window).
     fn attend(
         &self,
         inputs: [&Vector; 4],
-        (keys, values): (&KvBuffer, &KvBuffer),
-        shape: [u32; 7],
+        kv: &KvPages,
+        shape: [u32; 6],
         (position, batch, sliding): (u32, u32, bool),
     ) -> Result<Vector> {
         let [q, relative, sinks, table] = inputs;
-        let [width, heads, kv_heads, rel_width, extent, capacity, window] = shape;
+        let [width, heads, kv_heads, rel_width, extent, window] = shape;
         let group = heads / kv_heads;
         let end = position + batch;
-        let pages = if sliding { 1 } else { end.div_ceil(KV_PAGE) };
+        let pages = if sliding {
+            1
+        } else {
+            end.div_ceil(kv.page_rows)
+        };
         let page_len = batch as usize * heads as usize * (width as usize + 2);
         let mut partial = self.buffer::<f32>(page_len * pages as usize)?;
         if batch > SPLIT_BATCH
@@ -1301,7 +1377,7 @@ impl Device {
                 [attend_tiled, attend_tiled_f16, attend_tiled_q8],
                 grid,
                 [q, relative, sinks, table],
-                (keys, values),
+                kv,
                 [
                     &mut partial,
                     &width,
@@ -1309,7 +1385,6 @@ impl Device {
                     &kv_heads,
                     &rel_width,
                     &extent,
-                    &capacity,
                     &window,
                     &position,
                     &batch,
@@ -1325,7 +1400,7 @@ impl Device {
             } else if sliding {
                 window
             } else {
-                KV_PAGE
+                kv.page_rows
             };
             let gqa = width == THREADS
                 && rel_width <= ATTEND_RELATIVE
@@ -1341,7 +1416,7 @@ impl Device {
             let blocks_per_page = if sliding {
                 total_blocks
             } else {
-                KV_PAGE / split
+                kv.page_rows / split
             };
             let mut blocks = self.buffer::<f32>(page_len * total_blocks as usize)?;
             let mut dims = grid(if gqa { kv_heads } else { heads }, batch, 0);
@@ -1353,7 +1428,7 @@ impl Device {
                     [attend_split, attend_split_f16, attend_split_q8],
                     dims,
                     [q, relative, sinks, table],
-                    (keys, values),
+                    kv,
                     [
                         &mut blocks,
                         &width,
@@ -1361,7 +1436,6 @@ impl Device {
                         &kv_heads,
                         &rel_width,
                         &extent,
-                        &capacity,
                         &window,
                         &position,
                         &split,
@@ -1374,7 +1448,7 @@ impl Device {
                     [attend, attend_f16, attend_q8],
                     dims,
                     [q, relative, sinks, table],
-                    (keys, values),
+                    kv,
                     [
                         &mut blocks,
                         &width,
@@ -1382,7 +1456,6 @@ impl Device {
                         &kv_heads,
                         &rel_width,
                         &extent,
-                        &capacity,
                         &window,
                         &position,
                         &split,
@@ -1522,10 +1595,7 @@ impl<'a> CudaState<'a> {
     ) -> Result<Self> {
         Self::with_context_capacity(
             model,
-            ContextCapacity {
-                limit: capacity,
-                allocated: capacity,
-            },
+            ContextCapacity::new(capacity, page_count(capacity, KV_PAGE)),
             benchmark,
             expert_cache_mib,
             format,
@@ -1544,10 +1614,7 @@ impl<'a> CudaState<'a> {
     ) -> Result<Self> {
         Self::with_context_capacity(
             model,
-            ContextCapacity {
-                limit,
-                allocated: limit.min(INITIAL_KV_TOKENS),
-            },
+            ContextCapacity::new(limit, 1),
             false,
             expert_cache_mib,
             format,
@@ -1575,11 +1642,15 @@ impl<'a> CudaState<'a> {
             "a peer expert cache also needs a cache on the first GPU"
         );
         ensure!(
+            context.page_rows.is_multiple_of(ATTEND_SPLIT as usize) && context.page_rows != 0,
+            "CUDA K/V page size must be a positive multiple of {ATTEND_SPLIT}"
+        );
+        ensure!(
             (1..=config.context.min(i32::MAX as usize)).contains(&context.limit)
-                && (1..=context.limit).contains(&context.allocated),
-            "invalid CUDA request context limit {} or initial K/V capacity {}",
+                && (1..=context.max_pages()).contains(&context.pages),
+            "invalid CUDA request context limit {} or initial K/V page count {}",
             context.limit,
-            context.allocated
+            context.pages
         );
         let kv_bytes_per_token = Self::context_bytes_per_token(model, format)?;
         let loan = context.expert_loan(kv_bytes_per_token)?;
@@ -1655,7 +1726,7 @@ impl<'a> CudaState<'a> {
                     .with_context(|| {
                         format!(
                             "could not allocate CUDA cache slot {slot} for initial K/V capacity {}",
-                            context.allocated
+                            context.allocated_rows()
                         )
                     })
             })
@@ -1713,29 +1784,25 @@ impl<'a> CudaState<'a> {
         })
     }
 
-    fn grow_kv(&mut self, capacity: usize) -> Result<()> {
+    fn grow_kv(&mut self, pages: usize) -> Result<()> {
         let stage = &mut self.stage;
         let context = ContextCapacity {
-            allocated: capacity,
+            pages,
             ..self.context
         };
+        let capacity = context.allocated_rows();
         let loan = context.expert_loan(self.kv_bytes_per_token)?;
+        // Return expert slots first to make room for new pages.
         let returned = if let Some(cache) = &mut stage.expert_cache {
             cache.return_loan(stage.pool.primary(), loan)?
         } else {
             0
         };
-        // Full-attention rows below position are immutable, including the prefix
-        // saved by a checkpoint. Rings and convolution histories never move.
+        // Full-attention rows below position stay in their existing pages, including
+        // the prefix saved by a checkpoint. Rings and convolution histories never move.
         let mut grow = || -> Result<()> {
             for slot in stage.slots.iter_mut().filter(|slot| !slot.sliding) {
-                let len = capacity
-                    .checked_mul(slot.kv_width)
-                    .context("CUDA K/V cache size overflow")?;
-                let filled = self.position * slot.kv_width;
-                slot.keys.grow(stage.pool.primary(), filled, len)?;
-                slot.values.grow(stage.pool.primary(), filled, len)?;
-                slot.capacity = capacity;
+                slot.kv.add_pages(stage.pool.primary(), pages)?;
             }
             Ok(())
         };
@@ -1792,11 +1859,12 @@ impl<'a> CudaState<'a> {
             let stage = &self.stage;
             let mut saved = StageCheckpoint::default();
             for (index, slot) in stage.slots.iter().enumerate() {
-                if slot.sliding && slot.capacity < self.context.limit {
+                if slot.sliding && (slot.kv.capacity as usize) < self.context.limit {
+                    let page = slot.kv.pages.first().context("checkpoint ring page")?;
                     saved.rings.push((
                         index,
-                        slot.keys.checkpoint(stage.pool.primary())?,
-                        slot.values.checkpoint(stage.pool.primary())?,
+                        page.keys.checkpoint(stage.pool.primary())?,
+                        page.values.checkpoint(stage.pool.primary())?,
                     ));
                 }
                 for (history_index, history) in slot.conv.iter().enumerate() {
@@ -1820,9 +1888,13 @@ impl<'a> CudaState<'a> {
         let device = stage.pool.primary();
         let stream = &device.stream;
         for (index, keys, values) in &mut checkpoint.stage.rings {
-            let slot = stage.slots.get(*index).context("checkpoint slot")?;
-            slot.keys.save(keys, device)?;
-            slot.values.save(values, device)?;
+            let page = stage
+                .slots
+                .get(*index)
+                .and_then(|slot| slot.kv.pages.first())
+                .context("checkpoint ring page")?;
+            page.keys.save(keys, device)?;
+            page.values.save(values, device)?;
         }
         for (index, history_index, saved) in &mut checkpoint.stage.conv {
             let history = stage
@@ -1860,9 +1932,13 @@ impl<'a> CudaState<'a> {
         let device = stage.pool.primary();
         let stream = &device.stream;
         for (index, keys, values) in &checkpoint.stage.rings {
-            let slot = stage.slots.get_mut(*index).context("checkpoint slot")?;
-            slot.keys.restore(keys, device)?;
-            slot.values.restore(values, device)?;
+            let page = stage
+                .slots
+                .get_mut(*index)
+                .and_then(|slot| slot.kv.pages.first_mut())
+                .context("checkpoint ring page")?;
+            page.keys.restore(keys, device)?;
+            page.values.restore(values, device)?;
         }
         for (index, history_index, saved) in &checkpoint.stage.conv {
             let history = stage
@@ -2083,13 +2159,13 @@ impl<'a> CudaState<'a> {
         if let Some(decode) = &self.stage.decode_hits {
             decode.ensure_usable()?;
         }
-        let capacity = self.context.for_call(self.position, ids.len())?;
+        let pages = self.context.for_call(self.position, ids.len())?;
         ensure!(
             ids.iter().all(|&id| id < self.model.config.vocab),
             "token ID outside unpadded vocabulary"
         );
         check_route_coverage(self.forced_routes.as_ref(), self.position + ids.len())?;
-        if capacity > self.context.allocated {
+        if pages > self.context.pages {
             // Verify may request growth before it writes any rows. An already
             // written verification chunk must be committed or rewound first.
             ensure!(
@@ -2098,7 +2174,7 @@ impl<'a> CudaState<'a> {
                     .is_none_or(|(start, rows)| *start == self.position && rows.is_empty()),
                 "grow CUDA K/V with an unresolved verification chunk"
             );
-            self.grow_kv(capacity)?;
+            self.grow_kv(pages)?;
         }
         let skip = if allow_tail_skip && self.forced_routes.is_none() {
             self.tail_skip
@@ -2614,21 +2690,11 @@ impl<'a> CudaState<'a> {
         } else {
             config.rel_extent as u32
         };
-        let kv_width = head_width * kv_heads;
-        let capacity = slot.capacity as u32;
-        device.append_kv(
-            &k,
-            &v,
-            &mut slot.keys,
-            &mut slot.values,
-            (kv_width, capacity, chunk.position, chunk.batch),
-        )?;
+        device.append_kv(&k, &v, &slot.kv, (chunk.position, chunk.batch))?;
         let attention = device.attend(
             [&q, &relative, &sinks, &weights.relative_bias],
-            (&slot.keys, &slot.values),
-            [
-                head_width, heads, kv_heads, rel_width, extent, capacity, window,
-            ],
+            &slot.kv,
+            [head_width, heads, kv_heads, rel_width, extent, window],
             (chunk.position, chunk.batch, slot.sliding),
         )?;
         let attention_end = timing.event(device)?;
@@ -3328,49 +3394,54 @@ mod tests {
     }
 
     #[test]
-    fn context_capacity_grows_to_the_larger_of_double_and_needed() -> Result<()> {
+    fn context_capacity_grows_by_whole_pages_without_doubling() -> Result<()> {
         let limit = 43_008;
-        let initial = ContextCapacity {
-            limit,
-            allocated: INITIAL_KV_TOKENS,
-        };
-        assert_eq!(initial.for_call(0, 1024)?, 8192);
-        assert_eq!(initial.for_call(8191, 1)?, 8192);
-        assert_eq!(initial.for_call(8192, 1)?, 16_384);
-        assert_eq!(initial.for_call(0, 20_000)?, 20_000);
-        let later = ContextCapacity {
-            allocated: 32_768,
-            ..initial
-        };
-        assert_eq!(later.for_call(32_768, 1)?, limit);
-        assert_eq!(later.for_call(1, 1)?, 32_768);
+        let initial = ContextCapacity::new(limit, 1);
+        assert_eq!(initial.max_pages(), 6);
+        assert_eq!(initial.for_call(0, 1024)?, 1);
+        assert_eq!(initial.for_call(KV_PAGE - 1, 1)?, 1);
+        assert_eq!(initial.for_call(KV_PAGE, 1)?, 2);
+        assert_eq!(initial.for_call(0, 20_000)?, 3);
+        let later = ContextCapacity::new(limit, 3);
+        assert_eq!(later.for_call(3 * KV_PAGE, 1)?, 4);
+        assert_eq!(later.for_call(limit - 1, 1)?, 6);
+        assert_eq!(later.for_call(1, 1)?, 3);
         assert!(later.for_call(limit, 1).is_err());
         assert!(later.for_call(usize::MAX, 1).is_err());
+        assert_eq!(ContextCapacity::new(limit, 6).allocated_rows(), limit);
+        let short = ContextCapacity::new(13, 1);
+        assert_eq!(short.max_pages(), 1);
+        assert_eq!(short.allocated_rows(), 13);
+        assert_eq!(short.for_call(12, 1)?, 1);
+        assert!(short.for_call(12, 2).is_err());
         Ok(())
     }
 
     #[test]
-    fn context_capacity_lends_only_unallocated_full_attention_bytes() -> Result<()> {
-        let initial = ContextCapacity {
-            limit: 43_008,
-            allocated: INITIAL_KV_TOKENS,
-        };
-        let mib = 1024 * 1024;
+    fn context_capacity_stops_at_the_limit_and_lends_only_unallocated_rows() -> Result<()> {
         let token_bytes = 32 * 1024;
-        assert_eq!(initial.expert_loan(token_bytes)?, 1088 * mib);
-        let grown = ContextCapacity {
-            allocated: initial.for_call(8192, 1)?,
-            ..initial
-        };
-        assert_eq!(grown.expert_loan(token_bytes)?, (1088 - 256) * mib);
-        assert_eq!(
-            ContextCapacity {
-                allocated: initial.limit,
-                ..initial
+        for (limit, expected_page_rows) in [
+            (4, &[4][..]),
+            (KV_PAGE, &[KV_PAGE][..]),
+            (KV_PAGE + 275, &[KV_PAGE, 275][..]),
+            (3 * KV_PAGE + 1024, &[KV_PAGE, KV_PAGE, KV_PAGE, 1024][..]),
+        ] {
+            assert_eq!(
+                ContextCapacity::new(limit, 1).max_pages(),
+                expected_page_rows.len()
+            );
+            let mut allocated = 0;
+            for (page, &rows) in expected_page_rows.iter().enumerate() {
+                assert_eq!(page_len(limit, KV_PAGE, page), rows);
+                allocated += rows;
+                let context = ContextCapacity::new(limit, page + 1);
+                assert_eq!(context.allocated_rows(), allocated);
+                assert_eq!(
+                    context.expert_loan(token_bytes)?,
+                    (limit - allocated) * token_bytes
+                );
             }
-            .expert_loan(token_bytes)?,
-            0
-        );
+        }
         Ok(())
     }
 
@@ -3380,12 +3451,17 @@ mod tests {
         let path =
             std::env::var_os("BUCLE_TEST_MODEL").context("set BUCLE_TEST_MODEL to the GGUF")?;
         let model = Model::load(path)?;
+        let limit = model.config.window + PREFILL_CHUNK + 1;
+        let page_rows = ATTEND_SPLIT as usize;
         for format in [KvFormat::F32, KvFormat::F16, KvFormat::Q8] {
-            let run = |allocated| -> Result<Vec<u32>> {
-                let limit = model.config.window + PREFILL_CHUNK + 1;
+            let run = |pages| -> Result<Vec<u32>> {
                 let mut state = CudaState::with_context_capacity(
                     &model,
-                    ContextCapacity { limit, allocated },
+                    ContextCapacity {
+                        limit,
+                        page_rows,
+                        pages,
+                    },
                     false,
                     &[0],
                     format,
@@ -3393,7 +3469,7 @@ mod tests {
                 )?;
                 let mut bits = Vec::new();
                 let mut record = |row: Vec<f32>| bits.extend(row.into_iter().map(f32::to_bits));
-                record(state.prefill_last(&[13225, 11])?);
+                record(state.prefill_last(&[13225; ATTEND_SPLIT as usize - 1])?);
                 state.checkpoint()?;
                 assert!(
                     !state
@@ -3406,48 +3482,34 @@ mod tests {
                 );
                 for replay in [false, true] {
                     record(state.prefill_last(&[2375, 198])?);
-                    assert_eq!(
-                        state.context.allocated,
-                        if replay {
-                            allocated.max(16)
-                        } else {
-                            allocated.max(4)
-                        }
-                    );
+                    assert_eq!(state.context.pages, pages.max(if replay { 3 } else { 2 }));
                     record(state.decode(47)?);
-                    assert_eq!(
-                        state.context.allocated,
-                        if replay {
-                            allocated.max(16)
-                        } else {
-                            allocated.max(8)
-                        }
-                    );
-                    // Verify crosses the third growth point before writing any rows.
-                    for row in state.verify(&[0, 198, 47, 11, 198, 47, 11, 198, 47, 11, 198])? {
+                    assert_eq!(state.context.pages, pages.max(if replay { 3 } else { 2 }));
+                    // Verify requests the third page before writing any rows.
+                    for row in state.verify(&[198; ATTEND_SPLIT as usize - 1])? {
                         record(row);
                     }
-                    assert_eq!(state.context.allocated, allocated.max(16));
-                    if allocated == 2 {
+                    assert_eq!(state.context.pages, pages.max(3));
+                    if pages == 1 {
                         assert!(
                             state
-                                .decode(11)
+                                .prefill_last(&[11; VERIFY_TOKENS])
                                 .expect_err("pending verify must block growth")
                                 .to_string()
                                 .contains("unresolved verification")
                         );
                     }
                     state.commit(1)?;
-                    assert_eq!(state.position, 6);
+                    assert_eq!(state.position, page_rows + 3);
                     record(state.decode(11)?);
                     state.rewind()?;
-                    assert_eq!(state.position, 2);
+                    assert_eq!(state.position, page_rows - 1);
                 }
                 Ok(bits)
             };
-            let growing = run(2)?;
+            let growing = run(1)?;
             assert!(
-                growing == run(model.config.window + PREFILL_CHUNK + 1)?,
+                growing == run(page_count(limit, page_rows))?,
                 "{format:?} K/V growth changed logit bits"
             );
             let first_row = model.config.vocab;
@@ -3472,7 +3534,8 @@ mod tests {
                 &model,
                 ContextCapacity {
                     limit: 768,
-                    allocated: 256,
+                    page_rows: 256,
+                    pages: 1,
                 },
                 false,
                 &[512],
@@ -3493,14 +3556,14 @@ mod tests {
             for prompt in [[13225; 256], [2375; 256]] {
                 record(state.prefill_last(&prompt)?);
             }
-            assert_eq!(state.context.allocated, 512);
+            assert_eq!(state.context.pages, 2);
             let (after_prefill, staged_after_prefill) = slots(&state)?;
             assert!(after_prefill < initial);
             assert_eq!(staged_after_prefill, staged);
             for token in [0, 198, 47] {
                 record(state.decode(token)?);
             }
-            assert_eq!(state.context.allocated, 768);
+            assert_eq!(state.context.pages, 3);
             let (after_decode, staged_after_decode) = slots(&state)?;
             assert!(after_decode < after_prefill);
             assert_eq!(staged_after_decode, staged);
@@ -3557,13 +3620,6 @@ mod tests {
                 "{index}: {actual} vs {expected}"
             );
         }
-    }
-
-    fn kv_buffers(device: &Device, format: KvFormat, len: usize) -> Result<(KvBuffer, KvBuffer)> {
-        Ok((
-            KvBuffer::new(device, format, len)?,
-            KvBuffer::new(device, format, len)?,
-        ))
     }
 
     /// `values` through llama.cpp's quantize_row_q8_0 and back: per 32 values, scale =
@@ -4399,15 +4455,22 @@ mod tests {
         };
         // Narrow heads use the block-per-head fallback. The other short chunks
         // use GQA splits.
-        check_attention(&device, (12, 6, 2, 9, 13, 39, 37), 3, 42, false)?;
-        check_attention(&device, (128, 6, 2, 9, 13, 43, 37), 7, 42, false)?;
-        check_attention(&device, (128, 6, 2, 9, 13, 64, 64), 5, 3, false)?;
+        check_attention(&device, (12, 6, 2, 9, 13, 39, 37), 3, 42, KV_PAGE, false)?;
+        check_attention(&device, (128, 6, 2, 9, 13, 43, 37), 7, 42, KV_PAGE, false)?;
+        check_attention(&device, (128, 6, 2, 9, 13, 64, 64), 5, 3, KV_PAGE, false)?;
         // The tiled prefill kernel: two blocks of eight tokens (the second partial) over
         // a wrapped ring, one at the start of the sequence, and a GQA 3:1 window of
         // several key tiles whose distances pass the bias extent.
-        check_attention(&device, (128, 6, 2, 16, 13, 43, 31), 13, 42, false)?;
-        check_attention(&device, (128, 6, 2, 16, 13, 64, 64), 11, 3, false)?;
-        check_attention(&device, (128, 24, 8, 16, 40, 140, 120), 21, 150, false)
+        check_attention(&device, (128, 6, 2, 16, 13, 43, 31), 13, 42, KV_PAGE, false)?;
+        check_attention(&device, (128, 6, 2, 16, 13, 64, 64), 11, 3, KV_PAGE, false)?;
+        check_attention(
+            &device,
+            (128, 24, 8, 16, 40, 140, 120),
+            21,
+            150,
+            KV_PAGE,
+            false,
+        )
     }
 
     #[test]
@@ -4415,20 +4478,23 @@ mod tests {
         let Some(device) = device()? else {
             return Ok(());
         };
-        let boundary = KV_PAGE as usize;
-        let capacity = boundary + 16;
-        let shape = (128, 3, 1, 16, 40, capacity, capacity);
-        check_attention(&device, shape, 1, boundary + 2, false)?;
-        // Verification and tiled prefill both include queries for which page 1 is empty.
-        check_attention(&device, shape, 7, boundary - 3, false)?;
-        check_attention(&device, shape, 13, boundary - 9, false)?;
-        check_attention(
-            &device,
-            (12, 3, 1, 9, 40, capacity, capacity),
-            9,
-            boundary - 3,
-            false,
-        )
+        for (page_rows, boundary) in [(KV_PAGE, KV_PAGE), (32, 3 * 32)] {
+            let capacity = boundary + 16;
+            let shape = (128, 3, 1, 16, 40, capacity, capacity);
+            check_attention(&device, shape, 1, boundary + 2, page_rows, false)?;
+            // Verification and tiled prefill include queries with no keys on the last page.
+            check_attention(&device, shape, 7, boundary - 3, page_rows, false)?;
+            check_attention(&device, shape, 13, boundary - 9, page_rows, false)?;
+            check_attention(
+                &device,
+                (32, 3, 1, 9, 40, capacity, capacity),
+                9,
+                boundary - 3,
+                page_rows,
+                false,
+            )?;
+        }
+        Ok(())
     }
 
     #[test]
@@ -4436,13 +4502,14 @@ mod tests {
         let Some(device) = device()? else {
             return Ok(());
         };
-        let boundary = KV_PAGE as usize;
+        let boundary = KV_PAGE;
         let capacity = boundary + 4;
         check_attention(
             &device,
             (128, 3, 1, 16, 40, capacity, capacity),
             1,
             boundary + 2,
+            KV_PAGE,
             true,
         )
     }
@@ -4460,6 +4527,7 @@ mod tests {
         ),
         batch: usize,
         position: usize,
+        page_rows: usize,
         repeat: bool,
     ) -> Result<()> {
         let width_kv = width * kv_heads;
@@ -4485,45 +4553,43 @@ mod tests {
             kv_count,
             bias_width,
             bias_extent,
-            cap,
             win,
             pos,
-        ] = [
-            width, heads, kv_heads, rel_width, extent, capacity, window, position,
-        ]
-        .map(|x| x as u32);
+        ] = [width, heads, kv_heads, rel_width, extent, window, position].map(|x| x as u32);
         let mut outputs = Vec::new();
         // Q8 blocks need whole multiples of 32 channels per row.
         let q8 = width_kv % KvFormat::Q8_BLOCK == 0;
         let formats = [KvFormat::F32, KvFormat::F16, KvFormat::Q8];
+        let sliding = capacity != window;
+        let page_rows = if sliding { capacity } else { page_rows };
         for format in &formats[..if q8 { 3 } else { 2 }] {
-            let (mut keys_gpu, mut values_gpu) = kv_buffers(device, *format, width_kv * capacity)?;
+            let kv = KvPages::new(
+                device,
+                *format,
+                width_kv,
+                capacity,
+                page_rows,
+                page_count(total.min(capacity), page_rows),
+            )?;
             for &(offset, batch) in chunks.iter().filter(|&&(_, batch)| batch > 0) {
                 let range = offset * width_kv..(offset + batch) * width_kv;
                 let k = stream.clone_htod(&keys[range.clone()])?;
                 let v = stream.clone_htod(&values[range])?;
-                device.append_kv(
-                    &k,
-                    &v,
-                    &mut keys_gpu,
-                    &mut values_gpu,
-                    (width_kv as u32, cap, offset as u32, batch as u32),
-                )?;
+                device.append_kv(&k, &v, &kv, (offset as u32, batch as u32))?;
             }
             let run = || -> Result<Vec<f32>> {
                 let out = device.attend(
                     [&q, &relative_gpu, &sinks_gpu, &table_gpu],
-                    (&keys_gpu, &values_gpu),
+                    &kv,
                     [
                         channel_count,
                         head_count,
                         kv_count,
                         bias_width,
                         bias_extent,
-                        cap,
                         win,
                     ],
-                    (pos, batch as u32, capacity != window),
+                    (pos, batch as u32, sliding),
                 )?;
                 Ok(stream.clone_dtoh(&out)?)
             };
@@ -4674,13 +4740,9 @@ mod tests {
             kv_count,
             bias_width,
             bias_extent,
-            cap,
             win,
             pos,
-        ] = [
-            width, heads, kv_heads, rel_width, extent, capacity, window, position,
-        ]
-        .map(|x| x as u32);
+        ] = [width, heads, kv_heads, rel_width, extent, window, position].map(|x| x as u32);
         let first_block = (position + 1).saturating_sub(window) / split;
         let splits = total.div_ceil(split) - first_block;
         let state_len = batch * heads * splits * (width + 2);
@@ -4701,18 +4763,12 @@ mod tests {
         let mut plain = Vec::new();
         let mut split_out = Vec::new();
         for format in [KvFormat::F32, KvFormat::F16, KvFormat::Q8] {
-            let (mut keys_gpu, mut values_gpu) = kv_buffers(device, format, width_kv * capacity)?;
+            let kv = KvPages::new(device, format, width_kv, capacity, capacity, 1)?;
             for &(offset, batch) in chunks.iter().filter(|&&(_, batch)| batch > 0) {
                 let range = offset * width_kv..(offset + batch) * width_kv;
                 let k = stream.clone_htod(&keys[range.clone()])?;
                 let v = stream.clone_htod(&values[range])?;
-                device.append_kv(
-                    &k,
-                    &v,
-                    &mut keys_gpu,
-                    &mut values_gpu,
-                    (width_kv as u32, cap, offset as u32, batch as u32),
-                )?;
+                device.append_kv(&k, &v, &kv, (offset as u32, batch as u32))?;
             }
             let mut reference = device.buffer::<f32>(state_len)?;
             let mut candidate = device.buffer::<f32>(state_len)?;
@@ -4725,7 +4781,7 @@ mod tests {
                 [attend, attend_f16, attend_q8],
                 block,
                 [&q_gpu, &relative_gpu, &sinks_gpu, &table_gpu],
-                (&keys_gpu, &values_gpu),
+                &kv,
                 [
                     &mut reference,
                     &channel_width,
@@ -4733,7 +4789,6 @@ mod tests {
                     &kv_count,
                     &bias_width,
                     &bias_extent,
-                    &cap,
                     &win,
                     &pos,
                     &split,
@@ -4745,7 +4800,7 @@ mod tests {
                 [attend_split, attend_split_f16, attend_split_q8],
                 split_block,
                 [&q_gpu, &relative_gpu, &sinks_gpu, &table_gpu],
-                (&keys_gpu, &values_gpu),
+                &kv,
                 [
                     &mut candidate,
                     &channel_width,
@@ -4753,7 +4808,6 @@ mod tests {
                     &kv_count,
                     &bias_width,
                     &bias_extent,
-                    &cap,
                     &win,
                     &pos,
                     &split,
