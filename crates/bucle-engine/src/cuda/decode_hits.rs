@@ -1,0 +1,767 @@
+//! A frozen cache view for one decode token, with a mapped host ring for misses.
+
+use std::{
+    ptr::NonNull,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        mpsc::{Receiver, Sender},
+    },
+};
+
+use anyhow::{Context, Result, ensure};
+use cudarc::driver::{
+    CudaEvent, CudaSlice, DevicePtr, DevicePtrMut, DeviceRepr, LaunchConfig, PinnedHostSlice,
+    PushKernelArg, sys,
+};
+
+use crate::{Model, model::Config, tensor::Kind};
+
+use super::{
+    Vector, compute_experts,
+    device::{Device, THREADS, grid, launch},
+    expert_cache::{ExpertCache, Key},
+    experts::ExpertWork,
+    weights::{KIND_MX8_REPACKED, KIND_NV4_REPACKED, KIND_Q8_REPACKED},
+};
+
+/// Layer rows can have different lengths. The layout is fixed at load and shared
+/// by the CPU and all cards; only the slot indices change from token to token.
+pub(super) struct SlotTable {
+    offsets: Vec<usize>,
+    entries: Vec<i32>,
+}
+
+impl SlotTable {
+    fn new(counts: impl IntoIterator<Item = usize>) -> Result<Self> {
+        let mut offsets = vec![0];
+        let mut total = 0usize;
+        for count in counts {
+            total = total.checked_add(count).context("decode slot table size")?;
+            offsets.push(total);
+        }
+        Ok(Self {
+            offsets,
+            entries: vec![-1; total],
+        })
+    }
+
+    pub(super) fn rebuild(
+        &mut self,
+        slots: impl IntoIterator<Item = Result<(Option<Key>, Option<Key>, bool)>>,
+    ) -> Result<()> {
+        self.entries.fill(-1);
+        for (slot, state) in slots.into_iter().enumerate() {
+            let (resident, content, ready) = state?;
+            if let Some(key) = resident.filter(|_| ready && resident == content) {
+                let entry = self.index(key)?;
+                *self.entries.get_mut(entry).context("decode table entry")? = i32::try_from(slot)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn row(&self, layer: usize) -> Result<std::ops::Range<usize>> {
+        let start = *self.offsets.get(layer).context("decode table layer")?;
+        let end = *self
+            .offsets
+            .get(layer + 1)
+            .context("decode table layer end")?;
+        Ok(start..end)
+    }
+
+    fn index(&self, (layer, expert): Key) -> Result<usize> {
+        let row = self.row(layer)?;
+        ensure!(expert < row.len(), "decode table expert outside layer");
+        Ok(row.start + expert)
+    }
+
+    pub(super) fn slot(&self, key: Key) -> Result<Option<usize>> {
+        Ok(usize::try_from(
+            *self
+                .entries
+                .get(self.index(key)?)
+                .context("decode table entry")?,
+        )
+        .ok())
+    }
+}
+
+/// One cacheable, portable pinned allocation, split into a bell, input, chosen
+/// IDs, CPU rows and independent peer output blocks. Raw pointers let us enqueue
+/// DMA without forming exclusive Rust slices over memory another thread uses.
+pub(super) struct VisitRing {
+    _allocation: PinnedHostSlice<u64>,
+    base: NonNull<u64>,
+    mapped: u64,
+    width: usize,
+    top: usize,
+    cpu: usize,
+    /// Word the GPU writes with the visit's sequence once its routes are on the host.
+    signal: usize,
+    peers: CudaSlice<u64>,
+}
+
+// SAFETY: The pointer is stable and owned by the pinned allocation. Only the
+// primary DMA writes the input/IDs; the download event precedes all reads.
+// Only the scoped miss thread writes CPU rows, before its Release bell store;
+// peer DMA writes disjoint blocks, each ordered before merge by a peer event.
+// The ring is not reused or freed until those streams complete.
+unsafe impl Send for VisitRing {}
+unsafe impl Sync for VisitRing {}
+
+impl VisitRing {
+    fn new(
+        device: &Device,
+        width: usize,
+        top: usize,
+        peers: &[usize],
+        devices: usize,
+    ) -> Result<Self> {
+        let cpu = 1 + width.div_ceil(2) + top.div_ceil(2);
+        let rows = width.checked_mul(top).context("decode ring row count")?;
+        let words = rows
+            .div_ceil(2)
+            .checked_mul(peers.len() + 1)
+            .and_then(|words| words.checked_add(cpu + 1))
+            .filter(|&words| words <= isize::MAX as usize / size_of::<u64>())
+            .context("decode ring size")?;
+        let stream = &device.stream;
+        // SAFETY: We initialize the whole allocation before its first use. No
+        // write-combined flag: the CPU reads inputs and writes an atomic bell.
+        let mut allocation = unsafe {
+            stream.context().alloc_pinned_with_flags::<u64>(
+                words,
+                sys::CU_MEMHOSTALLOC_PORTABLE | sys::CU_MEMHOSTALLOC_DEVICEMAP,
+            )?
+        };
+        let base = NonNull::new(allocation.as_mut_ptr()?).context("null decode ring allocation")?;
+        let mut mapped = 0;
+        // SAFETY: Valid pinned allocation, with its CUDA context current. Only
+        // device 0 performs mapped loads; peers use DMA with the host pointer.
+        unsafe {
+            base.as_ptr().write_bytes(0, words);
+            sys::cuMemHostGetDevicePointer_v2(&mut mapped, base.as_ptr().cast(), 0).result()?;
+        }
+        let mut addresses = vec![0u64; devices];
+        for (index, &ordinal) in peers.iter().enumerate() {
+            let offset = cpu + (index + 1) * rows.div_ceil(2);
+            *addresses.get_mut(ordinal).context("decode peer ordinal")? =
+                mapped + (offset * size_of::<u64>()) as u64;
+        }
+        Ok(Self {
+            _allocation: allocation,
+            base,
+            mapped,
+            width,
+            top,
+            cpu,
+            signal: words - 1,
+            peers: stream.clone_htod(&addresses)?,
+        })
+    }
+
+    fn at<T>(&self, word: usize) -> *mut T {
+        self.base.as_ptr().wrapping_add(word).cast()
+    }
+
+    fn chosen(&self) -> *mut u32 {
+        self.at(1 + self.width.div_ceil(2))
+    }
+
+    fn ring(&self, sequence: u64) {
+        // SAFETY: Word zero is aligned, initialized, and shared with no other
+        // CPU accesses except atomic operations on the bell. CUDA polls it
+        // through an aligned volatile 64-bit load.
+        unsafe { AtomicU64::from_ptr(self.base.as_ptr()) }.store(sequence, Ordering::Release);
+    }
+
+    pub(super) fn download(
+        &self,
+        device: &Device,
+        input: &Vector,
+        chosen: &CudaSlice<u32>,
+    ) -> Result<()> {
+        device.stream.context().bind_to_thread()?;
+        // SAFETY: These disjoint ranges belong to the visit's pinned entry,
+        // with exactly one input row and `top` choices. No readers until the
+        // event the caller records after these copies.
+        unsafe {
+            download(device, self.at(1), input, self.width)?;
+            download(device, self.chosen(), chosen, self.top)?;
+        }
+        Ok(())
+    }
+
+    fn peer_input(&self, peer: &mut Peer, ready: &CudaEvent) -> Result<()> {
+        let device = &peer.hits.device;
+        device.stream.wait(ready)?;
+        // SAFETY: The wait precedes DMA reads of the immutable input and IDs;
+        // their ranges remain live through the peer's completion event.
+        unsafe {
+            upload(device, self.at(1), &mut peer.input, self.width)?;
+            upload(device, self.chosen(), &mut peer.chosen, self.top)?;
+        }
+        Ok(())
+    }
+
+    fn peer_output(&self, peer: &DecodeDevice, index: usize) -> Result<CudaEvent> {
+        let rows = self.width * self.top;
+        let offset = self.cpu + (index + 1) * rows.div_ceil(2);
+        peer.device.stream.context().bind_to_thread()?;
+        // SAFETY: Each peer has its own block and the primary only reads it
+        // after waiting on the returned event.
+        unsafe { download(&peer.device, self.at(offset), &peer.values, rows)? };
+        Ok(peer.device.stream.record_event(None)?)
+    }
+
+    fn serve(
+        &self,
+        sequence: u64,
+        work: &mut ExpertWork,
+        compute: impl FnOnce(&mut ExpertWork, &[f32]) -> Result<()>,
+    ) -> Result<()> {
+        // Poll the GPU's signal word instead of an event: a driver call here can
+        // queue behind a main-thread call that waits on a spinning merge, which
+        // waits on this thread's doorbell (two-card decode deadlocked this way).
+        // SAFETY: The word is aligned, initialized and only written by the GPU.
+        let signal = unsafe { AtomicU64::from_ptr(self.at(self.signal)) };
+        while signal.load(Ordering::Acquire) < sequence {
+            std::hint::spin_loop();
+        }
+        // SAFETY: The event covers both writes. No thread or stream rewrites
+        // these fields while the worker and peers read them.
+        let input = unsafe { std::slice::from_raw_parts(self.at(1), self.width) };
+        let chosen = unsafe { std::slice::from_raw_parts(self.chosen(), self.top) };
+        work.group(chosen, self.top);
+        compute(work, input)?;
+        if work.groups.iter().any(|group| group.cache_slot.is_none()) {
+            // SAFETY: The worker is the sole writer. The device does not read
+            // this range until after the worker has released the doorbell.
+            let rows =
+                unsafe { std::slice::from_raw_parts_mut(self.at(self.cpu), self.top * self.width) };
+            work.write_cpu_rows(self.width, rows)?;
+        }
+        Ok(())
+    }
+}
+
+// Caller binds the stream's context, bounds `len` by both allocations and
+// orders any other accesses using events (or the mapped doorbell).
+unsafe fn download<T: DeviceRepr>(
+    device: &Device,
+    host: *mut T,
+    source: &CudaSlice<T>,
+    len: usize,
+) -> Result<()> {
+    let (source, _record) = source.device_ptr(&device.stream);
+    unsafe {
+        sys::cuMemcpyDtoHAsync_v2(
+            host.cast(),
+            source,
+            len * size_of::<T>(),
+            device.stream.cu_stream(),
+        )
+        .result()?;
+    }
+    Ok(())
+}
+
+unsafe fn upload<T: DeviceRepr>(
+    device: &Device,
+    host: *const T,
+    dest: &mut CudaSlice<T>,
+    len: usize,
+) -> Result<()> {
+    let (dest, _record) = dest.device_ptr_mut(&device.stream);
+    unsafe {
+        sys::cuMemcpyHtoDAsync_v2(
+            dest,
+            host.cast(),
+            len * size_of::<T>(),
+            device.stream.cu_stream(),
+        )
+        .result()?;
+    }
+    Ok(())
+}
+
+pub(super) enum Message {
+    Visit(usize),
+    Upload(Vec<(usize, CudaEvent)>),
+}
+
+pub(super) struct Ring {
+    entries: Vec<VisitRing>,
+}
+
+impl Ring {
+    pub(super) fn visit(&self, index: usize) -> Result<&VisitRing> {
+        self.entries.get(index).context("decode ring visit")
+    }
+
+    pub(super) fn serve(
+        &self,
+        messages: Receiver<Message>,
+        served: Sender<usize>,
+        cache: &mut ExpertCache,
+        work: &mut ExpertWork,
+        (model, table): (&Model, &SlotTable),
+        (position, first): (usize, u64),
+    ) -> Result<()> {
+        // On any error (including unwinding), release every possible spinner
+        // before the main thread joins or drains the streams.
+        struct ReleaseOnError<'a>(Option<&'a Ring>);
+        impl Drop for ReleaseOnError<'_> {
+            fn drop(&mut self) {
+                if let Some(ring) = self.0 {
+                    for entry in &ring.entries {
+                        entry.ring(u64::MAX);
+                    }
+                }
+            }
+        }
+        let mut release = ReleaseOnError(Some(self));
+        let mut reserved = cache.decode_reservations();
+        let mut admissions = Vec::new();
+        for (index, visit) in model.schedule.visits().iter().enumerate() {
+            let Message::Visit(sent) = messages.recv().context("decode visit channel")? else {
+                anyhow::bail!("decode uploads arrived before last visit");
+            };
+            ensure!(sent == index, "decode ring visits arrived out of order");
+            let entry = self.visit(index)?;
+            let layer = model
+                .layers
+                .get(visit.layer)
+                .context("decode physical layer")?;
+            entry.serve(first + index as u64, work, |work, input| {
+                cache.plan_decode(
+                    (visit.layer, position, entry.top),
+                    work,
+                    table,
+                    &mut reserved,
+                    &mut admissions,
+                )?;
+                if work.groups.iter().any(|group| group.cache_slot.is_none()) {
+                    compute_experts(model, layer, work, None, Vec::new(), input, None)?;
+                }
+                Ok(())
+            })?;
+            entry.ring(first + index as u64);
+            // The main thread may have stopped early with an error; it reports that.
+            if served.send(index).is_err() {
+                break;
+            }
+        }
+        let Message::Upload(released) = messages.recv().context("decode upload channel")? else {
+            anyhow::bail!("unexpected decode visit after last visit");
+        };
+        cache.upload_decode(model, admissions, released)?;
+        release.0 = None;
+        Ok(())
+    }
+}
+
+struct DecodeLayer {
+    hidden: u32,
+    kinds: Option<(u32, u32)>,
+}
+
+struct DecodeDevice {
+    device: Device,
+    ordinal: u32,
+    has_slots: bool,
+    table: CudaSlice<i32>,
+    slot_words: CudaSlice<u64>,
+    slot_device: CudaSlice<u32>,
+    tasks: CudaSlice<u64>,
+    sources: CudaSlice<u32>,
+    gates: Vector,
+    active: Vector,
+    values: Vector,
+}
+
+impl DecodeDevice {
+    fn new(
+        device: &Device,
+        ordinal: usize,
+        slots: &[(u32, [u64; 2])],
+        table_size: usize,
+        (width, top, hidden): (usize, usize, usize),
+    ) -> Result<Self> {
+        let ordinal = u32::try_from(ordinal)?;
+        ensure!(
+            ordinal != u32::MAX,
+            "decode device ordinal reserved for CPU"
+        );
+        let words: Vec<u64> = slots
+            .iter()
+            .flat_map(|&(target, words)| if target == ordinal { words } else { [0, 0] })
+            .collect();
+        let ordinals: Vec<u32> = slots.iter().map(|&(target, _)| target).collect();
+        Ok(Self {
+            device: device.clone(),
+            ordinal,
+            has_slots: ordinals.contains(&ordinal),
+            table: device.buffer(table_size)?,
+            slot_words: device.stream.clone_htod(&words)?,
+            slot_device: device.stream.clone_htod(&ordinals)?,
+            tasks: device.buffer(4 * top)?,
+            sources: device.buffer(top)?,
+            // SiTU reads even the masked ranks. They stay initialized but their
+            // projections are skipped and merge never reads their values.
+            gates: device.stream.alloc_zeros::<f32>(2 * hidden * top)?,
+            active: device.buffer(hidden * top)?,
+            values: device.stream.alloc_zeros::<f32>(width * top)?,
+        })
+    }
+
+    fn launch(
+        &mut self,
+        (input, chosen): (&Vector, &CudaSlice<u32>),
+        (row, top): (std::ops::Range<usize>, u32),
+        layer: &DecodeLayer,
+        config: &Config,
+    ) -> Result<()> {
+        let device = &self.device;
+        let table = self
+            .table
+            .try_slice(row)
+            .context("device decode slot row")?;
+        let plan = LaunchConfig {
+            grid_dim: (1, 1, 1),
+            block_dim: (top, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        launch!(
+            device,
+            decode_plan,
+            plan,
+            chosen,
+            &table,
+            &self.slot_words,
+            &self.slot_device,
+            &mut self.tasks,
+            &mut self.sources,
+            &top,
+            &self.ordinal
+        );
+        if let Some((gate, down)) = layer.kinds.filter(|_| self.has_slots) {
+            let width = config.width as u32;
+            let hidden = layer.hidden;
+            let split = 2 * top as usize;
+            let gate_tasks = self.tasks.try_slice(..split).context("decode gate tasks")?;
+            let down_tasks = self
+                .tasks
+                .try_slice(split..2 * split)
+                .context("decode down tasks")?;
+            device.experts(
+                gate,
+                &gate_tasks,
+                &input.as_view(),
+                &mut self.gates,
+                (width, 2 * hidden),
+                (1, top),
+                (false, true),
+            )?;
+            launch!(
+                device,
+                expert_situ,
+                grid(hidden.div_ceil(THREADS), top, 0),
+                &self.gates,
+                &mut self.active,
+                &hidden,
+                &config.beta,
+                &config.linear_beta
+            );
+            device.experts(
+                down,
+                &down_tasks,
+                &self.active.as_view(),
+                &mut self.values,
+                (hidden, width),
+                (1, top),
+                (false, false),
+            )?;
+        }
+        Ok(())
+    }
+}
+
+struct Peer {
+    hits: DecodeDevice,
+    input: Vector,
+    chosen: CudaSlice<u32>,
+}
+
+pub(super) struct DecodeGpu {
+    primary: DecodeDevice,
+    peers: Vec<Peer>,
+    layers: Vec<DecodeLayer>,
+}
+
+impl DecodeGpu {
+    fn devices(&self) -> impl Iterator<Item = &DecodeDevice> {
+        std::iter::once(&self.primary).chain(self.peers.iter().map(|peer| &peer.hits))
+    }
+
+    pub(super) fn upload_table(&mut self, table: &SlotTable) -> Result<()> {
+        for gpu in
+            std::iter::once(&mut self.primary).chain(self.peers.iter_mut().map(|p| &mut p.hits))
+        {
+            // Pageable: CUDA stages these host bytes before returning, so the
+            // host can reuse the Vec; stream order makes the snapshot visible.
+            gpu.device
+                .stream
+                .memcpy_htod(&table.entries, &mut gpu.table)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn launch(
+        &mut self,
+        (entry, downloaded): (&VisitRing, &CudaEvent),
+        (input, chosen, scales): (&Vector, &CudaSlice<u32>, &Vector),
+        (table, layer, sequence): (&SlotTable, usize, u64),
+        output: &mut Vector,
+        config: &Config,
+    ) -> Result<()> {
+        let layer_shape = self.layers.get(layer).context("decode layer shape")?;
+        let row = table.row(layer)?;
+        let top = entry.top as u32;
+        let device = &self.primary.device;
+        let signal = entry.mapped + (entry.signal * size_of::<u64>()) as u64;
+        launch!(
+            device,
+            decode_signal,
+            LaunchConfig {
+                grid_dim: (1, 1, 1),
+                block_dim: (1, 1, 1),
+                shared_mem_bytes: 0,
+            },
+            &signal,
+            &sequence
+        );
+        self.primary
+            .launch((input, chosen), (row.clone(), top), layer_shape, config)?;
+        let device = &self.primary.device;
+        for (index, peer) in self.peers.iter_mut().enumerate() {
+            entry.peer_input(peer, downloaded)?;
+            peer.hits.launch(
+                (&peer.input, &peer.chosen),
+                (row.clone(), top),
+                layer_shape,
+                config,
+            )?;
+            let ready = entry.peer_output(&peer.hits, index)?;
+            device.stream.wait(&ready)?;
+        }
+        let width = entry.width as u32;
+        let cpu = entry.mapped + (entry.cpu * size_of::<u64>()) as u64;
+        launch!(
+            device,
+            decode_merge,
+            grid(width.div_ceil(THREADS), 1, 0),
+            &self.primary.sources,
+            scales,
+            &self.primary.values,
+            &entry.peers,
+            &cpu,
+            &entry.mapped,
+            output,
+            &width,
+            &top,
+            &sequence
+        );
+        Ok(())
+    }
+
+    pub(super) fn release_events(&self) -> Result<Vec<(usize, CudaEvent)>> {
+        self.devices()
+            .filter(|gpu| gpu.has_slots)
+            .map(|gpu| Ok((gpu.ordinal as usize, gpu.device.stream.record_event(None)?)))
+            .collect()
+    }
+
+    fn drain(&self) {
+        for gpu in self.devices() {
+            if let Err(error) = gpu.device.stream.synchronize() {
+                eprintln!(
+                    "warning: could not drain CUDA decode device {}: {error}",
+                    gpu.ordinal
+                );
+            }
+        }
+    }
+}
+
+pub(super) struct DecodeHits {
+    // Dropping drains both primary and peer work before these buffers are freed.
+    pub(super) gpu: DecodeGpu,
+    pub(super) ring: Ring,
+    pub(super) table: SlotTable,
+    last: u64,
+    poisoned: bool,
+}
+
+impl DecodeHits {
+    pub(super) fn new<'a>(
+        device: &Device,
+        peer_devices: impl IntoIterator<Item = (&'a Device, usize)>,
+        model: &Model,
+        classes: &[Option<usize>],
+        slots: &[(u32, [u64; 2])],
+        device_count: usize,
+    ) -> Result<Self> {
+        ensure!(
+            i32::try_from(slots.len()).is_ok(),
+            "too many decode cache slots"
+        );
+        let table = SlotTable::new(model.layers.iter().map(|layer| layer.router.rows()))?;
+        let width = model.config.width;
+        let top = model
+            .layers
+            .iter()
+            .map(|layer| layer.experts_used)
+            .max()
+            .context("missing decode layers")?;
+        let hidden = model
+            .layers
+            .iter()
+            .map(|layer| layer.expert_width)
+            .max()
+            .context("missing decode layers")?;
+        ensure!(
+            (1..=1024).contains(&top),
+            "decode plan needs 1 to 1024 route ranks"
+        );
+        u32::try_from(width).context("decode width outside u32")?;
+        let gate_rows = hidden.checked_mul(2).context("decode gate row count")?;
+        u32::try_from(gate_rows).context("decode gate rows outside u32")?;
+        ensure!(
+            width != 0
+                && hidden != 0
+                && width.max(gate_rows) <= isize::MAX as usize / size_of::<f32>() / top,
+            "invalid decode scratch dimensions"
+        );
+        let shape = (width, top, hidden);
+        let primary = DecodeDevice::new(device, 0, slots, table.entries.len(), shape)?;
+        let mut peers = Vec::new();
+        let mut ordinals = Vec::new();
+        for (peer, ordinal) in peer_devices {
+            if slots.iter().any(|&(target, _)| target as usize == ordinal) {
+                peers.push(Peer {
+                    hits: DecodeDevice::new(peer, ordinal, slots, table.entries.len(), shape)?,
+                    input: peer.buffer(width)?,
+                    chosen: peer.buffer(top)?,
+                });
+                ordinals.push(ordinal);
+            }
+        }
+        let kind = |kind| match kind {
+            Kind::Q8 => Ok(KIND_Q8_REPACKED),
+            Kind::Nv4 | Kind::GgmlNv4 => Ok(KIND_NV4_REPACKED),
+            Kind::Mx8 => Ok(KIND_MX8_REPACKED),
+            _ => anyhow::bail!("unsupported decode cache format"),
+        };
+        let layers = model
+            .layers
+            .iter()
+            .zip(classes)
+            .map(|(layer, class)| {
+                Ok(DecodeLayer {
+                    hidden: u32::try_from(layer.expert_width)?,
+                    kinds: class
+                        .map(|_| {
+                            Ok::<_, anyhow::Error>((
+                                kind(layer.gate_up.shape().0)?,
+                                kind(layer.down.shape().0)?,
+                            ))
+                        })
+                        .transpose()?,
+                })
+            })
+            .collect::<Result<_>>()?;
+        let entries = model
+            .schedule
+            .visits()
+            .iter()
+            .map(|visit| {
+                let top = model
+                    .layers
+                    .get(visit.layer)
+                    .context("decode ring layer")?
+                    .experts_used;
+                VisitRing::new(device, width, top, &ordinals, device_count)
+            })
+            .collect::<Result<_>>()?;
+        Ok(Self {
+            gpu: DecodeGpu {
+                primary,
+                peers,
+                layers,
+            },
+            ring: Ring { entries },
+            table,
+            last: 0,
+            poisoned: false,
+        })
+    }
+
+    pub(super) fn ensure_usable(&self) -> Result<()> {
+        ensure!(
+            !self.poisoned,
+            "CUDA state unusable after decode pipeline error"
+        );
+        Ok(())
+    }
+
+    pub(super) fn next_sequence(&mut self) -> Result<u64> {
+        // Reserve MAX for abort. Do not rewind the sequence on reset, rewind
+        // or a fallback token; a ring entry always sees increasing values.
+        let last = self
+            .last
+            .checked_add(self.ring.entries.len() as u64)
+            .filter(|&last| last < u64::MAX)
+            .context("decode doorbell sequence exhausted")?;
+        let first = self.last + 1;
+        self.last = last;
+        Ok(first)
+    }
+
+    pub(super) fn poison(&mut self) {
+        self.poisoned = true;
+        self.gpu.drain();
+    }
+}
+
+impl Drop for DecodeHits {
+    fn drop(&mut self) {
+        self.gpu.drain();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slot_table_requires_current_ready_content() -> Result<()> {
+        let mut table = SlotTable::new([3, 2])?;
+        table.rebuild([
+            Ok((Some((0, 0)), Some((0, 0)), true)),
+            Ok((Some((0, 1)), Some((0, 2)), true)), // stale content
+            Ok((Some((1, 0)), Some((1, 0)), false)), // upload pending
+            Ok((None, Some((1, 1)), true)),         // evicted key
+        ])?;
+        assert_eq!(table.entries, [0, -1, -1, -1, -1]);
+        table.rebuild([
+            Ok((Some((1, 1)), Some((0, 0)), true)), // old hit invalidated
+            Ok((Some((0, 1)), Some((0, 1)), true)),
+            Ok((Some((1, 0)), Some((1, 0)), true)),
+        ])?;
+        assert_eq!(table.entries, [-1, 1, -1, 2, -1]);
+        assert_eq!(table.slot((1, 0))?, Some(2));
+        assert!(table.slot((1, 2)).is_err());
+        Ok(())
+    }
+}

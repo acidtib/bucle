@@ -28,6 +28,8 @@ const VERIFY_TOKENS: usize = 64;
 /// run on the CPU. An 8,451-token prompt on two GTX 1080s prefilled in 96.9 s at 64,
 /// 82.8 s at 256 and 89.8 s at 512; 1,024 ran out of VRAM at a 16k context.
 const PREFILL_CHUNK: usize = 256;
+/// Decode visits the main thread enqueues ahead of the CPU miss thread (`decode_chunk`).
+const DECODE_LEAD: usize = 3;
 const _: () = assert!(PREFILL_CHUNK >= VERIFY_TOKENS);
 const MIX_EPSILON: f32 = 1e-6;
 /// `max_projections` in the kernel.
@@ -74,6 +76,7 @@ struct Sources<'a> {
     partial: Option<&'a Vector>,
 }
 
+mod decode_hits;
 mod device;
 mod dspark;
 mod expert_cache;
@@ -81,6 +84,7 @@ mod experts;
 mod weights;
 mod workers;
 
+use decode_hits::{DecodeHits, Message as DecodeMessage, VisitRing};
 use device::{Device, THREADS, grid, launch};
 pub use expert_cache::PoolDevice;
 use expert_cache::{Admission, CacheStats, ExpertCache, HitBuffers};
@@ -312,7 +316,9 @@ struct ChunkRun {
 struct Handoff {
     /// The MoE input on the device, for cache hits.
     mlp: Vector,
-    downloaded: CudaEvent,
+    downloaded: Arc<CudaEvent>,
+    /// The fast decode path keeps the chosen IDs and scales in VRAM.
+    device_routes: Option<(CudaSlice<u32>, Vector)>,
     events: VisitEvents,
     admissions: Vec<Admission>,
     hits: bool,
@@ -395,6 +401,7 @@ struct VisitEvents {
     hit_end: Option<CudaEvent>,
     upload_begin: Option<CudaEvent>,
     upload_end: Option<CudaEvent>,
+    post_begin: Option<CudaEvent>,
     dense_end: Option<CudaEvent>,
 }
 
@@ -427,7 +434,11 @@ impl Timing {
             let seconds = Self::seconds;
             self.dense += seconds(&visit.dense_begin, &visit.attention_begin)?
                 + seconds(&visit.attention_end, &visit.transfer_begin)?
-                + seconds(&visit.upload_end, &visit.dense_end)?;
+                + if visit.post_begin.is_some() {
+                    seconds(&visit.post_begin, &visit.dense_end)?
+                } else {
+                    seconds(&visit.upload_end, &visit.dense_end)?
+                };
             self.attention += seconds(&visit.attention_begin, &visit.attention_end)?;
             let download = seconds(&visit.transfer_begin, &visit.transfer_end)?;
             let upload = seconds(&visit.upload_begin, &visit.upload_end)?;
@@ -467,6 +478,8 @@ struct Stage {
     /// One set per prefill chunk in flight.
     expert_buffers: [Option<ExpertBuffers>; 2],
     expert_work: ExpertWork,
+    // Drain the decode streams before dropping the cache's slot allocations.
+    decode_hits: Option<DecodeHits>,
     expert_cache: Option<ExpertCache>,
     initial_free: usize,
     lowest_free: usize,
@@ -1409,6 +1422,10 @@ impl<'a> CudaState<'a> {
         let expert_cache = (expert_cache_mib.first().copied().unwrap_or(0) != 0)
             .then(|| ExpertCache::new(&device, model, expert_cache_mib))
             .transpose()?;
+        let decode_hits = expert_cache
+            .as_ref()
+            .map(|cache| cache.decode_hits(&device, model))
+            .transpose()?;
         device.stream.synchronize()?;
         let mut timing = Timing {
             enabled: benchmark,
@@ -1427,6 +1444,7 @@ impl<'a> CudaState<'a> {
                 slots,
                 expert_buffers: [None, None],
                 expert_work: ExpertWork::default(),
+                decode_hits,
                 expert_cache,
                 initial_free,
                 lowest_free,
@@ -1775,6 +1793,9 @@ impl<'a> CudaState<'a> {
         logits: Logits,
         allow_tail_skip: bool,
     ) -> Result<Output> {
+        if let Some(decode) = &self.stage.decode_hits {
+            decode.ensure_usable()?;
+        }
         ensure!(
             ids.len() <= self.capacity - self.position,
             "CUDA request context capacity exceeded"
@@ -1799,7 +1820,23 @@ impl<'a> CudaState<'a> {
         let mut index = 0;
         while let Some(&first) = chunks.get(index) {
             let second = chunks.get(index + 1).filter(|_| self.pending.is_none());
-            let mut runs = vec![self.begin_chunk(first, self.position, trace, rows(index), 0)?];
+            let run = self.begin_chunk(first, self.position, trace, rows(index), 0)?;
+            if first.len() == 1
+                && second.is_none()
+                && allow_tail_skip // Decode (and verify, which sets `pending`).
+                && self.tail_skip.is_none()
+                && self.recorded_routes.is_none()
+                && !trace
+                && self.pending.is_none()
+                && self.stage.decode_hits.is_some()
+            {
+                self.decode_chunk(run, &mut output)?;
+                self.extend_drafter(1)?;
+                self.position += 1;
+                index += 1;
+                continue;
+            }
+            let mut runs = vec![run];
             if let Some(&second) = second {
                 let position = self.position + first.len();
                 runs.push(self.begin_chunk(second, position, trace, rows(index + 1), 1)?);
@@ -1807,7 +1844,7 @@ impl<'a> CudaState<'a> {
             match runs.as_mut_slice() {
                 [run] => {
                     for visit in 0..visits {
-                        self.visit_dense(run, visit)?;
+                        self.visit_dense(run, visit, None)?;
                         self.visit_launch(run, visit, skip)?;
                         self.visit_experts(run, visit, None)?;
                         self.visit_post(run, visit)?;
@@ -1819,7 +1856,7 @@ impl<'a> CudaState<'a> {
                 // a visit's dense phase before `b` starts it and its post phase before
                 // `b`'s, so only the order of independent work changes.
                 [a, b] => {
-                    self.visit_dense(a, 0)?;
+                    self.visit_dense(a, 0, None)?;
                     for visit in 0..visits {
                         self.visit_launch(a, visit, skip)?;
                         self.visit_experts(a, visit, Some((b, visit)))?;
@@ -1843,6 +1880,107 @@ impl<'a> CudaState<'a> {
             }
         }
         Ok(output)
+    }
+
+    fn decode_chunk(&mut self, mut run: ChunkRun, output: &mut Output) -> Result<()> {
+        let model = self.model;
+        let position = run.position;
+        let mut cache = self
+            .stage
+            .expert_cache
+            .take()
+            .context("missing decode cache")?;
+        let mut decode = self
+            .stage
+            .decode_hits
+            .take()
+            .context("missing decode pipeline")?;
+        let mut work = std::mem::take(&mut self.stage.expert_work);
+        let result = (|| {
+            let first = decode.next_sequence()?;
+            cache.snapshot_decode(&mut decode.table)?;
+            decode.gpu.upload_table(&decode.table)?;
+            let (queued, served) = std::thread::scope(|scope| {
+                let (send, receive) = std::sync::mpsc::channel();
+                let (served_send, served) = std::sync::mpsc::channel();
+                let ring = &decode.ring;
+                let table = &decode.table;
+                let serve = scope.spawn(|| {
+                    ring.serve(
+                        receive,
+                        served_send,
+                        &mut cache,
+                        &mut work,
+                        (model, table),
+                        (position, first),
+                    )
+                });
+                let queued = (|| {
+                    // Stay at most `DECODE_LEAD` visits ahead of the miss thread and sleep
+                    // on the channel meanwhile. Enqueuing the whole token at once filled
+                    // the launch queue, and the driver spin-waited on this thread, which
+                    // took a core from the CPU expert pool: one-card decode fell from
+                    // 21.4 to 16.7 tokens/s. Waiting for every doorbell before the
+                    // blocking logits download also keeps this thread out of the driver
+                    // while a merge spins.
+                    let mut done = 0;
+                    let mut wait = |until: usize| -> Result<()> {
+                        while done < until {
+                            served
+                                .recv()
+                                .map_err(|_| anyhow::anyhow!("decode miss thread exited"))?;
+                            done += 1;
+                        }
+                        Ok(())
+                    };
+                    for (index, visit) in model.schedule.visits().iter().enumerate() {
+                        wait(index.saturating_sub(DECODE_LEAD))?;
+                        let entry = ring.visit(index)?;
+                        self.visit_dense(&mut run, index, Some(entry))?;
+                        let handoff = run.handoff.take().context("decode visit without router")?;
+                        let (chosen, scales) =
+                            handoff.device_routes.context("missing decode routes")?;
+                        // Send the already-recorded producer event before the consumer
+                        // can spin. The unbounded channel never waits for the worker.
+                        send.send(DecodeMessage::Visit(index))
+                            .map_err(|_| anyhow::anyhow!("decode miss thread exited"))?;
+                        decode.gpu.launch(
+                            (entry, &handoff.downloaded),
+                            (&handoff.mlp, &chosen, &scales),
+                            (table, visit.layer, first + index as u64),
+                            &mut run.buffers.device_output,
+                            &model.config,
+                        )?;
+                        self.routes += chosen.len();
+                        let mut events = handoff.events;
+                        events.post_begin = self.timing.event(&self.stage.device)?;
+                        self.visit_finish(&mut run, index, events)?;
+                    }
+                    wait(model.schedule.visits().len())?;
+                    send.send(DecodeMessage::Upload(decode.gpu.release_events()?))
+                        .map_err(|_| anyhow::anyhow!("decode miss thread exited"))?;
+                    // Queue and download logits while the worker stages admissions.
+                    self.finish_chunk(run, output)
+                })();
+                // Early enqueue errors must close the channel before joining.
+                drop(send);
+                (queued, serve.join())
+            });
+            let served = served.map_err(|_| anyhow::anyhow!("decode miss thread panicked"))?;
+            match (queued, served) {
+                (Ok(()), result) | (result, Ok(())) => result,
+                (Err(queued), Err(served)) => {
+                    Err(queued.context(format!("decode miss thread: {served:#}")))
+                }
+            }
+        })();
+        if result.is_err() {
+            decode.poison();
+        }
+        self.stage.expert_work = work;
+        self.stage.expert_cache = Some(cache);
+        self.stage.decode_hits = Some(decode);
+        result
     }
 
     /// Embeds one chunk and sets up its residual stream.
@@ -1934,7 +2072,12 @@ impl<'a> CudaState<'a> {
 
     /// One visit up to its experts: the loop reset, the attention path, the MLP mix and
     /// the router, ending with the queued download of the expert inputs and routes.
-    fn visit_dense(&mut self, run: &mut ChunkRun, visit_index: usize) -> Result<()> {
+    fn visit_dense(
+        &mut self,
+        run: &mut ChunkRun,
+        visit_index: usize,
+        ring: Option<&VisitRing>,
+    ) -> Result<()> {
         let model = self.model;
         let config = &model.config;
         let chunk = run.chunk;
@@ -2276,21 +2419,27 @@ impl<'a> CudaState<'a> {
             scale,
         )?;
         let transfer_begin = timing.event(device)?;
-        let buffers = &mut run.buffers;
-        let routes = top * batch;
-        let chosen_rows = buffers
-            .chosen
-            .as_mut_slice()?
-            .get_mut(..routes)
-            .context("expert route buffer")?;
-        device.stream.memcpy_dtoh(&mlp, &mut buffers.input)?;
-        device.stream.memcpy_dtoh(&chosen, chosen_rows)?;
-        let weight_rows = buffers
-            .weights
-            .as_mut_slice()?
-            .get_mut(..routes)
-            .context("expert weight buffer")?;
-        device.stream.memcpy_dtoh(&mixing, weight_rows)?;
+        let device_routes = if let Some(ring) = ring {
+            ring.download(device, &mlp, &chosen)?;
+            Some((chosen, mixing))
+        } else {
+            let buffers = &mut run.buffers;
+            let routes = top * batch;
+            let chosen_rows = buffers
+                .chosen
+                .as_mut_slice()?
+                .get_mut(..routes)
+                .context("expert route buffer")?;
+            device.stream.memcpy_dtoh(&mlp, &mut buffers.input)?;
+            device.stream.memcpy_dtoh(&chosen, chosen_rows)?;
+            let weight_rows = buffers
+                .weights
+                .as_mut_slice()?
+                .get_mut(..routes)
+                .context("expert weight buffer")?;
+            device.stream.memcpy_dtoh(&mixing, weight_rows)?;
+            None
+        };
         // Without event tracking cudarc no longer records the pinned buffers'
         // events, so `as_slice` would not wait for these copies. This also
         // orders the previous visit's uploads from the pinned buffers before
@@ -2299,11 +2448,16 @@ impl<'a> CudaState<'a> {
         // path. A blocking-sync event put the thread to sleep and the driver
         // woke it 100 us or more late per visit; spinning while waiting (the
         // default event) gained about 32% decode speed (#36).
-        let downloaded = device.stream.record_event(None)?;
-        let transfer_end = timing.event(device)?;
+        let downloaded = Arc::new(device.stream.record_event(None)?);
+        let transfer_end = if ring.is_none() {
+            timing.event(device)?
+        } else {
+            None
+        };
         run.handoff = Some(Handoff {
             mlp,
             downloaded,
+            device_routes,
             events: VisitEvents {
                 dense_begin,
                 attention_begin,
@@ -2314,6 +2468,7 @@ impl<'a> CudaState<'a> {
                 hit_end: None,
                 upload_begin: None,
                 upload_end: None,
+                post_begin: None,
                 dense_end: None,
             },
             admissions: Vec::new(),
@@ -2450,7 +2605,7 @@ impl<'a> CudaState<'a> {
                     profile.then_some(&mut phases),
                 )
             });
-            let queued = self.visit_dense(other, other_visit);
+            let queued = self.visit_dense(other, other_visit, None);
             (experts.join(), queued)
         });
         self.stage.expert_work = work;
@@ -2471,7 +2626,6 @@ impl<'a> CudaState<'a> {
             .visits()
             .get(visit_index)
             .context("invalid visit")?;
-        let carry = &mut run.carry;
         let stage = &mut self.stage;
         let device = &stage.device;
         let timing = &mut self.timing;
@@ -2479,14 +2633,6 @@ impl<'a> CudaState<'a> {
             .layers
             .get(visit.layer)
             .context("invalid physical layer")?;
-        let weights = stage
-            .layers
-            .get(visit.layer)
-            .context("missing CUDA weights")?;
-        let slot = stage
-            .slots
-            .get_mut(visit.slot)
-            .context("invalid cache slot")?;
         let top = layer.experts_used;
         let routes = top * chunk.batch as usize;
         let mut handoff = run.handoff.take().context("visit without dense phase")?;
@@ -2564,6 +2710,35 @@ impl<'a> CudaState<'a> {
             .stream
             .memcpy_htod(&buffers.output, &mut buffers.device_output)?;
         handoff.events.upload_end = timing.event(device)?;
+        self.visit_finish(run, visit_index, handoff.events)
+    }
+
+    /// Both expert paths leave their merged row in `device_output`.
+    fn visit_finish(
+        &mut self,
+        run: &mut ChunkRun,
+        visit_index: usize,
+        mut events: VisitEvents,
+    ) -> Result<()> {
+        let config = &self.model.config;
+        let visit = self
+            .model
+            .schedule
+            .visits()
+            .get(visit_index)
+            .context("invalid visit")?;
+        let stage = &mut self.stage;
+        let device = &stage.device;
+        let timing = &mut self.timing;
+        let weights = stage
+            .layers
+            .get(visit.layer)
+            .context("missing CUDA weights")?;
+        let slot = stage
+            .slots
+            .get_mut(visit.slot)
+            .context("invalid cache slot")?;
+        let buffers = &run.buffers;
         let [.., conv_mlp] = &weights.conv;
         let [.., history_mlp] = &mut slot.conv;
         let mlp_out = device.conv(
@@ -2571,19 +2746,19 @@ impl<'a> CudaState<'a> {
             conv_mlp,
             history_mlp,
             None,
-            chunk,
+            run.chunk,
             config.kernel as u32,
         )?;
         if let Some((_, rows)) = &mut self.pending {
             rows.push((visit.slot, 3, device.copy(&buffers.device_output)?));
         }
-        carry.cur = Arc::new(device.pointwise(&carry.cur, &mlp_out, false)?);
-        handoff.events.dense_end = timing.event(device)?;
+        run.carry.cur = Arc::new(device.pointwise(&run.carry.cur, &mlp_out, false)?);
+        events.dense_end = timing.event(device)?;
         if timing.enabled {
-            timing.pending.push(handoff.events);
+            timing.pending.push(events);
         }
         if let Some(trace) = &mut run.trace {
-            let rows = device.stream.clone_dtoh(&*carry.cur)?;
+            let rows = device.stream.clone_dtoh(&*run.carry.cur)?;
             for (dest, row) in trace.iter_mut().zip(rows.chunks_exact(config.width)) {
                 dest.push(row.to_vec());
             }
@@ -2823,6 +2998,53 @@ mod tests {
             return Ok(None);
         }
         Device::new(0).map(Some)
+    }
+
+    #[test]
+    #[ignore = "requires the Inkling 2 Mini GGUF and a CUDA device"]
+    fn cached_decode_is_bit_deterministic() -> Result<()> {
+        let path =
+            std::env::var_os("BUCLE_TEST_MODEL").context("set BUCLE_TEST_MODEL to the GGUF")?;
+        let model = Model::load(path)?;
+        let decode = || -> Result<Vec<u32>> {
+            let mut state = CudaState::with_expert_cache(&model, 16, false, &[512])?;
+            state.prefill_last(&[13225, 11, 2375])?;
+            let prefill_hits = state
+                .stage
+                .expert_cache
+                .as_ref()
+                .context("missing test cache")?
+                .stats
+                .hits;
+            let mut bits = Vec::new();
+            for token in [0, 198, 47] {
+                // Hold snapshot readiness fixed between runs. Real decode may
+                // choose CPU instead while an earlier admission is still pending.
+                state
+                    .stage
+                    .expert_cache
+                    .as_ref()
+                    .context("missing test cache")?
+                    .synchronize_uploads()?;
+                bits.extend(state.decode(token)?.into_iter().map(f32::to_bits));
+            }
+            assert!(
+                state
+                    .stage
+                    .expert_cache
+                    .as_ref()
+                    .context("missing test cache")?
+                    .stats
+                    .hits
+                    > prefill_hits
+            );
+            Ok(bits)
+        };
+        assert!(
+            decode()? == decode()?,
+            "cache-on decode logits differ between runs"
+        );
+        Ok(())
     }
 
     fn samples(seed: u32, count: usize) -> Vec<f32> {

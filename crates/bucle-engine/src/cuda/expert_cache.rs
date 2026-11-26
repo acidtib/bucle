@@ -11,6 +11,7 @@ use crate::{
 
 use super::{
     PREFILL_CHUNK, Vector,
+    decode_hits::{DecodeHits, SlotTable},
     device::{Device, THREADS, grid, launch},
     experts::{ExpertWork, Group},
     weights::{KIND_Q8_REPACKED, Matrix, repack_expert, repackable, repacked_len},
@@ -34,13 +35,14 @@ const PREFILL_ADMISSIONS: usize = 32;
 /// in CPU work (docs/milestone-6-report.md).
 const STAGED_SLOTS: usize = 32;
 const STAGE_MIN_ROUTES: usize = 24;
-type Key = (usize, usize);
+pub(super) type Key = (usize, usize);
 
 struct Resident {
     key: Key,
     last_visit: usize,
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct Admission {
     slot: usize,
     key: Key,
@@ -173,6 +175,18 @@ impl Policy {
         limit: usize,
         skip: Option<usize>,
     ) -> Result<Vec<Admission>> {
+        self.plan_reserved(layer, position, prefill, groups, (limit, &[]), skip)
+    }
+
+    fn plan_reserved(
+        &mut self,
+        layer: usize,
+        position: usize,
+        prefill: bool,
+        groups: &mut [Group],
+        (limit, reserved): (usize, &[bool]),
+        skip: Option<usize>,
+    ) -> Result<Vec<Admission>> {
         self.visit += 1;
         let Some(class) = self.classes.get(layer).copied().flatten() else {
             for group in groups {
@@ -221,7 +235,10 @@ impl Policy {
         let mut admissions: Vec<Admission> = Vec::new();
         for (count, expert) in candidates.into_iter().take(limit) {
             let key = (layer, expert);
-            let taken = |slot: usize| admissions.iter().any(|admission| admission.slot == slot);
+            let taken = |slot: usize| {
+                reserved.get(slot) == Some(&true)
+                    || admissions.iter().any(|admission| admission.slot == slot)
+            };
             // Among empty slots, take one on the device whose load for this layer is
             // lowest: the sum of the ranking counts of the layer's experts resident
             // there, plus this call's admissions. Ties go to the lower ordinal, and
@@ -457,6 +474,7 @@ struct Slot {
     device: usize,
     gate_up: Matrix,
     down: Matrix,
+    content: Option<Key>,
     ready: Option<CudaEvent>,
     released: Option<Arc<CudaEvent>>,
 }
@@ -724,6 +742,7 @@ impl ExpertCache {
                         device: index,
                         gate_up: matrix(gate_bytes)?,
                         down: matrix(down_bytes)?,
+                        content: None,
                         ready: None,
                         released: None,
                     });
@@ -769,6 +788,7 @@ impl ExpertCache {
                     device: 1,
                     gate_up: matrix(largest_gate)?,
                     down: matrix(largest_down)?,
+                    content: None,
                     ready: None,
                     released: None,
                 });
@@ -846,10 +866,147 @@ impl ExpertCache {
                 .layers
                 .get(admission.key.0)
                 .with_context(|| format!("expert cache preload layer {}", admission.key.0))?;
-            cache.copy_expert(model, layer, admission.slot, admission.key.1)?;
+            cache.copy_expert(model, layer, admission.slot, admission.key)?;
             cache.policy.install(admission)?;
         }
         Ok(cache)
+    }
+
+    pub(super) fn decode_hits(&self, device: &Device, model: &Model) -> Result<DecodeHits> {
+        let slots = self
+            .slots
+            .get(..self.policy.resident.len())
+            .context("decode cache slots")?;
+        // Each pointer comes from its owning context and never changes after load.
+        let pointers = slots
+            .iter()
+            .map(|slot| {
+                let target = if slot.device == 0 {
+                    device
+                } else {
+                    &self
+                        .peers
+                        .iter()
+                        .find(|peer| peer.ordinal == slot.device)
+                        .context("decode slot device")?
+                        .device
+                };
+                Ok((
+                    u32::try_from(slot.device)?,
+                    [
+                        slot.gate_up.data.device_ptr(&target.stream).0,
+                        slot.down.data.device_ptr(&target.stream).0,
+                    ],
+                ))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        DecodeHits::new(
+            device,
+            self.peers.iter().map(|peer| (&peer.device, peer.ordinal)),
+            model,
+            &self.policy.classes,
+            &pointers,
+            self.device_count(),
+        )
+    }
+
+    pub(super) fn snapshot_decode(&self, table: &mut SlotTable) -> Result<()> {
+        table.rebuild(self.policy.resident.iter().zip(&self.slots).map(
+            |(resident, slot)| -> Result<_> {
+                let key = resident.as_ref().map(|resident| resident.key);
+                let ready = if key.is_some() && key == slot.content {
+                    match &slot.ready {
+                        Some(ready) => ready.try_is_complete()?,
+                        None => false,
+                    }
+                } else {
+                    false
+                };
+                Ok((key, slot.content, ready))
+            },
+        ))
+    }
+
+    pub(super) fn decode_reservations(&self) -> Vec<bool> {
+        vec![false; self.policy.resident.len()]
+    }
+
+    pub(super) fn plan_decode(
+        &mut self,
+        (layer, position, top): (usize, usize, usize),
+        work: &mut ExpertWork,
+        table: &SlotTable,
+        reserved: &mut [bool],
+        queued: &mut Vec<Admission>,
+    ) -> Result<()> {
+        let admissions = self.policy.plan_reserved(
+            layer,
+            position,
+            false,
+            &mut work.groups,
+            (1, reserved),
+            None,
+        )?;
+        for admission in admissions {
+            *reserved
+                .get_mut(admission.slot)
+                .context("decode admission slot")? = true;
+            self.policy.install(admission)?;
+            queued.push(admission);
+        }
+        // The live policy may already have evicted a token hit or installed a new
+        // admission. Only the frozen device table determines who actually computes.
+        for group in &mut work.groups {
+            group.cache_slot = table.slot((layer, group.expert))?;
+            if let Some(index) = group.cache_slot {
+                let slot = self.slots.get(index).context("decode hit slot")?;
+                group.cache_device = slot.device;
+                self.stats.hits += group.routes.len();
+                *self
+                    .stats
+                    .device_hits
+                    .get_mut(slot.device)
+                    .context("decode hit device")? += group.routes.len();
+            }
+        }
+        self.stats.record_routes(work, top)
+    }
+
+    pub(super) fn upload_decode(
+        &mut self,
+        model: &Model,
+        admissions: Vec<Admission>,
+        released: Vec<(usize, CudaEvent)>,
+    ) -> Result<()> {
+        if admissions.is_empty() {
+            return Ok(());
+        }
+        for (ordinal, event) in released {
+            self.uploaders
+                .get(ordinal)
+                .and_then(Option::as_ref)
+                .context("decode upload device")?
+                .stream
+                .wait(&event)?;
+        }
+        for admission in admissions {
+            let layer = model
+                .layers
+                .get(admission.key.0)
+                .context("decode admission layer")?;
+            let bytes = self.copy_expert(model, layer, admission.slot, admission.key)?;
+            self.stats.uploads += 1;
+            self.stats.upload_bytes += bytes;
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) fn synchronize_uploads(&self) -> Result<()> {
+        for uploader in self.uploaders.iter().flatten() {
+            uploader.stream.synchronize()?;
+        }
+        Ok(())
     }
 
     /// Plans this visit, launches its hits on every device that holds one, and returns
@@ -989,7 +1146,7 @@ impl ExpertCache {
     }
 
     fn upload(&mut self, model: &Model, layer: &Layer, admission: Admission) -> Result<()> {
-        let bytes = self.copy_expert(model, layer, admission.slot, admission.key.1)?;
+        let bytes = self.copy_expert(model, layer, admission.slot, admission.key)?;
         self.stats.uploads += 1;
         self.stats.upload_bytes += bytes;
         self.policy.install(admission)
@@ -1056,7 +1213,7 @@ impl ExpertCache {
             let expert = group.expert;
             let routes = group.routes.len();
             group.cache_slot = Some(slot);
-            self.copy_expert(model, layer, slot, expert)?;
+            self.copy_expert(model, layer, slot, (layer_index, expert))?;
             if let Some(entry) = self.staged_keys.get_mut(position) {
                 *entry = Some(((layer_index, expert), clock));
             }
@@ -1073,8 +1230,9 @@ impl ExpertCache {
         model: &Model,
         layer: &Layer,
         slot_index: usize,
-        expert: usize,
+        key: Key,
     ) -> Result<usize> {
+        let (_, expert) = key;
         let gate_up =
             layer
                 .gate_up
@@ -1153,6 +1311,7 @@ impl ExpertCache {
             .get(..down_len)
             .context("down staging size")?;
         // Cache slots fit their class exactly; staging slots fit the largest format.
+        slot.content = None;
         stream.memcpy_htod(
             gate_source,
             &mut slot
@@ -1172,6 +1331,7 @@ impl ExpertCache {
         slot.ready = Some(stream.record_event(None)?);
         // Spins instead of sleeping for the reason in `CudaState::visit_dense`.
         staging.uploaded = Some(stream.record_event(None)?);
+        slot.content = Some(key);
         slot.gate_up.kind = gate_kind;
         slot.down.kind = down_kind;
         slot.gate_up.width = model.config.width as u32;
@@ -1515,6 +1675,30 @@ mod tests {
         group[0].routes = 0..1;
         assert!(policy.plan(0, 1, false, &mut group, 1, None)?.is_empty());
         assert_eq!(group[0].cache_slot, None);
+        Ok(())
+    }
+
+    #[test]
+    fn pending_decode_admission_reserves_its_slot_for_the_token() -> Result<()> {
+        let mut policy = Policy::new([2], vec![Some(0)], vec![vec![0]], vec![0]);
+        let mut work = ExpertWork::default();
+        work.group(&[0], 1);
+        let admission = policy
+            .plan_reserved(0, 0, false, &mut work.groups, (1, &[false]), None)?
+            .pop()
+            .context("first visit admission")?;
+        policy.install(admission)?;
+        work.group(&[1, 1], 2);
+        assert!(
+            policy
+                .plan_reserved(0, 0, false, &mut work.groups, (1, &[true]), None)?
+                .is_empty()
+        );
+        assert_eq!(policy.lookup.get(&(0, 0)), Some(&0));
+        assert_eq!(
+            policy.plan(0, 1, false, &mut work.groups, 1, None)?.len(),
+            1
+        );
         Ok(())
     }
 
@@ -1875,6 +2059,7 @@ mod tests {
                 device: 0,
                 gate_up: device.matrix(&bytes, gate_gpu)?,
                 down: device.matrix(&bytes, down_gpu)?,
+                content: Some((0, cached)),
                 ready: None,
                 released: None,
             }],

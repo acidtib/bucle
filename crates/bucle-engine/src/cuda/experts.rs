@@ -305,24 +305,12 @@ impl ExpertWork {
         dest: &mut [f32],
     ) -> Result<()> {
         let width = dest.len();
-        let stride = width.next_multiple_of(ROW_BLOCK);
         dest.fill(0.0);
         // Route rank controls the FP32 accumulation order across both devices.
         for (rank, (&source, &scale)) in ranks.iter().zip(scales).enumerate() {
             match source {
                 RouteOutput::Cpu(group, lane) => {
-                    let lanes = self.lanes;
-                    ensure!(lane < lanes, "expert output lane {lane} outside {lanes}");
-                    let start = group * stride * lanes;
-                    let values = self
-                        .cpu_output
-                        .get(start..start + width * lanes)
-                        .context("expert output")?;
-                    // `lanes` values per element, element-major. The checked range
-                    // and lane bound make this read exactly one value per element.
-                    for (dest, value) in
-                        dest.iter_mut().zip(values.iter().skip(lane).step_by(lanes))
-                    {
+                    for (dest, value) in dest.iter_mut().zip(self.cpu_row(width, group, lane)?) {
                         *dest += value * scale;
                     }
                 }
@@ -340,6 +328,39 @@ impl ExpertWork {
                 }
                 // Tail-skip drops the contribution without renormalizing the router scales.
                 RouteOutput::Skipped => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn cpu_row(
+        &self,
+        width: usize,
+        group: usize,
+        lane: usize,
+    ) -> Result<impl Iterator<Item = &f32>> {
+        let lanes = self.lanes;
+        ensure!(lane < lanes, "expert output lane {lane} outside {lanes}");
+        let start = group * width.next_multiple_of(ROW_BLOCK) * lanes;
+        let values = self
+            .cpu_output
+            .get(start..start + width * lanes)
+            .context("expert output")?;
+        // `lanes` values per element, element-major.
+        Ok(values.iter().skip(lane).step_by(lanes))
+    }
+
+    /// Writes unscaled CPU rows at their original route ranks for device merge.
+    pub(super) fn write_cpu_rows(&self, width: usize, output: &mut [f32]) -> Result<()> {
+        ensure!(
+            output.len() == width * self.ranks.len(),
+            "decode CPU output shape"
+        );
+        for (rank, dest) in self.ranks.iter().zip(output.chunks_exact_mut(width)) {
+            if let &RouteOutput::Cpu(group, lane) = rank {
+                for (dest, value) in dest.iter_mut().zip(self.cpu_row(width, group, lane)?) {
+                    *dest = *value;
+                }
             }
         }
         Ok(())
@@ -620,6 +641,49 @@ mod tests {
             assert_eq!(actual.to_bits(), expected.to_bits());
         }
         assert!(padded[batch * width..].iter().all(|value| value.is_nan()));
+        Ok(())
+    }
+
+    #[test]
+    fn decode_cpu_rows_match_merge_bits() -> Result<()> {
+        let width: usize = 37;
+        let lanes = 2;
+        let top = 4;
+        let work = ExpertWork {
+            ranks: vec![
+                RouteOutput::Cpu(1, 1),
+                RouteOutput::Gpu(0),
+                RouteOutput::Cpu(0, 0),
+                RouteOutput::Cpu(1, 0),
+            ],
+            lanes,
+            cpu_output: (0..2 * width.next_multiple_of(ROW_BLOCK) * lanes)
+                .map(|i| (i as f32 - 117.0) / 17.0)
+                .collect(),
+            ..Default::default()
+        };
+        let gpu = vec![7.25; top * width];
+        let mut rows = vec![f32::NAN; top * width];
+        work.write_cpu_rows(width, &mut rows)?;
+        assert!(rows[width..2 * width].iter().all(|value| value.is_nan()));
+        let scales = [0.375, -0.125, 1.333, 0.7];
+        let mut expected = vec![0.0; width];
+        work.merge(width, top, &scales, &[Some(&gpu)], &mut expected)?;
+        let mut actual = vec![0.0f32; width];
+        for (rank, (row, scale)) in rows.chunks_exact(width).zip(scales).enumerate() {
+            let row = if rank == 1 {
+                &gpu[width..2 * width]
+            } else {
+                row
+            };
+            for (dest, value) in actual.iter_mut().zip(row) {
+                *dest += value * scale;
+            }
+        }
+        assert_eq!(
+            actual.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+            expected.iter().map(|x| x.to_bits()).collect::<Vec<_>>()
+        );
         Ok(())
     }
 }

@@ -32,6 +32,7 @@ pub(super) use launch;
 
 macro_rules! kernels {
     ($($name:ident),+ $(,)?) => {
+        #[derive(Clone)]
         pub(super) struct Device {
             pub(super) stream: Arc<CudaStream>,
             $(pub(super) $name: CudaFunction,)+
@@ -128,6 +129,9 @@ kernels!(
     expert_gather,
     expert_situ,
     expert_scatter,
+    decode_plan,
+    decode_merge,
+    decode_signal,
 );
 
 impl Device {

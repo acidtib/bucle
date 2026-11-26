@@ -554,6 +554,77 @@ struct ExpertTask {
     uint count;
 };
 
+constexpr uint decode_cpu = 0xffffffffu;
+
+extern "C" __global__ void decode_plan(
+    const uint *chosen, const int *table, const unsigned long long *slot_words,
+    const uint *slot_device, ExpertTask *tasks, uint *sources, uint top, uint ordinal
+) {
+    const uint rank = threadIdx.x;
+    if (rank >= top) return;
+    const int slot = table[chosen[rank]];
+    const uint source = slot < 0 ? decode_cpu : slot_device[slot];
+    const bool local = source == ordinal;
+    tasks[rank] = {
+        local ? reinterpret_cast<const char *>(slot_words[size_t(slot) * 2]) : nullptr,
+        rank, uint(local)
+    };
+    tasks[top + rank] = {
+        local ? reinterpret_cast<const char *>(slot_words[size_t(slot) * 2 + 1]) : nullptr,
+        rank, uint(local)
+    };
+    sources[rank] = source;
+}
+
+// Publishes a decode visit's sequence to the host after the route download that
+// precedes it in stream order, so the miss thread polls host memory instead of
+// calling into the driver while a merge may be spinning (see decode_hits.rs).
+extern "C" __global__ void decode_signal(volatile unsigned long long *word,
+                                         unsigned long long sequence) {
+    __threadfence_system();
+    *word = sequence;
+    __threadfence_system();
+}
+
+extern "C" __global__ void decode_merge(
+    const uint *sources, const float *scales, const float *local,
+    const unsigned long long *peer_rows, const volatile float *cpu,
+    const volatile unsigned long long *doorbell, float *out,
+    uint width, uint top, unsigned long long sequence
+) {
+    __shared__ bool wait_for_cpu;
+    __shared__ bool failed;
+    if (threadIdx.x == 0) {
+        bool miss = false;
+        for (uint r = 0; r < top; ++r) miss |= sources[r] == decode_cpu;
+        unsigned long long observed = 0;
+        if (miss) {
+            do {
+                observed = *doorbell;
+            } while (observed < sequence);
+        }
+        wait_for_cpu = miss;
+        failed = observed == ~0ull;
+    }
+    __syncthreads();
+    if (wait_for_cpu) __threadfence_system();
+    const uint col = blockIdx.x * blockDim.x + threadIdx.x;
+    if (col >= width) return;
+    float sum = 0.0f;
+    if (!failed) {
+        for (uint r = 0; r < top; ++r) {
+            const uint source = sources[r];
+            const size_t i = size_t(r) * width + col;
+            const float value = source == decode_cpu ? cpu[i] :
+                source == 0 ? local[i] :
+                reinterpret_cast<const volatile float *>(peer_rows[source])[i];
+            // Same rank order and two roundings as ExpertWork::merge_token.
+            sum = __fadd_rn(sum, __fmul_rn(value, scales[r]));
+        }
+    }
+    out[col] = sum;
+}
+
 // All cached experts of a visit in one launch, blockIdx.z selecting the expert. Each
 // expert runs the same projection body as a single-matrix launch (with its rows as
 // `stored`), so outputs are bit-identical; only the launch count changes.
