@@ -81,6 +81,7 @@ mod device;
 mod dspark;
 mod expert_cache;
 mod experts;
+mod host_memory;
 mod weights;
 mod workers;
 

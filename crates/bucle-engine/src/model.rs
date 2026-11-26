@@ -461,6 +461,12 @@ impl Model {
         self.experts.as_deref().unwrap_or(&self.map)
     }
 
+    /// Length of the mapped GGUF, excluding any native expert sidecar.
+    #[cfg(feature = "cuda")]
+    pub(crate) fn gguf_file_bytes(&self) -> u64 {
+        self.map.len() as u64
+    }
+
     /// Use routed experts from a sidecar written by `convert_experts` instead of the
     /// GGUF's Q8_0 experts.
     pub fn attach_experts(&mut self, path: impl AsRef<Path>) -> Result<()> {
@@ -524,6 +530,11 @@ impl Model {
         State::new(self)
     }
 }
+
+// Exercise the mirror planner and Linux memory parsers even without the CUDA backend.
+#[cfg(all(test, not(feature = "cuda")))]
+#[path = "cuda/host_memory.rs"]
+mod host_memory;
 
 #[cfg(test)]
 mod tests {

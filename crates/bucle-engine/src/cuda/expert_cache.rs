@@ -1,4 +1,10 @@
-use std::{collections::HashMap, ops::Range, ptr::NonNull, sync::Arc, time::Instant};
+use std::{
+    collections::HashMap,
+    ops::Range,
+    ptr::NonNull,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use anyhow::{Context, Result, ensure};
 use cudarc::driver::{CudaEvent, CudaSlice, CudaStream, DevicePtr, PinnedHostSlice, PushKernelArg};
@@ -15,6 +21,7 @@ use super::{
     decode_hits::{DecodeHits, SlotTable},
     device::{Device, THREADS, grid, launch},
     experts::{ExpertWork, Group},
+    host_memory::{GIB, HostMemory, plan_mirror},
     weights::{KIND_Q8_REPACKED, Matrix, repack_expert_part, repackable, repacked_len},
 };
 
@@ -633,16 +640,22 @@ impl MirrorBuffer {
 
 struct ExpertMirror {
     layers: Vec<Option<(MirrorLayer, [u32; 2])>>,
-    buffers: Vec<MirrorBuffer>,
+    buffers: Vec<Option<MirrorBuffer>>,
 }
 
+type MirroredExpert<'a> = (&'a [u8], &'a [u8], [u32; 2]);
+
 impl ExpertMirror {
-    fn build(device: &Device, model: &Model, layout: MirrorLayout) -> Result<Option<Self>> {
+    fn build(
+        device: &Device,
+        model: &Model,
+        layout: MirrorLayout,
+    ) -> Result<Option<(Self, Duration)>> {
         let allocations = layout
             .class_bytes
             .iter()
-            .map(|&size| device.pinned(size))
-            .collect::<Result<Vec<PinnedHostSlice<u8>>>>();
+            .map(|&size| (size != 0).then(|| device.pinned(size)).transpose())
+            .collect::<Result<Vec<Option<PinnedHostSlice<u8>>>>>();
         let mut allocations = match allocations {
             Ok(allocations) => allocations,
             Err(error) => {
@@ -662,6 +675,7 @@ impl ExpertMirror {
                     .map(|entry| {
                         let buffer = allocations
                             .get_mut(entry.class)
+                            .and_then(Option::as_mut)
                             .context("expert mirror class")?;
                         let kinds = entry.fill(
                             buffer.as_mut_slice()?,
@@ -676,33 +690,31 @@ impl ExpertMirror {
             .collect::<Result<_>>()?;
         let buffers = allocations
             .into_iter()
-            .map(MirrorBuffer::new)
+            .map(|allocation| allocation.map(MirrorBuffer::new).transpose())
             .collect::<Result<_>>()?;
-        eprintln!(
-            "Pinned expert mirror: {:.1} MiB filled in {:.2} s",
-            layout.total_bytes as f64 / MIB as f64,
-            start.elapsed().as_secs_f64()
-        );
-        Ok(Some(Self { layers, buffers }))
+        Ok(Some((Self { layers, buffers }, start.elapsed())))
     }
 
-    fn expert(&self, (layer, expert): Key) -> Result<(&[u8], &[u8], [u32; 2])> {
-        let &(entry, kinds) = self
-            .layers
-            .get(layer)
-            .and_then(Option::as_ref)
-            .context("expert mirror layer")?;
+    fn has_layer(&self, layer: usize) -> bool {
+        self.layers.get(layer).is_some_and(Option::is_some)
+    }
+
+    fn expert(&self, (layer, expert): Key) -> Result<Option<MirroredExpert<'_>>> {
+        let &Some((entry, kinds)) = self.layers.get(layer).context("expert mirror layer")? else {
+            return Ok(None);
+        };
         let (gate, down) = entry.ranges(expert).context("expert mirror expert")?;
         let bytes = self
             .buffers
             .get(entry.class)
+            .and_then(Option::as_ref)
             .context("expert mirror class")?
             .bytes();
-        Ok((
+        Ok(Some((
             bytes.get(gate).context("expert mirror gate/up range")?,
             bytes.get(down).context("expert mirror down range")?,
             kinds,
-        ))
+        )))
     }
 }
 
@@ -875,17 +887,25 @@ impl ExpertCache {
         let mut formats: Vec<(usize, usize)> = sizes.clone();
         formats.sort_unstable();
         formats.dedup();
+        let layer_bytes = sizes
+            .iter()
+            .zip(&experts_per_layer)
+            .map(|(&(gate, down), &count)| {
+                gate.checked_add(down)
+                    .and_then(|stride| stride.checked_mul(count))
+                    .context("expert cache layer size overflow")
+            })
+            .collect::<Result<Vec<_>>>()?;
         let demand: Vec<usize> = formats
             .iter()
             .map(|format| {
                 sizes
                     .iter()
-                    .zip(&experts_per_layer)
+                    .zip(&layer_bytes)
                     .filter(|(size, _)| *size == format)
-                    .try_fold(0usize, |total, (&(gate, down), &count)| {
-                        gate.checked_add(down)
-                            .and_then(|stride| stride.checked_mul(count))
-                            .and_then(|bytes| total.checked_add(bytes))
+                    .try_fold(0usize, |total, (_, &bytes)| {
+                        total
+                            .checked_add(bytes)
                             .context("expert cache format size overflow")
                     })
             })
@@ -1091,17 +1111,71 @@ impl ExpertCache {
         for peer in &peers {
             peer.device.stream.synchronize()?;
         }
-        let layout = MirrorLayout::new(
+        let memory = HostMemory::read()?;
+        let file_bytes = model.gguf_file_bytes();
+        // Experts resident in a GPU cache are not read through the map.
+        let resident_bytes = slots
+            .iter()
+            .take(slots.len() - staged.len())
+            .map(|slot| (slot.gate_up.data.len() + slot.down.data.len()) as u64)
+            .sum::<u64>();
+        let mut visits = vec![0; model.layers.len()];
+        for visit in model.schedule().visits() {
+            *visits
+                .get_mut(visit.layer)
+                .context("expert mirror visit layer")? += 1;
+        }
+        let plan = plan_mirror(
+            memory,
+            file_bytes.saturating_sub(resident_bytes),
             classes
                 .iter()
-                .copied()
-                .zip(experts_per_layer.iter().copied())
-                .zip(sizes)
-                .map(|((class, count), size)| (class, count, size)),
-            class_slots.len(),
-        )?;
-        let mirror = ExpertMirror::build(device, model, layout)?;
-        if mirror.is_none() {
+                .zip(layer_bytes)
+                .zip(visits)
+                .map(|((class, bytes), visits)| (class.map(|_| bytes as u64), visits)),
+        );
+        let budget_mib = plan.budget / MIB as u64;
+        let (mirror, summary) = if plan.mirrored == 0 {
+            (
+                None,
+                format!("off, no cached layer fits the {budget_mib} MiB pin budget"),
+            )
+        } else {
+            let layout = MirrorLayout::new(
+                classes
+                    .iter()
+                    .zip(experts_per_layer.iter().copied())
+                    .zip(sizes)
+                    .zip(plan.layers)
+                    .map(|(((&class, count), size), selected)| {
+                        (class.filter(|_| selected), count, size)
+                    }),
+                class_slots.len(),
+            )?;
+            let mib = layout.total_bytes as f64 / MIB as f64;
+            match ExpertMirror::build(device, model, layout)? {
+                Some((mirror, elapsed)) => {
+                    let layers = if plan.mirrored == plan.cached {
+                        format!("all {} cached layers", plan.cached)
+                    } else {
+                        format!(
+                            "{} of {} cached layers by visit count, {budget_mib} MiB pin budget",
+                            plan.mirrored, plan.cached
+                        )
+                    };
+                    (
+                        Some(mirror),
+                        format!(
+                            "{mib:.0} MiB, {layers}, filled in {:.2} s",
+                            elapsed.as_secs_f64()
+                        ),
+                    )
+                }
+                None => (None, format!("off, could not pin the planned {mib:.0} MiB")),
+            }
+        };
+        let use_staging = mirror.is_none() || plan.mirrored < plan.cached;
+        if use_staging {
             for (index, uploader) in uploaders.iter_mut().enumerate() {
                 let Some(uploader) = uploader else { continue };
                 let target = if index == 0 {
@@ -1124,6 +1198,17 @@ impl ExpertCache {
                     .collect::<Result<_>>()?;
             }
         }
+        eprintln!(
+            "Pinned expert mirror: {summary} (host RAM {:.1} GiB, {:.1} GiB available, {:.1} GiB of the model file read by the CPU){}",
+            memory.total as f64 / GIB as f64,
+            memory.available as f64 / GIB as f64,
+            file_bytes.saturating_sub(resident_bytes) as f64 / GIB as f64,
+            if use_staging {
+                "; using upload staging buffers"
+            } else {
+                ""
+            }
+        );
         let devices = slots
             .iter()
             .take(slots.len() - staged.len())
@@ -1482,17 +1567,25 @@ impl ExpertCache {
         (layer_index, layer): (usize, &Layer),
         work: &mut ExpertWork,
     ) -> Result<()> {
-        // A layer without a resident slot class has no mirror bytes. The fallback
-        // can still repack its experts into the staging buffers as before.
-        if self.staged.is_empty()
-            || (self.mirror.is_some()
-                && self
-                    .policy
-                    .classes
-                    .get(layer_index)
-                    .is_none_or(Option::is_none))
-        {
+        let Some(&first) = self.staged.first() else {
             return Ok(());
+        };
+        // A layer without mirror bytes can still use the staging slots if this
+        // device has pinned buffers for repacking it.
+        if !self
+            .mirror
+            .as_ref()
+            .is_some_and(|mirror| mirror.has_layer(layer_index))
+        {
+            let device = self.slots.get(first).context("staging slot")?.device;
+            if self
+                .uploaders
+                .get(device)
+                .and_then(Option::as_ref)
+                .is_none_or(|uploader| uploader.staging.is_empty())
+            {
+                return Ok(());
+            }
         }
         self.stage_clock += 1;
         let clock = self.stage_clock;
@@ -1573,9 +1666,12 @@ impl ExpertCache {
             .and_then(Option::as_mut)
             .context("CUDA expert upload device")?;
         let (gate_shape, down_shape) = expert_shapes(model, layer);
+        let mirrored = match &self.mirror {
+            Some(mirror) => mirror.expert(key)?,
+            None => None,
+        };
         let (gate_source, down_source, [gate_kind, down_kind], uploaded) =
-            if let Some(mirror) = &self.mirror {
-                let (gate, down, kinds) = mirror.expert(key)?;
+            if let Some((gate, down, kinds)) = mirrored {
                 (gate, down, kinds, None)
             } else {
                 let staging = uploader
