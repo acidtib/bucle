@@ -79,6 +79,7 @@ mod dspark;
 mod expert_cache;
 mod experts;
 mod weights;
+mod workers;
 
 use device::{Device, THREADS, grid, launch};
 pub use expert_cache::PoolDevice;

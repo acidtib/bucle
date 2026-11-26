@@ -5,7 +5,7 @@ use rayon::prelude::*;
 
 use crate::{forward::situ_value, model::Config, tensor::ExpertRows};
 
-use super::ExpertTiming;
+use super::{ExpertTiming, workers::for_each_chunk};
 
 const ROW_BLOCK: usize = 32;
 /// Decode and other tiny visits merge serially: rayon's dispatch costs more than
@@ -139,10 +139,12 @@ impl ExpertWork {
         }
         self.lanes = lanes;
         self.activated.resize(count * hidden_stride * lanes, 0.0);
-        self.projected_inputs.resize(count * lanes * hidden, 0.0);
         self.cpu_output.resize(count * width_stride * lanes, 0.0);
         if count == 0 {
             return Ok(());
+        }
+        if lanes > 1 {
+            self.projected_inputs.resize(count * lanes * hidden, 0.0);
         }
 
         let projection_begin = Instant::now();
@@ -151,85 +153,105 @@ impl ExpertWork {
         let groups = &self.groups;
         let routes = &self.routes;
         let cpu_groups = &self.cpu_groups;
-        self.activated
-            .par_chunks_exact_mut(ROW_BLOCK * lanes)
-            .enumerate()
-            .try_for_each(|(job, output)| -> Result<()> {
-                if profile {
-                    first_worker.get_or_init(Instant::now);
+        for_each_chunk(&mut self.activated, ROW_BLOCK * lanes, |job, output| {
+            if profile {
+                first_worker.get_or_init(Instant::now);
+            }
+            let row = job * ROW_BLOCK % hidden_stride;
+            let cpu_index = job * ROW_BLOCK / hidden_stride;
+            let group_index = cpu_groups.get(cpu_index).context("gate job")?;
+            let group = groups.get(*group_index).context("gate expert group")?;
+            let ranks = routes
+                .get(group.routes.clone())
+                .context("gate input ranks")?;
+            // Keep decode and small visits on the stack. Wider groups can
+            // spill to the heap, and `dot` still tiles them itself.
+            let mut stack_inputs = [&[][..]; ROW_BLOCK];
+            let mut stack_up = [0.0; ROW_BLOCK];
+            let (mut wide_inputs, mut wide_up);
+            let (input_rows, up_values) = if let (Some(input_rows), Some(up_values)) = (
+                stack_inputs.get_mut(..ranks.len()),
+                stack_up.get_mut(..ranks.len()),
+            ) {
+                (input_rows, up_values)
+            } else {
+                wide_inputs = vec![&[][..]; ranks.len()];
+                wide_up = vec![0.0; ranks.len()];
+                (wide_inputs.as_mut_slice(), wide_up.as_mut_slice())
+            };
+            for (input, &(_, rank)) in input_rows.iter_mut().zip(ranks) {
+                let start = rank / top * width;
+                *input = inputs.get(start..start + width).context("gate input row")?;
+            }
+            let rows = ROW_BLOCK.min(hidden - row);
+            let start = group.expert * 2 * hidden + row;
+            let factor = gate_up.factor(group.expert)?;
+            let gates = gate_up.rows(start..start + rows)?;
+            let ups = gate_up.rows(start + hidden..start + hidden + rows)?;
+            for (output, (gate, up)) in output.chunks_exact_mut(lanes).zip(gates.zip(ups)) {
+                gate_up.dot(gate, input_rows, output, factor);
+                gate_up.dot(up, input_rows, up_values, factor);
+                for (gate, &up) in output.iter_mut().zip(up_values.iter()) {
+                    *gate = situ_value(config, *gate, up);
                 }
-                let row = job * ROW_BLOCK % hidden_stride;
-                let cpu_index = job * ROW_BLOCK / hidden_stride;
-                let group_index = cpu_groups.get(cpu_index).context("gate job")?;
-                let group = groups.get(*group_index).context("gate expert group")?;
-                let ranks = routes
-                    .get(group.routes.clone())
-                    .context("gate input ranks")?;
-                // A prefill chunk can route more tokens to one expert than fit a fixed
-                // array; `dot` tiles them itself.
-                let inputs = ranks
-                    .iter()
-                    .map(|&(_, rank)| {
-                        let start = rank / top * width;
-                        inputs.get(start..start + width).context("gate input row")
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                let inputs = inputs.as_slice();
-                let rows = ROW_BLOCK.min(hidden - row);
-                let start = group.expert * 2 * hidden + row;
-                let factor = gate_up.factor(group.expert)?;
-                let gates = gate_up.rows(start..start + rows)?;
-                let ups = gate_up.rows(start + hidden..start + hidden + rows)?;
-                for (output, (gate, up)) in output.chunks_exact_mut(lanes).zip(gates.zip(ups)) {
-                    let mut up_values = vec![0.0; inputs.len()];
-                    gate_up.dot(gate, inputs, output, factor);
-                    gate_up.dot(up, inputs, &mut up_values, factor);
-                    for (gate, up) in output.iter_mut().zip(up_values).take(inputs.len()) {
-                        *gate = situ_value(config, *gate, up);
-                    }
-                }
-                Ok(())
-            })?;
+            }
+            Ok(())
+        })?;
 
-        self.projected_inputs
-            .par_chunks_exact_mut(lanes * hidden)
-            .zip(self.activated.par_chunks_exact(hidden_stride * lanes))
-            .for_each(|(inputs, output)| {
-                for (lane, inputs) in inputs.chunks_exact_mut(hidden).enumerate() {
-                    for (dest, row) in inputs.iter_mut().zip(output.chunks_exact(lanes)) {
-                        if let Some(&value) = row.get(lane) {
-                            *dest = value;
+        let (projected_inputs, input_stride) = if lanes == 1 {
+            // With one lane the group's activations are already contiguous.
+            (self.activated.as_slice(), hidden_stride)
+        } else {
+            let activated = &self.activated;
+            for_each_chunk(
+                &mut self.projected_inputs,
+                lanes * hidden,
+                |cpu_index, inputs| {
+                    let stride = hidden_stride * lanes;
+                    let start = cpu_index * stride;
+                    let output = activated
+                        .get(start..start + stride)
+                        .context("transpose expert group")?;
+                    for (lane, inputs) in inputs.chunks_exact_mut(hidden).enumerate() {
+                        for (dest, row) in inputs.iter_mut().zip(output.chunks_exact(lanes)) {
+                            if let Some(&value) = row.get(lane) {
+                                *dest = value;
+                            }
                         }
                     }
-                }
-            });
+                    Ok(())
+                },
+            )?;
+            (self.projected_inputs.as_slice(), lanes * hidden)
+        };
 
-        let projected_inputs = &self.projected_inputs;
-        self.cpu_output
-            .par_chunks_exact_mut(ROW_BLOCK * lanes)
-            .enumerate()
-            .try_for_each(|(job, output)| -> Result<()> {
-                let row = job * ROW_BLOCK % width_stride;
-                let cpu_index = job * ROW_BLOCK / width_stride;
-                let group_index = cpu_groups.get(cpu_index).context("down job")?;
-                let group = groups.get(*group_index).context("down expert group")?;
-                let input_begin = cpu_index * lanes * hidden;
-                let inputs = projected_inputs
-                    .get(input_begin..input_begin + group.routes.len() * hidden)
-                    .context("down input rows")?;
-                let inputs: Vec<_> = inputs.chunks_exact(hidden).collect();
-                let inputs = inputs.as_slice();
-                let rows = ROW_BLOCK.min(width - row);
-                let start = group.expert * width + row;
-                let factor = down.factor(group.expert)?;
-                for (output, row) in output
-                    .chunks_exact_mut(lanes)
-                    .zip(down.rows(start..start + rows)?)
-                {
-                    down.dot(row, inputs, output, factor);
-                }
-                Ok(())
-            })?;
+        for_each_chunk(&mut self.cpu_output, ROW_BLOCK * lanes, |job, output| {
+            let row = job * ROW_BLOCK % width_stride;
+            let cpu_index = job * ROW_BLOCK / width_stride;
+            let group_index = cpu_groups.get(cpu_index).context("down job")?;
+            let group = groups.get(*group_index).context("down expert group")?;
+            let input_begin = cpu_index * input_stride;
+            let inputs = projected_inputs
+                .get(input_begin..input_begin + group.routes.len() * hidden)
+                .context("down input rows")?;
+            let wide_inputs;
+            let inputs = if group.routes.len() == 1 {
+                &[inputs][..]
+            } else {
+                wide_inputs = inputs.chunks_exact(hidden).collect::<Vec<_>>();
+                wide_inputs.as_slice()
+            };
+            let rows = ROW_BLOCK.min(width - row);
+            let start = group.expert * width + row;
+            let factor = down.factor(group.expert)?;
+            for (output, row) in output
+                .chunks_exact_mut(lanes)
+                .zip(down.rows(start..start + rows)?)
+            {
+                down.dot(row, inputs, output, factor);
+            }
+            Ok(())
+        })?;
         if let (Some(timing), Some(&first)) = (timing, first_worker.get()) {
             timing.dispatch += first.duration_since(projection_begin).as_secs_f64();
             timing.projection_span += first.elapsed().as_secs_f64();
@@ -427,6 +449,69 @@ mod tests {
         }
         assert!(expected > 0.0);
         assert_eq!(output[0].to_bits(), expected.to_bits());
+        Ok(())
+    }
+
+    #[test]
+    fn wide_projection_matches_single_lane_bit_for_bit() -> Result<()> {
+        use crate::tensor::{Kind, Tensor};
+
+        let (width, hidden, top, tokens) = (35, 37, 2, ROW_BLOCK + 1);
+        let config = Config {
+            width,
+            context: tokens,
+            vocab: 1,
+            block: 1,
+            window: 1,
+            kernel: 1,
+            rel_width: 1,
+            rel_extent: 1,
+            log_floor: 1.0,
+            log_alpha: 0.0,
+            epsilon: 1e-6,
+            qk_clip: 1.0,
+            rel_clip: 1.0,
+            expert_scale: 1.0,
+            beta: 4.0,
+            linear_beta: 25.0,
+            softcap: 0.0,
+        };
+        let gate = Tensor::new(Kind::F32, &[width, 2 * hidden, 3], 0)?;
+        let down = Tensor::new(Kind::F32, &[hidden, width, 3], gate.range().end)?;
+        let bytes: Vec<_> = (0..down.range().end / size_of::<f32>())
+            .flat_map(|i| (((i * 31 % 97) as f32 - 48.0) / 128.0).to_le_bytes())
+            .collect();
+        let weights = ExpertWeights {
+            gate_up: gate.expert_rows(&bytes)?,
+            down: down.expert_rows(&bytes)?,
+            hidden,
+            top,
+        };
+        // One group exceeds the stack scratch, while the two other groups
+        // have fewer routes than the visit's lane count.
+        let choices: Vec<_> = (0..tokens).flat_map(|i| [0, 1 + (i % 2) as u32]).collect();
+        let scales: Vec<_> = (0..tokens).flat_map(|_| [0.75, 0.25]).collect();
+        let inputs: Vec<_> = (0..tokens * width)
+            .map(|i| (i as f32 / 9.0).sin())
+            .collect();
+        let mut work = ExpertWork::default();
+        work.group(&choices, top);
+        work.compute(&config, &weights, &inputs, None)?;
+        let mut wide = vec![0.0; tokens * width];
+        work.merge(width, top, &scales, &[], &mut wide)?;
+
+        // Reuse the same work area to cover switching from wide to single lane.
+        let mut narrow = vec![0.0; width];
+        for (token, input) in inputs.chunks_exact(width).enumerate() {
+            let start = token * top;
+            work.group(&choices[start..start + top], top);
+            work.compute(&config, &weights, input, None)?;
+            work.merge(width, top, &scales[start..start + top], &[], &mut narrow)?;
+            let start = token * width;
+            for (&actual, &expected) in wide[start..start + width].iter().zip(&narrow) {
+                assert_eq!(actual.to_bits(), expected.to_bits(), "token {token}");
+            }
+        }
         Ok(())
     }
 
