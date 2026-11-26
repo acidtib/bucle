@@ -163,6 +163,23 @@ pub(super) fn repack_expert(
     }
 }
 
+/// Both upload paths use the same bytes and factor from the mapped expert tensor.
+pub(super) fn repack_expert_part(
+    tensor: Tensor,
+    map: &[u8],
+    expert: usize,
+    shape: (usize, usize),
+    out: &mut [u8],
+) -> Result<u32> {
+    repack_expert(
+        tensor.shape().0,
+        tensor.expert_bytes(map, expert, shape.1)?,
+        shape,
+        out,
+        tensor.expert_rows(map)?.factor(expert)?,
+    )
+}
+
 /// Rewrite GGUF Q8_0 rows (34-byte blocks: fp16 scale, 32 int8 values) as all int8
 /// values row-major followed by all fp16 scales, so the device kernels can use
 /// aligned 4-byte loads. The output has the same size as the input.

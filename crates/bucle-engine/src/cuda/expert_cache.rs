@@ -1,12 +1,13 @@
-use std::{collections::HashMap, sync::Arc};
+use std::{collections::HashMap, ops::Range, ptr::NonNull, sync::Arc, time::Instant};
 
 use anyhow::{Context, Result, ensure};
 use cudarc::driver::{CudaEvent, CudaSlice, CudaStream, DevicePtr, PinnedHostSlice, PushKernelArg};
+use rayon::prelude::*;
 
 use crate::{
     Model,
     model::{Config, Layer},
-    tensor::Kind,
+    tensor::{Kind, Tensor},
 };
 
 use super::{
@@ -14,7 +15,7 @@ use super::{
     decode_hits::{DecodeHits, SlotTable},
     device::{Device, THREADS, grid, launch},
     experts::{ExpertWork, Group},
-    weights::{KIND_Q8_REPACKED, Matrix, repack_expert, repackable, repacked_len},
+    weights::{KIND_Q8_REPACKED, Matrix, repack_expert_part, repackable, repacked_len},
 };
 
 const MIB: usize = 1024 * 1024;
@@ -27,7 +28,7 @@ const STAGING_BUFFERS: usize = 2;
 /// one: more only churns the cache there (`tools/compare/simulate_cache.py` reproduces
 /// these counts exactly).
 const PREFILL_ADMISSIONS: usize = 32;
-/// Staging slots on device 1 for one visit's missed experts in a prefill chunk.
+/// Staging slots on the only card or on peer device 1 for one visit's prefill misses.
 /// Experts with at least `STAGE_MIN_ROUTES` routes in the chunk run there instead of on
 /// the CPU. Staging every miss would copy 128 GiB on opencode's 8,451-token prompt. On
 /// its first 4,096 tokens, thresholds of 16 to 32 prefilled in 41.6-42.0 s against 44.3 s
@@ -95,7 +96,7 @@ pub(super) struct CacheStats {
     pub missed_by_place: Vec<usize>,
     pub uploads: usize,
     pub upload_bytes: usize,
-    /// Missed experts staged to the peer for one visit, and their routes.
+    /// Missed experts staged for one visit, and their routes.
     pub staged: usize,
     pub staged_routes: usize,
 }
@@ -494,6 +495,222 @@ struct Uploader {
     next_staging: usize,
 }
 
+/// A physical layer's contiguous range in its format class, with a fixed stride
+/// per expert. The table needs one base offset per layer, not one per expert.
+#[derive(Clone, Copy)]
+struct MirrorLayer {
+    class: usize,
+    offset: usize,
+    count: usize,
+    gate: usize,
+    stride: usize,
+}
+
+impl MirrorLayer {
+    fn ranges(self, expert: usize) -> Option<(Range<usize>, Range<usize>)> {
+        if expert >= self.count {
+            return None;
+        }
+        // The full layer range was checked when building the layout.
+        let start = self.offset + expert * self.stride;
+        let down = start + self.gate;
+        Some((start..down, down..start + self.stride))
+    }
+
+    fn fill(
+        self,
+        class_bytes: &mut [u8],
+        map: &[u8],
+        (gate, down): (Tensor, Tensor),
+        (gate_shape, down_shape): ((usize, usize), (usize, usize)),
+    ) -> Result<[u32; 2]> {
+        let bytes = class_bytes
+            .get_mut(self.offset..self.offset + self.count * self.stride)
+            .context("expert mirror layer range")?;
+        let kinds = bytes
+            .par_chunks_exact_mut(self.stride)
+            .enumerate()
+            .map(|(expert, bytes)| {
+                let (gate_bytes, down_bytes) = bytes.split_at_mut(self.gate);
+                Ok([
+                    repack_expert_part(gate, map, expert, gate_shape, gate_bytes)?,
+                    repack_expert_part(down, map, expert, down_shape, down_bytes)?,
+                ])
+            })
+            .collect::<Result<Vec<_>>>()?;
+        // Every expert in a layer has the same pair of formats.
+        kinds
+            .first()
+            .copied()
+            .context("expert mirror layer is empty")
+    }
+}
+
+struct MirrorLayout {
+    layers: Vec<Option<MirrorLayer>>,
+    class_bytes: Vec<usize>,
+    total_bytes: usize,
+}
+
+impl MirrorLayout {
+    fn new(
+        layers: impl IntoIterator<Item = (Option<usize>, usize, (usize, usize))>,
+        classes: usize,
+    ) -> Result<Self> {
+        let mut class_bytes = vec![0usize; classes];
+        let mut table = Vec::new();
+        for (class, count, (gate, down)) in layers {
+            let Some(class) = class else {
+                table.push(None);
+                continue;
+            };
+            let size = class_bytes.get_mut(class).context("expert mirror class")?;
+            let stride = gate
+                .checked_add(down)
+                .context("expert mirror stride overflow")?;
+            let bytes = stride
+                .checked_mul(count)
+                .context("expert mirror layer size overflow")?;
+            ensure!(bytes != 0, "expert mirror layer is empty");
+            let offset = *size;
+            *size = offset
+                .checked_add(bytes)
+                .context("expert mirror class size overflow")?;
+            ensure!(
+                *size < isize::MAX as usize,
+                "expert mirror class exceeds CUDA pinned slice capacity"
+            );
+            table.push(Some(MirrorLayer {
+                class,
+                offset,
+                count,
+                gate,
+                stride,
+            }));
+        }
+        let total_bytes = class_bytes.iter().try_fold(0usize, |total, &size| {
+            total
+                .checked_add(size)
+                .context("expert mirror total size overflow")
+        })?;
+        Ok(Self {
+            layers: table,
+            class_bytes,
+            total_bytes,
+        })
+    }
+}
+
+/// Immutable after fill. Cache the slice pointer so a mirror upload never has to
+/// synchronize cudarc's unused pinned-buffer event to get a slice.
+struct MirrorBuffer {
+    _allocation: PinnedHostSlice<u8>,
+    bytes: NonNull<[u8]>,
+}
+
+// SAFETY: The pointer borrows the stable, owned pinned allocation. The buffer
+// exposes only immutable bytes, all uploads read them, and ExpertCache drains
+// every upload stream before freeing the allocation.
+unsafe impl Send for MirrorBuffer {}
+unsafe impl Sync for MirrorBuffer {}
+
+impl MirrorBuffer {
+    fn new(allocation: PinnedHostSlice<u8>) -> Result<Self> {
+        let bytes = NonNull::from(allocation.as_slice()?);
+        Ok(Self {
+            _allocation: allocation,
+            bytes,
+        })
+    }
+
+    fn bytes(&self) -> &[u8] {
+        // SAFETY: The initialized allocation is live for the duration of this borrow.
+        unsafe { self.bytes.as_ref() }
+    }
+}
+
+struct ExpertMirror {
+    layers: Vec<Option<(MirrorLayer, [u32; 2])>>,
+    buffers: Vec<MirrorBuffer>,
+}
+
+impl ExpertMirror {
+    fn build(device: &Device, model: &Model, layout: MirrorLayout) -> Result<Option<Self>> {
+        let allocations = layout
+            .class_bytes
+            .iter()
+            .map(|&size| device.pinned(size))
+            .collect::<Result<Vec<PinnedHostSlice<u8>>>>();
+        let mut allocations = match allocations {
+            Ok(allocations) => allocations,
+            Err(error) => {
+                eprintln!(
+                    "warning: could not allocate pinned expert mirror: {error}; using upload staging buffers"
+                );
+                return Ok(None);
+            }
+        };
+        let start = Instant::now();
+        let layers = layout
+            .layers
+            .into_iter()
+            .zip(&model.layers)
+            .map(|(entry, layer)| {
+                entry
+                    .map(|entry| {
+                        let buffer = allocations
+                            .get_mut(entry.class)
+                            .context("expert mirror class")?;
+                        let kinds = entry.fill(
+                            buffer.as_mut_slice()?,
+                            model.expert_map(),
+                            (layer.gate_up, layer.down),
+                            expert_shapes(model, layer),
+                        )?;
+                        Ok((entry, kinds))
+                    })
+                    .transpose()
+            })
+            .collect::<Result<_>>()?;
+        let buffers = allocations
+            .into_iter()
+            .map(MirrorBuffer::new)
+            .collect::<Result<_>>()?;
+        eprintln!(
+            "Pinned expert mirror: {:.1} MiB filled in {:.2} s",
+            layout.total_bytes as f64 / MIB as f64,
+            start.elapsed().as_secs_f64()
+        );
+        Ok(Some(Self { layers, buffers }))
+    }
+
+    fn expert(&self, (layer, expert): Key) -> Result<(&[u8], &[u8], [u32; 2])> {
+        let &(entry, kinds) = self
+            .layers
+            .get(layer)
+            .and_then(Option::as_ref)
+            .context("expert mirror layer")?;
+        let (gate, down) = entry.ranges(expert).context("expert mirror expert")?;
+        let bytes = self
+            .buffers
+            .get(entry.class)
+            .context("expert mirror class")?
+            .bytes();
+        Ok((
+            bytes.get(gate).context("expert mirror gate/up range")?,
+            bytes.get(down).context("expert mirror down range")?,
+            kinds,
+        ))
+    }
+}
+
+fn expert_shapes(model: &Model, layer: &Layer) -> ((usize, usize), (usize, usize)) {
+    (
+        (model.config.width, 2 * layer.expert_width),
+        (layer.expert_width, model.config.width),
+    )
+}
+
 /// A peer GPU that holds only expert slots (`docs/milestone-4-report.md`). Each visit's
 /// MoE input rows are already on the host for the CPU misses, so they are copied here
 /// directly; no peer access between the cards is needed.
@@ -581,13 +798,14 @@ pub struct PoolDevice {
 pub(super) struct ExpertCache {
     policy: Policy,
     slots: Vec<Slot>,
-    /// Slot indices on the staging peer outside the policy, for prefill misses.
+    /// Slot indices outside the policy, for prefill misses.
     staged: Vec<usize>,
     /// What each staging slot holds, `(physical layer, expert)`, and when it was last
     /// used. Weights belong to the physical layer, so a later pass over the same layer
     /// reuses a staged expert that is still held without copying it again.
     staged_keys: Vec<Option<(Key, usize)>>,
     stage_clock: usize,
+    mirror: Option<ExpertMirror>,
     /// Uploaders indexed by CUDA device ordinal, one per device with cache slots.
     uploaders: Vec<Option<Uploader>>,
     /// Every GPU above device 0 with a nonzero budget, in ordinal order.
@@ -615,6 +833,7 @@ impl ExpertCache {
         let mut scratch = 0;
         for layer in &model.layers {
             let count = layer.router.rows();
+            ensure!(count != 0, "model layer has no experts");
             experts_per_layer.push(count);
             ensure!(
                 matches!(
@@ -659,11 +878,19 @@ impl ExpertCache {
                     .iter()
                     .zip(&experts_per_layer)
                     .filter(|(size, _)| *size == format)
-                    .map(|(&(gate, down), &count)| (gate + down) * count)
-                    .sum()
+                    .try_fold(0usize, |total, (&(gate, down), &count)| {
+                        gate.checked_add(down)
+                            .and_then(|stride| stride.checked_mul(count))
+                            .and_then(|bytes| total.checked_add(bytes))
+                            .context("expert cache format size overflow")
+                    })
             })
-            .collect();
-        let total_demand: usize = demand.iter().sum();
+            .collect::<Result<_>>()?;
+        let total_demand = demand.iter().try_fold(0usize, |total, &size| {
+            total
+                .checked_add(size)
+                .context("expert cache total size overflow")
+        })?;
         ensure!(total_demand > 0, "model has no expert weights");
 
         let mut peer_devices = Vec::new();
@@ -683,6 +910,26 @@ impl ExpertCache {
         let (largest_gate, largest_down) = formats
             .iter()
             .fold((0, 0), |(gate, down), &(g, d)| (gate.max(g), down.max(d)));
+        let staging_device = if peer_devices.is_empty() {
+            Some(0)
+        } else {
+            peer_devices
+                .iter()
+                .any(|(ordinal, _)| *ordinal == 1)
+                .then_some(1)
+        };
+        let staging_stride = largest_gate
+            .checked_add(largest_down)
+            .context("expert staging slot size overflow")?;
+        // For a small single-card budget, leave room for at least one policy slot.
+        // A format with N experts gets 1/N of total demand for one of its slots.
+        let first_slot_budget = formats
+            .iter()
+            .zip(&demand)
+            .map(|(&(gate, down), &bytes)| total_demand.div_ceil(bytes / (gate + down)))
+            .min()
+            .context("expert cache has no slot classes")?;
+        let mut staging_count = 0;
         for (index, &budget_mib) in budgets_mib.iter().enumerate() {
             if budget_mib == 0 {
                 continue;
@@ -698,10 +945,10 @@ impl ExpertCache {
             let mut budget = budget_mib
                 .checked_mul(MIB)
                 .context("expert cache budget is too large")?;
-            // Staging slots on device 1 are outside the policy but still come out of
-            // that device's budget, as they did when it was the only peer.
-            if index == 1 {
-                budget = budget.saturating_sub(STAGED_SLOTS * (largest_gate + largest_down));
+            if Some(index) == staging_device {
+                let keep = if index == 0 { first_slot_budget } else { 0 };
+                staging_count = STAGED_SLOTS.min(budget.saturating_sub(keep) / staging_stride);
+                budget -= staging_count * staging_stride;
             }
             // Earlier devices already hold some experts, so a later device never gets
             // more slots of a format than the format has experts left.
@@ -710,11 +957,14 @@ impl ExpertCache {
                 let share = (budget as u128 * demand as u128 / total_demand as u128) as usize;
                 counts.push((share / (gate + down)).min(demand / (gate + down) - held.len()));
             }
-            let bytes: usize = counts
+            let mut bytes: usize = counts
                 .iter()
                 .zip(&formats)
                 .map(|(count, (gate, down))| count * (gate + down))
                 .sum();
+            if Some(index) == staging_device {
+                bytes += staging_count * staging_stride;
+            }
             let (free, _) = target.stream.context().mem_get_info()?;
             let reserve = 256 * MIB + scratch;
             ensure!(
@@ -748,31 +998,25 @@ impl ExpertCache {
                     });
                 }
             }
-            let staging = (0..STAGING_BUFFERS)
-                .map(|_| {
-                    Ok(Staging {
-                        gate_up: target.pinned(largest_gate)?,
-                        down: target.pinned(largest_down)?,
-                        uploaded: None,
-                    })
-                })
-                .collect::<Result<_>>()?;
             let uploader = Uploader {
                 stream: target.stream.context().new_stream()?,
-                staging,
+                staging: Vec::new(),
                 next_staging: 0,
             };
             *uploaders.get_mut(index).context("expert cache device")? = Some(uploader);
         }
-        // Staging stays on device 1 when it is a peer, after every cache device's slots
-        // so the policy's slot list remains in device order.
-        if budgets_mib.get(1).copied().unwrap_or(0) != 0 {
-            let target = peer_devices
-                .iter()
-                .find(|(ordinal, _)| *ordinal == 1)
-                .map(|(_, device)| device)
-                .context("missing expert cache peer on CUDA device 1")?;
-            for _ in 0..STAGED_SLOTS {
+        // Only the prefix of policy slots is visible to the decode slot table.
+        if let Some(index) = staging_device {
+            let target = if index == 0 {
+                device
+            } else {
+                peer_devices
+                    .iter()
+                    .find(|(ordinal, _)| *ordinal == index)
+                    .map(|(_, device)| device)
+                    .context("missing expert staging device")?
+            };
+            for _ in 0..staging_count {
                 staged.push(slots.len());
                 let matrix = |bytes| -> Result<Matrix> {
                     Ok(Matrix {
@@ -785,7 +1029,7 @@ impl ExpertCache {
                     })
                 };
                 slots.push(Slot {
-                    device: 1,
+                    device: index,
                     gate_up: matrix(largest_gate)?,
                     down: matrix(largest_down)?,
                     content: None,
@@ -799,7 +1043,9 @@ impl ExpertCache {
         let mut class_of_format = vec![None; formats.len()];
         for (index, slots) in format_slots.into_iter().enumerate() {
             if !slots.is_empty() {
-                class_of_format[index] = Some(class_slots.len());
+                *class_of_format
+                    .get_mut(index)
+                    .context("expert cache format")? = Some(class_slots.len());
                 class_slots.push(slots);
             }
         }
@@ -807,7 +1053,7 @@ impl ExpertCache {
             !class_slots.is_empty(),
             "expert cache budget is too small for one expert of each format"
         );
-        let classes = sizes
+        let classes: Vec<_> = sizes
             .iter()
             .map(|size| {
                 formats
@@ -839,13 +1085,51 @@ impl ExpertCache {
         for peer in &peers {
             peer.device.stream.synchronize()?;
         }
-        let devices = slots.iter().map(|slot| slot.device).collect();
+        let layout = MirrorLayout::new(
+            classes
+                .iter()
+                .copied()
+                .zip(experts_per_layer.iter().copied())
+                .zip(sizes)
+                .map(|((class, count), size)| (class, count, size)),
+            class_slots.len(),
+        )?;
+        let mirror = ExpertMirror::build(device, model, layout)?;
+        if mirror.is_none() {
+            for (index, uploader) in uploaders.iter_mut().enumerate() {
+                let Some(uploader) = uploader else { continue };
+                let target = if index == 0 {
+                    device
+                } else {
+                    &peers
+                        .iter()
+                        .find(|peer| peer.ordinal == index)
+                        .context("missing expert upload device")?
+                        .device
+                };
+                uploader.staging = (0..STAGING_BUFFERS)
+                    .map(|_| {
+                        Ok(Staging {
+                            gate_up: target.pinned(largest_gate)?,
+                            down: target.pinned(largest_down)?,
+                            uploaded: None,
+                        })
+                    })
+                    .collect::<Result<_>>()?;
+            }
+        }
+        let devices = slots
+            .iter()
+            .take(slots.len() - staged.len())
+            .map(|slot| slot.device)
+            .collect();
         let mut cache = Self {
             policy: Policy::new(experts_per_layer, classes, class_slots, devices),
             slots,
             staged_keys: vec![None; staged.len()],
             staged,
             stage_clock: 0,
+            mirror,
             uploaders,
             peers,
             budgets_mib: budgets_mib.to_vec(),
@@ -873,10 +1157,9 @@ impl ExpertCache {
     }
 
     pub(super) fn decode_hits(&self, device: &Device, model: &Model) -> Result<DecodeHits> {
-        let slots = self
-            .slots
-            .get(..self.policy.resident.len())
-            .context("decode cache slots")?;
+        // Staging slots too: after prefill they still hold its hottest misses, and
+        // decode never rewrites them, so the table serves them as extra hits.
+        let slots = &self.slots;
         // Each pointer comes from its owning context and never changes after load.
         let pointers = slots
             .iter()
@@ -911,20 +1194,35 @@ impl ExpertCache {
     }
 
     pub(super) fn snapshot_decode(&self, table: &mut SlotTable) -> Result<()> {
-        table.rebuild(self.policy.resident.iter().zip(&self.slots).map(
-            |(resident, slot)| -> Result<_> {
-                let key = resident.as_ref().map(|resident| resident.key);
-                let ready = if key.is_some() && key == slot.content {
-                    match &slot.ready {
-                        Some(ready) => ready.try_is_complete()?,
-                        None => false,
-                    }
-                } else {
-                    false
-                };
-                Ok((key, slot.content, ready))
-            },
-        ))
+        // Staging slots follow the policy's slots and hold whatever they last
+        // received, so their content is their resident key.
+        let residents = self
+            .policy
+            .resident
+            .iter()
+            .map(|resident| resident.as_ref().map(|resident| resident.key));
+        let staged = self
+            .slots
+            .get(self.policy.resident.len()..)
+            .context("decode staging slots")?
+            .iter()
+            .map(|slot| slot.content);
+        table.rebuild(
+            residents
+                .chain(staged)
+                .zip(&self.slots)
+                .map(|(key, slot)| -> Result<_> {
+                    let ready = if key.is_some() && key == slot.content {
+                        match &slot.ready {
+                            Some(ready) => ready.try_is_complete()?,
+                            None => false,
+                        }
+                    } else {
+                        false
+                    };
+                    Ok((key, slot.content, ready))
+                }),
+        )
     }
 
     pub(super) fn decode_reservations(&self) -> Vec<bool> {
@@ -1114,15 +1412,21 @@ impl ExpertCache {
     }
 
     pub fn pool(&self) -> Vec<PoolDevice> {
+        let policy_slots = self.policy.resident.len();
         (0..self.budgets_mib.len())
             .filter_map(|ordinal| {
-                let slots = self
+                let (slots, staging_slots) = self
                     .slots
                     .iter()
                     .enumerate()
-                    .filter(|(index, slot)| slot.device == ordinal && !self.staged.contains(index))
-                    .count();
-                let staging_slots = if ordinal == 1 { self.staged.len() } else { 0 };
+                    .filter(|(_, slot)| slot.device == ordinal)
+                    .fold((0, 0), |(slots, staged), (index, _)| {
+                        if index < policy_slots {
+                            (slots + 1, staged)
+                        } else {
+                            (slots, staged + 1)
+                        }
+                    });
                 (slots > 0 || staging_slots > 0).then(|| PoolDevice {
                     ordinal,
                     slots,
@@ -1152,7 +1456,7 @@ impl ExpertCache {
         self.policy.install(admission)
     }
 
-    /// Runs this visit's missed experts on the device 1 staging slots instead of the
+    /// Runs this visit's missed experts on the staging slots instead of the
     /// CPU: any already staged for this physical layer, and the most-routed others with
     /// at least `STAGE_MIN_ROUTES` routes, copied into the least recently used slots.
     fn stage(
@@ -1161,7 +1465,16 @@ impl ExpertCache {
         (layer_index, layer): (usize, &Layer),
         work: &mut ExpertWork,
     ) -> Result<()> {
-        if self.staged.is_empty() {
+        // A layer without a resident slot class has no mirror bytes. The fallback
+        // can still repack its experts into the staging buffers as before.
+        if self.staged.is_empty()
+            || (self.mirror.is_some()
+                && self
+                    .policy
+                    .classes
+                    .get(layer_index)
+                    .is_none_or(Option::is_none))
+        {
             return Ok(());
         }
         self.stage_clock += 1;
@@ -1223,8 +1536,8 @@ impl ExpertCache {
         Ok(())
     }
 
-    /// Repacks one expert into pinned staging and copies it into `slot` on that slot's
-    /// upload stream; the slot's `ready` event orders the hits after it. Returns bytes.
+    /// Copies one expert from the pinned mirror (or the fallback staging buffers).
+    /// The slot's `ready` event orders hits after the upload. Returns copied bytes.
     fn copy_expert(
         &mut self,
         model: &Model,
@@ -1232,14 +1545,6 @@ impl ExpertCache {
         slot_index: usize,
         key: Key,
     ) -> Result<usize> {
-        let (_, expert) = key;
-        let gate_up =
-            layer
-                .gate_up
-                .expert_bytes(model.expert_map(), expert, 2 * layer.expert_width)?;
-        let down = layer
-            .down
-            .expert_bytes(model.expert_map(), expert, model.config.width)?;
         let slot = self
             .slots
             .get_mut(slot_index)
@@ -1249,47 +1554,71 @@ impl ExpertCache {
             .get_mut(slot.device)
             .and_then(Option::as_mut)
             .context("CUDA expert upload device")?;
-        let staging = uploader
-            .staging
-            .get_mut(uploader.next_staging)
-            .context("CUDA expert staging slot")?;
-        uploader.next_staging = (uploader.next_staging + 1) % STAGING_BUFFERS;
-        if let Some(uploaded) = &staging.uploaded {
-            uploaded.synchronize()?;
-        }
-        // Repack while copying into pinned staging, so the slot holds the aligned
-        // layout the projection kernels read (see `repack_q8` and friends).
-        let (gate_shape, down_shape) = (
-            (model.config.width, 2 * layer.expert_width),
-            (layer.expert_width, model.config.width),
-        );
-        let gate_len = repacked_len(layer.gate_up.shape().0, gate_up.len(), gate_shape.1);
-        let down_len = repacked_len(layer.down.shape().0, down.len(), down_shape.1);
-        let gate_kind = repack_expert(
-            layer.gate_up.shape().0,
-            gate_up,
-            gate_shape,
-            staging
-                .gate_up
-                .as_mut_slice()?
-                .get_mut(..gate_len)
-                .context("gate/up staging size")?,
-            layer
-                .gate_up
-                .expert_rows(model.expert_map())?
-                .factor(expert)?,
-        )?;
-        let down_kind = repack_expert(
-            layer.down.shape().0,
-            down,
-            down_shape,
-            staging
-                .down
-                .as_mut_slice()?
-                .get_mut(..down_len)
-                .context("down staging size")?,
-            layer.down.expert_rows(model.expert_map())?.factor(expert)?,
-        )?;
+        let (gate_shape, down_shape) = expert_shapes(model, layer);
+        let (gate_source, down_source, [gate_kind, down_kind], uploaded) =
+            if let Some(mirror) = &self.mirror {
+                let (gate, down, kinds) = mirror.expert(key)?;
+                (gate, down, kinds, None)
+            } else {
+                let staging = uploader
+                    .staging
+                    .get_mut(uploader.next_staging)
+                    .context("CUDA expert staging buffer")?;
+                uploader.next_staging = (uploader.next_staging + 1) % STAGING_BUFFERS;
+                if let Some(uploaded) = &staging.uploaded {
+                    uploaded.synchronize()?;
+                }
+                // These buffers fit the largest format. Fill and copy just the
+                // current expert's bytes while retaining the pinned allocation.
+                let map = model.expert_map();
+                let count = layer.router.rows();
+                let gate_len = repacked_len(
+                    layer.gate_up.shape().0,
+                    layer.gate_up.range().len() / count,
+                    gate_shape.1,
+                );
+                let down_len = repacked_len(
+                    layer.down.shape().0,
+                    layer.down.range().len() / count,
+                    down_shape.1,
+                );
+                let gate_kind = repack_expert_part(
+                    layer.gate_up,
+                    map,
+                    key.1,
+                    gate_shape,
+                    staging
+                        .gate_up
+                        .as_mut_slice()?
+                        .get_mut(..gate_len)
+                        .context("gate/up staging size")?,
+                )?;
+                let down_kind = repack_expert_part(
+                    layer.down,
+                    map,
+                    key.1,
+                    down_shape,
+                    staging
+                        .down
+                        .as_mut_slice()?
+                        .get_mut(..down_len)
+                        .context("down staging size")?,
+                )?;
+                (
+                    staging
+                        .gate_up
+                        .as_slice()?
+                        .get(..gate_len)
+                        .context("gate/up staging size")?,
+                    staging
+                        .down
+                        .as_slice()?
+                        .get(..down_len)
+                        .context("down staging size")?,
+                    [gate_kind, down_kind],
+                    Some(&mut staging.uploaded),
+                )
+            };
 
         // Wait for hits still reading the evicted expert, upload, then mark the slot
         // ready for the compute stream. Unrelated projections proceed meanwhile.
@@ -1297,19 +1626,8 @@ impl ExpertCache {
         if let Some(released) = &slot.released {
             stream.wait(released)?;
         }
-        // Staging is sized for the largest format, so copy only this expert's bytes.
-        // The slices still point into pinned memory, so the copies stay asynchronous;
-        // `staging.uploaded` orders the next rewrite after them.
-        let gate_source = staging
-            .gate_up
-            .as_slice()?
-            .get(..gate_len)
-            .context("gate/up staging size")?;
-        let down_source = staging
-            .down
-            .as_slice()?
-            .get(..down_len)
-            .context("down staging size")?;
+        // The source slices point into pinned memory, so the copies stay asynchronous.
+        let (gate_len, down_len) = (gate_source.len(), down_source.len());
         // Cache slots fit their class exactly; staging slots fit the largest format.
         slot.content = None;
         stream.memcpy_htod(
@@ -1329,15 +1647,17 @@ impl ExpertCache {
                 .context("expert larger than its slot")?,
         )?;
         slot.ready = Some(stream.record_event(None)?);
-        // Spins instead of sleeping for the reason in `CudaState::visit_dense`.
-        staging.uploaded = Some(stream.record_event(None)?);
+        if let Some(uploaded) = uploaded {
+            // Spins instead of sleeping for the reason in `CudaState::visit_dense`.
+            *uploaded = Some(stream.record_event(None)?);
+        }
         slot.content = Some(key);
         slot.gate_up.kind = gate_kind;
         slot.down.kind = down_kind;
-        slot.gate_up.width = model.config.width as u32;
-        slot.gate_up.rows = (2 * layer.expert_width) as u32;
-        slot.down.width = layer.expert_width as u32;
-        slot.down.rows = model.config.width as u32;
+        slot.gate_up.width = gate_shape.0 as u32;
+        slot.gate_up.rows = gate_shape.1 as u32;
+        slot.down.width = down_shape.0 as u32;
+        slot.down.rows = down_shape.1 as u32;
         Ok(gate_len + down_len)
     }
 }
@@ -1562,8 +1882,8 @@ fn launch_device_hits(
 
 impl Drop for ExpertCache {
     fn drop(&mut self) {
-        // Slots are untracked, so let in-flight uploads and hits finish before freeing
-        // them.
+        // Slots and pinned upload sources are untracked. Drain uploads before
+        // freeing them, and let peer hits finish before freeing their slots.
         for uploader in self.uploaders.iter().flatten() {
             if let Err(error) = uploader.stream.synchronize() {
                 eprintln!("warning: could not synchronize an expert cache stream: {error}");
@@ -1612,9 +1932,90 @@ impl HitBuffers {
 
 #[cfg(test)]
 mod tests {
-    use std::ops::Range;
+    use super::super::weights::repack_expert;
 
     use super::*;
+
+    #[test]
+    fn mirror_offsets_are_per_class_and_skip_uncached_layers() -> Result<()> {
+        let layout = MirrorLayout::new(
+            [
+                (Some(0), 2, (8, 4)),
+                (Some(1), 3, (16, 8)),
+                (None, 5, (32, 16)),
+                (Some(0), 1, (8, 4)),
+                (Some(1), 2, (16, 8)),
+            ],
+            2,
+        )?;
+        let ranges =
+            |layer: usize, expert| layout.layers[layer].and_then(|entry| entry.ranges(expert));
+        assert_eq!(layout.class_bytes, [36, 120]);
+        assert_eq!(layout.total_bytes, 156);
+        assert_eq!(ranges(0, 0), Some((0..8, 8..12)));
+        assert_eq!(ranges(0, 1), Some((12..20, 20..24)));
+        assert_eq!(ranges(0, 2), None);
+        assert_eq!(ranges(1, 2), Some((48..64, 64..72)));
+        assert_eq!(ranges(2, 0), None);
+        assert_eq!(ranges(3, 0), Some((24..32, 32..36)));
+        assert_eq!(ranges(4, 1), Some((96..112, 112..120)));
+        Ok(())
+    }
+
+    #[test]
+    fn mirror_rejects_total_size_overflow() {
+        let part = isize::MAX as usize / 2;
+        let error = MirrorLayout::new((0..3).map(|class| (Some(class), 1, (part, part))), 3)
+            .err()
+            .expect("three classes exceed usize");
+        assert_eq!(error.to_string(), "expert mirror total size overflow");
+    }
+
+    #[test]
+    fn mirror_bytes_match_staging_repack() -> Result<()> {
+        let gate_shape = (128, 4);
+        let down_shape = (128, 2);
+        let count = 2;
+        let gate = Tensor::new(Kind::Q8, &[gate_shape.0, gate_shape.1, count], 0)?;
+        let down = Tensor::new(
+            Kind::GgmlNv4,
+            &[down_shape.0, down_shape.1, count],
+            gate.range().end,
+        )?;
+        let factors = Tensor::new(Kind::F32, &[count], down.range().end)?;
+        let down = down.with_factors(factors, count)?;
+        let mut map: Vec<u8> = (0..down.range().end).map(|i| (i % 251) as u8).collect();
+        map.extend(0.75f32.to_le_bytes());
+        map.extend(1.25f32.to_le_bytes());
+        let gate_len = gate.range().len() / count;
+        let down_len = repacked_len(Kind::GgmlNv4, down.range().len() / count, down_shape.1);
+        let layout = MirrorLayout::new([(Some(0), count, (gate_len, down_len))], 1)?;
+        let layer = layout.layers[0].context("mirror test layer")?;
+        let mut bytes = vec![0; layout.total_bytes];
+        let kinds = layer.fill(&mut bytes, &map, (gate, down), (gate_shape, down_shape))?;
+        let expert = 1;
+        let (gate_range, down_range) = layer.ranges(expert).context("mirror test expert")?;
+        let mut staged_gate = vec![0; gate_len];
+        let mut staged_down = vec![0; down_len];
+        let gate_kind = repack_expert(
+            Kind::Q8,
+            gate.expert_bytes(&map, expert, gate_shape.1)?,
+            gate_shape,
+            &mut staged_gate,
+            1.0,
+        )?;
+        let down_kind = repack_expert(
+            Kind::GgmlNv4,
+            down.expert_bytes(&map, expert, down_shape.1)?,
+            down_shape,
+            &mut staged_down,
+            1.25,
+        )?;
+        assert_eq!(kinds, [gate_kind, down_kind]);
+        assert_eq!(bytes[gate_range], staged_gate);
+        assert_eq!(bytes[down_range], staged_down);
+        Ok(())
+    }
 
     #[test]
     fn tail_skip_filters_admissions_but_keeps_route_counts() -> Result<()> {
@@ -2068,6 +2469,7 @@ mod tests {
             stage_clock: 0,
             uploaders: Vec::new(),
             peers: Vec::new(),
+            mirror: None,
             budgets_mib: vec![1],
             stats: CacheStats::default(),
         };
