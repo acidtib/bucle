@@ -46,26 +46,39 @@ pub(crate) struct Config {
 
 /// The stored format of the K/V cache. Every format computes attention in FP32: F16
 /// rounds each stored element, Q8 stores llama.cpp's Q8_0 (int8 codes and one FP16 scale
-/// per 32 consecutive elements of a row) and dequantizes each load.
+/// per 32 consecutive elements of a row), and Q4 stores rotated 4-bit codes with
+/// one FP16 scale per 32 elements. Both quantized formats dequantize each load.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KvFormat {
     F32,
     F16,
     Q8,
+    Q4,
 }
 
 impl KvFormat {
     /// Elements one Q8 scale covers.
     pub const Q8_BLOCK: usize = 32;
+    pub const Q4_BLOCK: usize = 32;
 
-    /// Bytes of one stored K or V row of `width` elements. Q8 needs `width` to be a
-    /// multiple of [`Self::Q8_BLOCK`]; the CUDA state checks that when it allocates.
+    /// Bytes of one stored K or V row of `width` elements. Quantized rows must
+    /// contain whole blocks.
     pub fn row_bytes(self, width: usize) -> usize {
         match self {
             Self::F32 => width * std::mem::size_of::<f32>(),
             Self::F16 => width * std::mem::size_of::<half::f16>(),
             Self::Q8 => width + width / Self::Q8_BLOCK * std::mem::size_of::<half::f16>(),
+            Self::Q4 => width / 2 + width / Self::Q4_BLOCK * std::mem::size_of::<half::f16>(),
         }
+    }
+
+    pub(crate) fn validate_head_width(self, width: usize) -> Result<()> {
+        ensure!(
+            self != Self::Q4 || (width.is_power_of_two() && width.is_multiple_of(Self::Q4_BLOCK)),
+            "--kv-format q4_0 needs a power-of-two full-attention head width that is a multiple of {}, got {width}",
+            Self::Q4_BLOCK
+        );
+        Ok(())
     }
 }
 
@@ -511,6 +524,9 @@ impl Model {
             .iter()
             .map(|&layer| {
                 let layer = self.layers.get(layer).context("invalid slot layer")?;
+                if !layer.sliding {
+                    format.validate_head_width(layer.head_width)?;
+                }
                 Ok((layer.sliding, layer.kv_width()))
             })
             .collect::<Result<Vec<_>>>()?;
@@ -567,11 +583,28 @@ mod tests {
             .collect::<Vec<_>>();
         let f32_bytes = kv_bytes_per_token(slots.iter().copied(), KvFormat::F32)?;
         let f16_bytes = kv_bytes_per_token(slots.iter().copied(), KvFormat::F16)?;
-        let q8_bytes = kv_bytes_per_token(slots, KvFormat::Q8)?;
+        let q8_bytes = kv_bytes_per_token(slots.iter().copied(), KvFormat::Q8)?;
+        let q4_bytes = kv_bytes_per_token(slots, KvFormat::Q4)?;
         assert_eq!(f32_bytes, (8 * 1024 + 512) * 2 * 4);
         assert_eq!(f16_bytes, f32_bytes / 2);
         // One byte per element plus a two-byte scale per 32: 34/128 of F32.
         assert_eq!(q8_bytes, f32_bytes * 34 / 128);
+        assert_eq!(q4_bytes, (8 * 1024 + 512) * 2 / 32 * 18);
         Ok(())
+    }
+
+    #[test]
+    fn q4_rows_and_head_widths() {
+        assert_eq!(KvFormat::Q4.row_bytes(32), 18);
+        assert_eq!(KvFormat::Q4.row_bytes(1024), 576);
+        assert_eq!(
+            8 * 2 * KvFormat::Q4.row_bytes(1024) * 262_144,
+            2304 * 1024 * 1024usize
+        );
+        assert!(KvFormat::Q4.validate_head_width(128).is_ok());
+        for width in [0, 16, 96] {
+            let error = KvFormat::Q4.validate_head_width(width).unwrap_err();
+            assert!(error.to_string().contains("--kv-format q4_0"));
+        }
     }
 }

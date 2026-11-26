@@ -18,6 +18,8 @@ pub enum KvFormatArg {
     F16,
     #[value(name = "q8_0")]
     Q8,
+    #[value(name = "q4_0")]
+    Q4,
 }
 
 impl From<KvFormatArg> for KvFormat {
@@ -26,6 +28,7 @@ impl From<KvFormatArg> for KvFormat {
             KvFormatArg::F32 => Self::F32,
             KvFormatArg::F16 => Self::F16,
             KvFormatArg::Q8 => Self::Q8,
+            KvFormatArg::Q4 => Self::Q4,
         }
     }
 }
@@ -49,8 +52,8 @@ pub(crate) struct ModelArgs {
     #[arg(long)]
     expert_cache_mib: Option<usize>,
     /// K/V cache storage format. F16 (the default) halves K/V VRAM, q8_0 stores 8-bit
-    /// codes with a scale per 32 (about a quarter of F32), F32 keeps full precision. All
-    /// compute attention in FP32.
+    /// codes, q4_0 uses rotated 4-bit codes for full attention and F16 for sliding
+    /// windows, and F32 keeps full precision. All compute attention in FP32.
     #[arg(long, value_enum, default_value = "f16")]
     kv_format: KvFormatArg,
     /// Attention weight storage. q8_0 keeps checkpoint precision; q5_0 is lossy and opt-in.
@@ -285,10 +288,11 @@ pub fn plan_memory(
     format: KvFormat,
     attention: AttentionFormat,
 ) -> Result<MemoryPlan> {
+    let bytes_per_token = CudaState::context_bytes_per_token(model, format)?;
     let devices = kv_devices(model, draft, attention)?;
     let plan = plan_pool_memory(
         &devices,
-        CudaState::context_bytes_per_token(model, format)?,
+        bytes_per_token,
         model.context_length().min(i32::MAX as usize),
         context,
         expert_cache_mib,
@@ -357,6 +361,24 @@ mod tests {
         assert_eq!(available_bytes(0, total, total, fixed), 4524 * MIB);
         assert_eq!(available_bytes(0, 6600 * MIB, total, fixed), 3700 * MIB);
         assert_eq!(available_bytes(1, 6400 * MIB, total, fixed), 5376 * MIB);
+    }
+
+    #[test]
+    fn q4_plans_full_context_with_expert_budget_on_one_card() -> Result<()> {
+        let total = 8192 * MIB;
+        let available = available_bytes(0, total, total, FIXED_MIB * MIB);
+        let bytes_per_token = 8 * 2 * KvFormat::Q4.row_bytes(8 * 128);
+        let plan = plan_pool_memory(
+            &devices([available]),
+            bytes_per_token,
+            MODEL_CONTEXT,
+            None,
+            None,
+        )?;
+        assert_eq!(plan.kv.limit, MODEL_CONTEXT);
+        assert_eq!(plan.kv.page_devices, [0; 32]);
+        assert_eq!(plan.expert_base_bytes, [2220 * MIB]);
+        Ok(())
     }
 
     #[test]

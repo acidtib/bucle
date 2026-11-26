@@ -102,7 +102,7 @@ pool planner and preallocate K/V for their run length.
 - `--expert-cache-mib N` sets GPU 0's expert budget at the context limit. 0 disables
   expert caching on every GPU without changing K/V placement.
 - `--draft dspark.gguf` turns on DSpark speculative decoding.
-- `--kv-format q8_0` stores K/V in 8 bits for about 1.9 times the context.
+- `--kv-format q8_0` stores K/V in 8 bits for about 1.9 times the context. Opt-in `--kv-format q4_0` uses rotated 4-bit K/V for full attention (9 KiB per token, 2.25 GiB at 262,144 tokens for Inkling 2 Mini) and keeps sliding windows in F16.
 - `--attn-format q5_0` stores attention weights in 5 bits. It frees 230 MiB for experts and
   decodes 4% faster on one card, but it changes the output and is slower on two cards.
 - `--tail-skip N` skips some low-ranked experts for faster decode. It changes the output

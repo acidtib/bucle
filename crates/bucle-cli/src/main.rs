@@ -129,8 +129,8 @@ struct Input {
     #[arg(long)]
     expert_cache_mib: Option<usize>,
     /// K/V cache storage format for --device cuda (default: f16). F16 halves K/V VRAM,
-    /// q8_0 stores 8-bit codes with a scale per 32 (about a quarter of F32), F32 keeps
-    /// full precision. All compute attention in FP32.
+    /// q8_0 stores 8-bit codes, q4_0 uses rotated 4-bit codes for full attention and
+    /// F16 for sliding windows, and F32 keeps full precision. All compute attention in FP32.
     #[cfg(feature = "cuda")]
     #[arg(long, value_enum)]
     kv_format: Option<bucle_cli::KvFormatArg>,
