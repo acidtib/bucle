@@ -854,12 +854,12 @@ impl ExpertCache {
             ensure!(
                 matches!(
                     layer.gate_up.shape().0,
-                    Kind::Q8 | Kind::Nv4 | Kind::Mx8 | Kind::GgmlNv4
+                    Kind::Q8 | Kind::Nv4 | Kind::Mx8 | Kind::GgmlNv4 | Kind::Iq4Nl
                 ) && matches!(
                     layer.down.shape().0,
-                    Kind::Q8 | Kind::Nv4 | Kind::Mx8 | Kind::GgmlNv4
+                    Kind::Q8 | Kind::Nv4 | Kind::Mx8 | Kind::GgmlNv4 | Kind::Iq4Nl
                 ),
-                "the CUDA expert cache requires Q8_0, NVFP4 or MXFP8 expert weights"
+                "the CUDA expert cache requires Q8_0, NVFP4, MXFP8 or IQ4_NL expert weights"
             );
             ensure!(
                 repackable(model.config.width) && repackable(layer.expert_width),

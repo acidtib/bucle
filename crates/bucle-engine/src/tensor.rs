@@ -10,6 +10,9 @@ pub(crate) enum Kind {
     F16,
     BF16,
     Q8,
+    /// GGML IQ4_NL (type 20): an FP16 scale and 16 packed bytes per 32 values.
+    /// Byte `j` holds value `j` in its low nibble and `j + 16` in its high nibble.
+    Iq4Nl,
     /// Native NVFP4, converted by `native.rs`: each row starts with the expert's FP32
     /// factor `amax / outer_scale_denominator`, then 9-byte blocks of one E4M3 scale and
     /// 16 E2M1 values packed two per byte, low nibble first.
@@ -28,6 +31,11 @@ pub(crate) enum Kind {
 
 const E2M1: [f32; 16] = [
     0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
+];
+
+/// GGML's `kvalues_iq4nl` from `ggml-common.h`.
+pub(crate) const IQ4_NL_VALUES: [i8; 16] = [
+    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
 ];
 
 /// E4M3FN as in the checkpoint: no infinities, 0x7F and 0xFF are NaN. Built from exact
@@ -78,6 +86,7 @@ impl Kind {
             0 => Ok(Self::F32),
             1 => Ok(Self::F16),
             8 => Ok(Self::Q8),
+            20 => Ok(Self::Iq4Nl),
             30 => Ok(Self::BF16),
             40 => Ok(Self::GgmlNv4),
             _ => bail!("unsupported GGML tensor type {kind}"),
@@ -90,6 +99,7 @@ impl Kind {
             Self::F32 => (1, 4, 0),
             Self::F16 | Self::BF16 => (1, 2, 0),
             Self::Q8 => (32, 34, 0),
+            Self::Iq4Nl => (32, 18, 0),
             Self::Nv4 => (16, 9, 4),
             Self::Mx8 => (32, 33, 0),
             Self::GgmlNv4 => (64, 36, 0),
@@ -232,6 +242,7 @@ impl Tensor {
                     values.extend(quants.iter().map(|&value| scale * value as i8 as f32));
                 }
             }
+            Kind::Iq4Nl => values.extend(bytes.as_chunks::<18>().0.iter().flat_map(iq4nl_weights)),
             Kind::Nv4 | Kind::Mx8 => values.extend(native_weights(self.kind, bytes)),
             Kind::GgmlNv4 => values.extend(ggml_nv4_weights(bytes, self.factor(map, row)?)),
         }
@@ -284,8 +295,10 @@ impl Tensor {
             map,
             bytes: self.row_bytes(map, 0..self.rows)?,
             #[cfg(target_arch = "x86_64")]
-            avx2: matches!(self.kind, Kind::Q8 | Kind::Nv4 | Kind::Mx8 | Kind::GgmlNv4)
-                && std::is_x86_feature_detected!("avx2")
+            avx2: matches!(
+                self.kind,
+                Kind::Q8 | Kind::Iq4Nl | Kind::Nv4 | Kind::Mx8 | Kind::GgmlNv4
+            ) && std::is_x86_feature_detected!("avx2")
                 && std::is_x86_feature_detected!("f16c"),
         })
     }
@@ -329,6 +342,20 @@ impl Tensor {
                             .sum::<f32>()
                 })
                 .sum(),
+            // Sum in value order within each block, then in block order as for Q8.
+            // Decode each weight first to match GGML's FP32 dequantization.
+            Kind::Iq4Nl => row
+                .as_chunks::<18>()
+                .0
+                .iter()
+                .zip(input.as_chunks::<32>().0)
+                .map(|(block, x)| {
+                    iq4nl_weights(block)
+                        .zip(x)
+                        .map(|(weight, x)| weight * x)
+                        .sum::<f32>()
+                })
+                .sum(),
             // Each weight is decoded exactly as the reference converter does, then the
             // dot is the same sequential FP32 sum as for F32 rows.
             Kind::Nv4 | Kind::Mx8 => native_weights(self.kind, row)
@@ -341,6 +368,18 @@ impl Tensor {
                 .sum(),
         }
     }
+}
+
+fn iq4nl_weights(block: &[u8; 18]) -> impl Iterator<Item = f32> + '_ {
+    let [low, high, packed @ ..] = block;
+    let scale = f16::from_le_bytes([*low, *high]).to_f32();
+    let lookup = move |nibble: u8| {
+        scale * f32::from(IQ4_NL_VALUES.get(usize::from(nibble)).copied().unwrap_or(0))
+    };
+    packed
+        .iter()
+        .map(move |byte| lookup(byte & 15))
+        .chain(packed.iter().map(move |byte| lookup(byte >> 4)))
 }
 
 /// Decode one `GgmlNv4` row in order, each weight as `(E2M1 * E4M3 scale) * factor`
@@ -433,6 +472,7 @@ impl<'a> ExpertRows<'a> {
                                         ggml_nv4_tile(row, inputs).map(|sum| sum * factor)
                                     }
                                     Kind::Mx8 => mx8_tile(row, inputs),
+                                    Kind::Iq4Nl => iq4nl_tile(row, inputs),
                                     _ => q8_tile(row, inputs),
                                 }
                             };
@@ -499,6 +539,46 @@ unsafe fn q8_tile<const TOKENS: usize>(row: &[u8], inputs: &[&[f32]; TOKENS]) ->
         unsafe { _mm256_storeu_ps(lanes.as_mut_ptr(), sum) };
         lanes.into_iter().sum()
     })
+}
+
+/// IQ4_NL rows use a byte shuffle to decode both halves. As in `q8_tile`, a
+/// lane-wise reduction with the scale applied after the partial dot rounds
+/// differently from the scalar oracle but is independent of tile width.
+#[cfg(all(feature = "cuda", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2,f16c")]
+unsafe fn iq4nl_tile<const TOKENS: usize>(row: &[u8], inputs: &[&[f32]; TOKENS]) -> [f32; TOKENS] {
+    use std::arch::x86_64::*;
+
+    // SAFETY: The unaligned load reads exactly the 16 table entries.
+    let table = unsafe { _mm_loadu_si128(IQ4_NL_VALUES.as_ptr().cast()) };
+    let nibble = _mm_set1_epi8(0x0F);
+    let mut sums = [_mm256_setzero_ps(); TOKENS];
+    let mut inputs = inputs.map(|input| input.as_chunks::<32>().0.iter());
+    for block in row.as_chunks::<18>().0 {
+        let [lo, hi, packed @ ..] = block;
+        let bits = _mm_cvtsi32_si128(i32::from(u16::from_le_bytes([*lo, *hi])));
+        let scale = _mm256_broadcastss_ps(_mm_cvtph_ps(bits));
+        // SAFETY: The unaligned load reads exactly the block's 16 packed bytes.
+        let bytes = unsafe { _mm_loadu_si128(packed.as_ptr().cast()) };
+        let low = _mm_shuffle_epi8(table, _mm_and_si128(bytes, nibble));
+        let high = _mm_shuffle_epi8(table, _mm_and_si128(_mm_srli_epi16(bytes, 4), nibble));
+        let quant = |codes| _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(codes));
+        let w0 = quant(low);
+        let w1 = quant(_mm_srli_si128(low, 8));
+        let w2 = quant(high);
+        let w3 = quant(_mm_srli_si128(high, 8));
+        for (input, sum) in inputs.iter_mut().zip(&mut sums) {
+            if let Some(input) = input.next() {
+                // SAFETY: Each load stays inside the block's 32 FP32 activations.
+                let load = |offset| unsafe { _mm256_loadu_ps(input.as_ptr().add(offset)) };
+                let first = _mm256_add_ps(_mm256_mul_ps(w0, load(0)), _mm256_mul_ps(w1, load(8)));
+                let last = _mm256_add_ps(_mm256_mul_ps(w2, load(16)), _mm256_mul_ps(w3, load(24)));
+                *sum = _mm256_add_ps(*sum, _mm256_mul_ps(scale, _mm256_add_ps(first, last)));
+            }
+        }
+    }
+    // SAFETY: AVX2 was detected by the caller.
+    unsafe { lane_sums(sums, 1.0) }
 }
 
 /// Horizontal sum of each token's eight lanes, as in `q8_tile`.
@@ -692,6 +772,47 @@ mod tests {
     }
 
     #[test]
+    fn iq4nl_decodes_both_nibbles_in_value_order() {
+        let kind = Kind::from_ggml(20).unwrap();
+        let tensor = Tensor::new(kind, &[64], 0).unwrap();
+        assert!(matches!(kind, Kind::Iq4Nl));
+        assert_eq!(tensor.range(), 0..36);
+        assert!(Tensor::new(kind, &[33], 0).is_err());
+
+        // The low nibbles ascend and the high nibbles descend in each block.
+        let packed = [
+            0xf0, 0xe1, 0xd2, 0xc3, 0xb4, 0xa5, 0x96, 0x87, 0x78, 0x69, 0x5a, 0x4b, 0x3c, 0x2d,
+            0x1e, 0x0f,
+        ];
+        let reference = [
+            -127., -104., -83., -65., -49., -35., -22., -10., 1., 13., 25., 38., 53., 69., 89.,
+            113.,
+        ];
+        let mut bytes = Vec::new();
+        let mut expected = Vec::new();
+        for (scale, bits) in [(0.5, 0x3800u16), (-1.5, 0xbe00)] {
+            bytes.extend(bits.to_le_bytes());
+            bytes.extend(packed);
+            expected.extend(
+                reference
+                    .iter()
+                    .chain(reference.iter().rev())
+                    .map(|x| scale * x),
+            );
+        }
+        assert_eq!(tensor.row(&bytes, 0).unwrap(), expected);
+        let input: [f32; 64] = std::array::from_fn(|i| (i as f32 - 30.0) / 19.0);
+        let dot = expected
+            .as_chunks::<32>()
+            .0
+            .iter()
+            .zip(input.as_chunks::<32>().0)
+            .map(|(weights, x)| weights.iter().zip(x).map(|(w, x)| w * x).sum::<f32>())
+            .sum::<f32>();
+        assert_eq!(tensor.dot_row(&bytes, &input, 1.0).to_bits(), dot.to_bits());
+    }
+
+    #[test]
     fn native_formats_decode_exactly() {
         assert_eq!(e4m3(0x38), 1.0);
         assert_eq!(e4m3(0x08), 0.015625);
@@ -795,6 +916,62 @@ mod tests {
                     assert!(
                         (batched - oracle).abs() <= 1e-5 * oracle.abs().max(1.0),
                         "{kind:?}: {batched} vs oracle {oracle}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[cfg(all(feature = "cuda", target_arch = "x86_64"))]
+    #[test]
+    fn iq4nl_avx2_tile_matches_oracle_at_every_width() {
+        if !(std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("f16c")) {
+            return;
+        }
+        let (width, rows) = (128, 3);
+        let mut state = 0x2545_f491_u32;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state
+        };
+        let mut bytes = Vec::new();
+        for i in 0..rows * width / 32 {
+            let scale = (if i % 2 == 0 { 1.0 } else { -1.0 }) * (next() % 31 + 1) as f32 / 2048.0;
+            bytes.extend(f16::from_f32(scale).to_le_bytes());
+            bytes.extend((0..16).map(|_| next() as u8));
+        }
+        let inputs: Vec<Vec<f32>> = (0..8)
+            .map(|_| {
+                (0..width)
+                    .map(|_| (next() % 2001) as f32 / 1000.0 - 1.0)
+                    .collect()
+            })
+            .collect();
+        let inputs: Vec<&[f32]> = inputs.iter().map(Vec::as_slice).collect();
+        let tensor = Tensor::new(Kind::Iq4Nl, &[width, rows], 0).unwrap();
+        let experts = tensor.expert_rows(&bytes).unwrap();
+        assert!(experts.avx2);
+        for row in experts.rows(0..rows).unwrap() {
+            let singles: Vec<_> = inputs
+                .iter()
+                .map(|&input| {
+                    let mut output = [0.0];
+                    experts.dot(row, &[input], &mut output, 1.0);
+                    output[0].to_bits()
+                })
+                .collect();
+            for tokens in 1..=8 {
+                let mut tile = [0.0; 8];
+                let tile = &mut tile[..tokens];
+                experts.dot(row, &inputs[..tokens], tile, 1.0);
+                for ((&actual, &input), &single) in tile.iter().zip(&inputs).zip(&singles) {
+                    assert_eq!(actual.to_bits(), single, "{tokens}-token tile");
+                    let oracle = tensor.dot_row(row, input, 1.0);
+                    assert!(
+                        (actual - oracle).abs() <= 1e-5 * oracle.abs().max(1.0),
+                        "{tokens}-token tile: {actual} vs oracle {oracle}"
                     );
                 }
             }

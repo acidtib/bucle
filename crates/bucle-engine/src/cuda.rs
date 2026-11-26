@@ -91,8 +91,8 @@ pub use expert_cache::PoolDevice;
 use expert_cache::{Admission, CacheStats, ExpertCache, HitBuffers};
 use experts::{ExpertWeights, ExpertWork};
 use weights::{
-    Controller, KIND_F32_COLUMNS, KIND_MX8_REPACKED, KIND_NV4_REPACKED, KIND_Q8_REPACKED,
-    LayerWeights, Matrix,
+    Controller, KIND_F32_COLUMNS, KIND_MX8_REPACKED, KIND_NL4_REPACKED, KIND_NV4_REPACKED,
+    KIND_Q8_REPACKED, LayerWeights, Matrix,
 };
 
 /// One K or V cache in its stored format. The variant picks the kernel instantiation.
@@ -629,6 +629,7 @@ impl Device {
         let tiled_kernel = match matrix.kind {
             KIND_Q8_REPACKED => Some(&self.tiled_q8r),
             KIND_NV4_REPACKED => Some(&self.tiled_nv4r),
+            KIND_NL4_REPACKED => Some(&self.tiled_nl4r),
             KIND_MX8_REPACKED => Some(&self.tiled_mx8r),
             _ => None,
         }
@@ -656,6 +657,7 @@ impl Device {
         let repacked = match matrix.kind {
             KIND_Q8_REPACKED => Some((&self.matvec_q8r, &self.matbatch_q8r)),
             KIND_NV4_REPACKED => Some((&self.matvec_nv4r, &self.matbatch_nv4r)),
+            KIND_NL4_REPACKED => Some((&self.matvec_nl4r, &self.matbatch_nl4r)),
             KIND_MX8_REPACKED => Some((&self.matvec_mx8r, &self.matbatch_mx8r)),
             _ => None,
         };
@@ -788,6 +790,15 @@ impl Device {
                 },
                 &self.experts_batch_nv4r,
                 &self.experts_tiled_nv4r,
+            ),
+            KIND_NL4_REPACKED => (
+                if shared_input {
+                    &self.experts_shared_nl4r
+                } else {
+                    &self.experts_nl4r
+                },
+                &self.experts_batch_nl4r,
+                &self.experts_tiled_nl4r,
             ),
             KIND_MX8_REPACKED => (
                 if shared_input {
@@ -1394,10 +1405,10 @@ impl<'a> CudaState<'a> {
             .collect::<Result<_>>()?;
         let embedding = device
             .matrix_raw(map, model.embedding)
-            .context("could not upload CUDA token embeddings")?;
+            .context("could not upload CUDA token embeddings (token_embd.weight)")?;
         let output = device
             .matrix(map, model.output)
-            .context("could not upload CUDA output weights")?;
+            .context("could not upload CUDA output weights (output.weight)")?;
         let embedding_norm = device.stream.clone_htod(&model.embedding_norm)?;
         let output_norm = device.stream.clone_htod(&model.output_norm)?;
         let output_query = device.stream.clone_htod(&model.output_query)?;
@@ -3257,10 +3268,70 @@ mod tests {
         Ok(())
     }
 
+    fn iq4_nl_bytes(values: &[f32]) -> Vec<u8> {
+        values
+            .as_chunks::<32>()
+            .0
+            .iter()
+            .flat_map(|block| {
+                let code = |x: f32| ((x + 1.0) * 8.0) as u8 & 15;
+                f16::from_f32(block[0] * 0.01)
+                    .to_le_bytes()
+                    .into_iter()
+                    .chain((0..16).map(move |j| code(block[j]) | (code(block[j + 16]) << 4)))
+            })
+            .collect()
+    }
+
+    // Two tasks with nonzero second output offset and an empty task like the decode
+    // planner emits for misses. Each hit should match the single-matrix launch.
+    fn check_grouped_nl4(
+        device: &Device,
+        matrix: &Matrix,
+        (batch, tiled, shared_input): (u32, bool, bool),
+        input: &[f32],
+        expected: &[f32],
+    ) -> Result<()> {
+        let (pointer, _) = matrix.data.device_ptr(&device.stream);
+        let run = u64::from(batch) << 32;
+        let tasks =
+            device
+                .stream
+                .clone_htod(&[pointer, run, 0, 0, pointer, run | u64::from(batch)])?;
+        let input = if shared_input {
+            input.to_vec()
+        } else {
+            input.repeat(2)
+        };
+        let input = device.stream.clone_htod(&input)?;
+        let mut out = device.buffer(2 * expected.len())?;
+        device.experts(
+            matrix.kind,
+            &tasks.as_view(),
+            &input.as_view(),
+            &mut out,
+            (matrix.width, matrix.rows),
+            (batch, 3),
+            (tiled, shared_input),
+        )?;
+        let actual = device.stream.clone_dtoh(&out)?;
+        for output in actual.chunks_exact(expected.len()) {
+            assert!(
+                output
+                    .iter()
+                    .zip(expected)
+                    .all(|(a, b)| a.to_bits() == b.to_bits()),
+                "grouped and single IQ4_NL launches must match bit for bit"
+            );
+        }
+        Ok(())
+    }
+
     #[test]
+    #[ignore = "requires a CUDA device"]
     fn native_expert_kernels_match_cpu_and_decode_matches_prefill() -> Result<()> {
-        // 1152 is the expert width that is not a multiple of 256, which leaves the NVFP4
-        // kernel a partial final step.
+        // 1152 is the expert width that is not a multiple of 256, leaving the NVFP4
+        // and IQ4_NL kernels a partial final step.
         let width = 1152;
         let rows = 7;
         let batch = 6;
@@ -3298,8 +3369,12 @@ mod tests {
         let Some(device) = device()? else {
             return Ok(());
         };
-        for kind in [Kind::Nv4, Kind::Mx8] {
-            let bytes = bytes_of(kind);
+        for kind in [Kind::Nv4, Kind::Mx8, Kind::Iq4Nl] {
+            let bytes = if matches!(kind, Kind::Iq4Nl) {
+                iq4_nl_bytes(&values)
+            } else {
+                bytes_of(kind)
+            };
             let tensor = Tensor::new(kind, &[width, rows], 0)?;
             let expected = input
                 .chunks_exact(width)
@@ -3346,11 +3421,30 @@ mod tests {
                     "{kind:?}: decode and prefill rows must match bit for bit"
                 );
             }
+            if matches!(kind, Kind::Iq4Nl) {
+                for shared_input in [false, true] {
+                    check_grouped_nl4(
+                        &device,
+                        &matrix,
+                        (1, false, shared_input),
+                        &input[..width],
+                        &batched[..rows],
+                    )?;
+                }
+                check_grouped_nl4(
+                    &device,
+                    &matrix,
+                    (batch as u32, false, false),
+                    &input,
+                    &batched,
+                )?;
+            }
         }
         Ok(())
     }
 
     #[test]
+    #[ignore = "requires a CUDA device"]
     fn tiled_projections_match_cpu() -> Result<()> {
         // 70 rows and 70 tokens leave partial 64-row and 64-token tiles; 1,152 is the
         // expert width, a multiple of the 32-column tile depth but not of 64.
@@ -3404,11 +3498,11 @@ mod tests {
             return Ok(());
         };
         let all = device.stream.clone_htod(&input)?;
-        for kind in [Kind::Q8, Kind::Nv4, Kind::Mx8] {
-            let bytes = if matches!(kind, Kind::Q8) {
-                q8.clone()
-            } else {
-                native(kind)
+        for kind in [Kind::Q8, Kind::Nv4, Kind::Mx8, Kind::Iq4Nl] {
+            let bytes = match kind {
+                Kind::Q8 => q8.clone(),
+                Kind::Iq4Nl => iq4_nl_bytes(&values),
+                _ => native(kind),
             };
             let tensor = Tensor::new(kind, &[width, rows], 0)?;
             let matrix = if matches!(kind, Kind::Q8) {
@@ -3451,6 +3545,14 @@ mod tests {
                         "grouped and single tiled launches must match"
                     );
                 }
+            } else if matches!(kind, Kind::Iq4Nl) {
+                check_grouped_nl4(
+                    &device,
+                    &matrix,
+                    (batch as u32, true, false),
+                    &input,
+                    &tiled,
+                )?;
             }
         }
         Ok(())

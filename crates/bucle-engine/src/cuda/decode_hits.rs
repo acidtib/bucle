@@ -21,7 +21,7 @@ use super::{
     device::{Device, THREADS, grid, launch},
     expert_cache::{ExpertCache, Key},
     experts::ExpertWork,
-    weights::{KIND_MX8_REPACKED, KIND_NV4_REPACKED, KIND_Q8_REPACKED},
+    weights::{KIND_MX8_REPACKED, KIND_NL4_REPACKED, KIND_NV4_REPACKED, KIND_Q8_REPACKED},
 };
 
 /// Layer rows can have different lengths. The layout is fixed at load and shared
@@ -671,6 +671,7 @@ impl DecodeHits {
         let kind = |kind| match kind {
             Kind::Q8 => Ok(KIND_Q8_REPACKED),
             Kind::Nv4 | Kind::GgmlNv4 => Ok(KIND_NV4_REPACKED),
+            Kind::Iq4Nl => Ok(KIND_NL4_REPACKED),
             Kind::Mx8 => Ok(KIND_MX8_REPACKED),
             _ => anyhow::bail!("unsupported decode cache format"),
         };

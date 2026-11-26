@@ -21,10 +21,9 @@ The CPU computes the rest straight from RAM.
 
 - Unsloth's UD-Q4_K_XL GGUF (17.6 GB), from `unsloth/Inkling-2-Mini-GGUF` under
   `Mainline_Support/`. This is the one to use.
+- ggml-org's IQ4_NL GGUF (17.6 GB), from `ggml-org/Inkling-2-Mini-GGUF`. It runs at the same
+  speed as UD-Q4_K_XL.
 - ggml-org's Q8_0 GGUF (27.8 GB).
-
-ggml-org's IQ4_NL GGUF is in progress in
-[#42](https://github.com/acidtib/bucle/issues/42).
 
 ## Speed
 
@@ -36,8 +35,9 @@ UD-Q4_K_XL on an i7-9700K with 64 GB of RAM, opencode's first 4,096 prompt token
 | One GTX 1080 | 142 | 22.0 |
 | Two GTX 1080s | 199 | 31.8 |
 
-In milestone 4, on two cards and the same file, llama.cpp decoded chat at 15.3 tokens/s
-to Bucle's 31.9. Details are in `docs/milestone-4-report.md` and
+Current llama.cpp (November 2026) on ggml-org's IQ4_NL file, same workload, best placement
+found: 45 prefill and 10.5 decode on one GTX 1080. Bucle does 145 and 23.4 on that file.
+llama.cpp got no faster with the second card. Details are in `docs/milestone-5-report.md` and
 `docs/milestone-8-report.md`.
 
 ## Build

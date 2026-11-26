@@ -370,6 +370,77 @@ __device__ void project_nv4r(const char *weights, const float *input, float *out
     }
 }
 
+// Four IQ4_NL codes in the low 16 bits become four signed bytes. Permute from
+// each half of GGML's kvalues_iq4nl table, then select by each code's bit 3.
+// The table lives in registers, with no divergent constant-memory loads.
+__device__ uint nl4_lookup4(uint codes) {
+    const uint select = codes & 0x7777u;
+    const uint lo = __byte_perm(0xbfad9881u, 0xf6eaddcfu, select);
+    const uint hi = __byte_perm(0x26190d01u, 0x71594535u, select);
+    const uint mask = __byte_perm(0x0000ff00u, 0, (codes >> 3) & 0x1111u);
+    return (lo & ~mask) | (hi & mask);
+}
+
+__device__ void nl4_unpack(uint packed, float *w) {
+    const uint lo = nl4_lookup4(packed), hi = nl4_lookup4(packed >> 16);
+    #pragma unroll
+    for (uint j = 0; j < 4; ++j) {
+        w[j] = static_cast<signed char>(lo >> (8 * j));
+        w[4 + j] = static_cast<signed char>(hi >> (8 * j));
+    }
+}
+
+// Host-repacked IQ4_NL (kind 8): row-major u32s of eight consecutive codes, low
+// nibble first, followed by row-major FP16 scales, one per 32 codes. No row factor.
+__device__ float nl4_scale(const char *weights, uint width, uint stored, uint row, uint block) {
+    const __half *scales = reinterpret_cast<const __half *>(weights + size_t(stored) * (width / 2));
+    return __half2float(__ldg(scales + size_t(row) * (width / 32) + block));
+}
+
+template <uint tile>
+__device__ void project_nl4r(const char *weights, const float *input, float *out,
+                             uint width, uint stored, uint rows, uint batch, float cap) {
+    const uint row_id = (blockIdx.x * blockDim.x + threadIdx.x) / warp;
+    if (row_id >= rows) return;
+    const uint lane = threadIdx.x % warp;
+    const uint token = blockIdx.y * tile;
+    const uint chunks = width / 8;
+    const uint *values = reinterpret_cast<const uint *>(weights + size_t(row_id) * (width / 2));
+    float sums[tile] = {};
+    for (uint base = 0; base < chunks; base += warp) {
+        const uint chunk = base + lane;
+        const bool valid = chunk < chunks;
+        const bool leader = lane % 4 == 0 && valid;
+        float w[8];
+        nl4_unpack(valid ? __ldg(values + chunk) : 0, w);
+        const float scale = leader ? nl4_scale(weights, width, stored, row_id, chunk / 4) : 0.0f;
+        #pragma unroll
+        for (uint i = 0; i < tile; ++i) {
+            if (token + i < batch) {
+                float dot = 0.0f;
+                if (valid) {
+                    const float4 *x = reinterpret_cast<const float4 *>(
+                        input + size_t(token + i) * width) + 2 * chunk;
+                    const float4 a = __ldg(x), b = __ldg(x + 1);
+                    dot = ((w[0] * a.x + w[1] * a.y) + (w[2] * a.z + w[3] * a.w)) +
+                          ((w[4] * b.x + w[5] * b.y) + (w[6] * b.z + w[7] * b.w));
+                }
+                // Four coalesced lane loads per block. The leader scales the block
+                // dot once, after reducing it in the same order for every tile size.
+                dot += __shfl_down_sync(0xffffffff, dot, 1, 4);
+                dot += __shfl_down_sync(0xffffffff, dot, 2, 4);
+                if (leader) sums[i] += scale * dot;
+            }
+        }
+    }
+    #pragma unroll
+    for (uint i = 0; i < tile; ++i) {
+        const float sum = warp_sum(sums[i]);
+        if (lane == 0 && token + i < batch)
+            out[size_t(token + i) * rows + row_id] = cap == 0 ? sum : cap * tanhf(sum / cap);
+    }
+}
+
 // Native MXFP8 repacked by the host (kind 6): E4M3 values row-major, then one E8M0 scale
 // byte per 32 values. Each lane reads 4 values per step. The E8M0 scale times 256 is
 // 2^(s - 119), exact for every valid byte.
@@ -415,6 +486,8 @@ __device__ void project_mx8r(const char *weights, const float *input, float *out
     }
 NATIVE_ENTRY(matvec_nv4r, project_nv4r, 1)
 NATIVE_ENTRY(matbatch_nv4r, project_nv4r, 4)
+NATIVE_ENTRY(matvec_nl4r, project_nl4r, 1)
+NATIVE_ENTRY(matbatch_nl4r, project_nl4r, 4)
 NATIVE_ENTRY(matvec_mx8r, project_mx8r, 1)
 NATIVE_ENTRY(matbatch_mx8r, project_mx8r, 4)
 
@@ -429,10 +502,11 @@ NATIVE_ENTRY(matbatch_mx8r, project_mx8r, 4)
 constexpr uint tile_rows = 64, tile_tokens = 64, tile_depth = 32, tile_threads = 256;
 // Padding keeps float4 rows 16-byte aligned.
 constexpr uint tile_pitch = 68;
-enum : uint { format_q8 = 0, format_nv4 = 1, format_mx8 = 2 };
+enum : uint { format_q8 = 0, format_nv4 = 1, format_mx8 = 2, format_nl4 = 3 };
 
 // Eight dequantized weights of `row` starting at `column` (a multiple of 8). NVFP4's
-// per-row factor is applied to the finished sums instead.
+// per-row factor is applied to the finished sums instead, and IQ4_NL leaves its
+// codes unscaled until each 32-column tile dot is complete.
 template <uint format>
 __device__ void tile_weights(const char *weights, uint width, uint stored, uint row,
                              uint column, float *w) {
@@ -456,6 +530,10 @@ __device__ void tile_weights(const char *weights, uint width, uint stored, uint 
             w[j] = scale * __half2float(__ushort_as_half(
                                static_cast<unsigned short>(((code & 0x7u) << 9) | ((code & 0x8u) << 12))));
         }
+    } else if (format == format_nl4) {
+        const uint packed = __ldg(reinterpret_cast<const uint *>(
+            weights + size_t(row) * (width / 2) + column / 2));
+        nl4_unpack(packed, w);
     } else {
         const uint2 packed = __ldg(reinterpret_cast<const uint2 *>(weights + size_t(row) * width + column));
         const unsigned char *scales = reinterpret_cast<const unsigned char *>(weights) + size_t(stored) * width;
@@ -473,6 +551,7 @@ __device__ void project_tiled(const char *weights, const float *input, float *ou
                               uint stored, uint rows, uint batch, float cap) {
     __shared__ __align__(16) float tile_w[tile_depth][tile_pitch];
     __shared__ __align__(16) float tile_x[tile_depth][tile_pitch];
+    __shared__ float tile_scales[format == format_nl4 ? tile_rows : 1];
     const uint row_base = blockIdx.x * tile_rows, token_base = blockIdx.y * tile_tokens;
     if (row_base >= rows || token_base >= batch) return;
     const uint t = threadIdx.x;
@@ -485,6 +564,9 @@ __device__ void project_tiled(const char *weights, const float *input, float *ou
         float w[8] = {};
         const uint row = row_base + load_line;
         if (row < rows) tile_weights<format>(weights, width, stored, row, depth + load_depth, w);
+        if (format == format_nl4 && load_depth == 0) {
+            tile_scales[load_line] = row < rows ? nl4_scale(weights, width, stored, row, depth / 32) : 0.0f;
+        }
         float x[8] = {};
         const uint token = token_base + load_line;
         if (token < batch) {
@@ -499,6 +581,7 @@ __device__ void project_tiled(const char *weights, const float *input, float *ou
             tile_x[load_depth + j][load_line] = x[j];
         }
         __syncthreads();
+        float block_sums[4][4] = {};
         #pragma unroll 8
         for (uint k = 0; k < tile_depth; ++k) {
             const float4 a = reinterpret_cast<const float4 *>(tile_w[k])[row_group];
@@ -507,7 +590,18 @@ __device__ void project_tiled(const char *weights, const float *input, float *ou
             #pragma unroll
             for (uint i = 0; i < 4; ++i)
                 #pragma unroll
-                for (uint j = 0; j < 4; ++j) sums[i][j] += wr[i] * xr[j];
+                for (uint j = 0; j < 4; ++j) {
+                    if (format == format_nl4) block_sums[i][j] += wr[i] * xr[j];
+                    else sums[i][j] += wr[i] * xr[j];
+                }
+        }
+        if (format == format_nl4) {
+            #pragma unroll
+            for (uint i = 0; i < 4; ++i) {
+                const float scale = tile_scales[row_group * 4 + i];
+                #pragma unroll
+                for (uint j = 0; j < 4; ++j) sums[i][j] += scale * block_sums[i][j];
+            }
         }
         __syncthreads();
     }
@@ -537,6 +631,7 @@ __device__ void project_tiled(const char *weights, const float *input, float *ou
     }
 TILED_ENTRY(tiled_q8r, format_q8)
 TILED_ENTRY(tiled_nv4r, format_nv4)
+TILED_ENTRY(tiled_nl4r, format_nl4)
 TILED_ENTRY(tiled_mx8r, format_mx8)
 
 extern "C" __global__ void tiled_multi_q8r(Projections projections, const float *input,
@@ -641,11 +736,14 @@ GROUPED_ENTRY(experts_q8r, project_q8r, 1, false)
 GROUPED_ENTRY(experts_batch_q8r, project_q8r, 4, false)
 GROUPED_ENTRY(experts_nv4r, project_nv4r, 1, false)
 GROUPED_ENTRY(experts_batch_nv4r, project_nv4r, 4, false)
+GROUPED_ENTRY(experts_nl4r, project_nl4r, 1, false)
+GROUPED_ENTRY(experts_batch_nl4r, project_nl4r, 4, false)
 GROUPED_ENTRY(experts_mx8r, project_mx8r, 1, false)
 GROUPED_ENTRY(experts_batch_mx8r, project_mx8r, 4, false)
 // A runtime stride raised NVFP4 register use from 40 to 43 on Pascal.
 GROUPED_ENTRY(experts_shared_q8r, project_q8r, 1, true)
 GROUPED_ENTRY(experts_shared_nv4r, project_nv4r, 1, true)
+GROUPED_ENTRY(experts_shared_nl4r, project_nl4r, 1, true)
 GROUPED_ENTRY(experts_shared_mx8r, project_mx8r, 1, true)
 
 // Grouped tiled experts: blockIdx.y walks 64-token tiles of each expert's run.
@@ -659,6 +757,7 @@ GROUPED_ENTRY(experts_shared_mx8r, project_mx8r, 1, true)
     }
 GROUPED_TILED_ENTRY(experts_tiled_q8r, format_q8)
 GROUPED_TILED_ENTRY(experts_tiled_nv4r, format_nv4)
+GROUPED_TILED_ENTRY(experts_tiled_nl4r, format_nl4)
 GROUPED_TILED_ENTRY(experts_tiled_mx8r, format_mx8)
 
 extern "C" __global__ void normalize(const float *input, const float *weight, float *out,

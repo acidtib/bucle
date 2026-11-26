@@ -172,7 +172,9 @@ impl Dspark {
         );
         let tensor = |name: &str, shape: &[usize]| file.tensor(name, shape);
         let matrix = |name: &str, shape: &[usize]| -> Result<Matrix> {
-            let matrix = device.matrix(&map, tensor(name, shape)?)?;
+            let matrix = device
+                .matrix(&map, tensor(name, shape)?)
+                .with_context(|| format!("could not upload DSpark matrix {name}"))?;
             ensure!(
                 matrix.kind == KIND_Q8_REPACKED,
                 "DSpark: {name} must be a repackable Q8_0 matrix"

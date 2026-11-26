@@ -23,6 +23,9 @@ pub(super) const KIND_NV4_REPACKED: u32 = 5;
 pub(super) const KIND_MX8_REPACKED: u32 = 6;
 /// Device layout code for an F32 matrix stored column-major (`Device::stacked`).
 pub(super) const KIND_F32_COLUMNS: u32 = 7;
+/// IQ4_NL codes row-major, eight consecutive values per u32 (low nibble first),
+/// then FP16 scales row-major (one per 32 values). There is no per-row factor.
+pub(super) const KIND_NL4_REPACKED: u32 = 8;
 /// Widest F32 matrix that `Device::stacked` stores column-major.
 const NARROW_WIDTH: usize = 128;
 const Q8_BLOCK: usize = 32;
@@ -93,7 +96,8 @@ fn repack_mx8(raw: &[u8], width: usize, rows: usize, out: &mut [u8]) -> Result<(
 }
 
 /// Bytes of an expert matrix once repacked: `GgmlNv4` gains the per-row factor that
-/// `Nv4` rows carry and the device layout expects.
+/// `Nv4` rows carry and the device layout expects. IQ4_NL only rearranges its
+/// 18 bytes per block, so its length is unchanged.
 pub(super) fn repacked_len(kind: Kind, raw_len: usize, rows: usize) -> usize {
     match kind {
         Kind::GgmlNv4 => raw_len + 4 * rows,
@@ -145,6 +149,32 @@ fn repack_ggml_nv4(
     Ok(())
 }
 
+/// Split GGML IQ4_NL blocks into packed values and scales. In GGML the low
+/// nibbles come from the first half of the block, the high nibbles from the second.
+fn repack_nl4(raw: &[u8], width: usize, rows: usize, out: &mut [u8]) -> Result<()> {
+    ensure!(
+        width.is_multiple_of(32) && raw.len() == rows * (width / 32) * 18 && out.len() == raw.len(),
+        "IQ4_NL repack shape mismatch"
+    );
+    let (values, scales) = out.split_at_mut(rows * (width / 2));
+    for ((block, value), scale) in raw
+        .as_chunks::<18>()
+        .0
+        .iter()
+        .zip(values.as_chunks_mut::<16>().0)
+        .zip(scales.as_chunks_mut::<2>().0)
+    {
+        let [low, high, codes @ ..] = block;
+        *scale = [*low, *high];
+        let (lo, hi) = value.split_at_mut(8);
+        for ((&[a, b], lo), hi) in codes.as_chunks::<2>().0.iter().zip(lo).zip(hi) {
+            *lo = (a & 15) | (b << 4);
+            *hi = (a >> 4) | (b & 0xf0);
+        }
+    }
+    Ok(())
+}
+
 /// Repack an expert matrix for the device kernels, returning the device layout code.
 /// `factor` is the expert's factor for `GgmlNv4` and unused otherwise.
 pub(super) fn repack_expert(
@@ -159,6 +189,7 @@ pub(super) fn repack_expert(
         Kind::Nv4 => repack_nv4(raw, width, rows, out).map(|()| KIND_NV4_REPACKED),
         Kind::GgmlNv4 => repack_ggml_nv4(raw, width, rows, out, factor).map(|()| KIND_NV4_REPACKED),
         Kind::Mx8 => repack_mx8(raw, width, rows, out).map(|()| KIND_MX8_REPACKED),
+        Kind::Iq4Nl => repack_nl4(raw, width, rows, out).map(|()| KIND_NL4_REPACKED),
         _ => anyhow::bail!("unsupported expert format {kind:?}"),
     }
 }
@@ -295,37 +326,42 @@ impl Device {
     /// Upload a matrix in its GGUF layout, as the row-gather kernel expects.
     pub(super) fn matrix_raw(&self, map: &[u8], tensor: Tensor) -> Result<Matrix> {
         let (kind, width, rows) = tensor.shape();
+        let kind = match kind {
+            Kind::F32 => 0,
+            Kind::F16 => 1,
+            Kind::BF16 => 2,
+            Kind::Q8 => 3,
+            Kind::Nv4 | Kind::Mx8 | Kind::GgmlNv4 => {
+                anyhow::bail!("native expert formats are not dense CUDA matrices")
+            }
+            Kind::Iq4Nl => anyhow::bail!("IQ4_NL is not supported for dense CUDA matrices"),
+        };
         Ok(Matrix {
             data: self
                 .stream
                 .clone_htod(map.get(tensor.range()).context("invalid tensor range")?)?,
-            kind: match kind {
-                Kind::F32 => 0,
-                Kind::F16 => 1,
-                Kind::BF16 => 2,
-                Kind::Q8 => 3,
-                Kind::Nv4 | Kind::Mx8 | Kind::GgmlNv4 => {
-                    anyhow::bail!("native expert formats are not dense CUDA matrices")
-                }
-            },
+            kind,
             width: u32::try_from(width).context("CUDA matrix is too wide")?,
             rows: u32::try_from(rows).context("CUDA matrix has too many rows")?,
         })
     }
 
     pub(super) fn layer(&self, map: &[u8], layer: &Layer) -> Result<LayerWeights> {
-        let matrix = |tensor| self.matrix(map, tensor);
+        let matrix = |name, tensor| {
+            self.matrix(map, tensor)
+                .with_context(|| format!("could not upload {name}.weight"))
+        };
         let vector = |values: &[f32]| Ok::<_, anyhow::Error>(self.stream.clone_htod(values)?);
         let [conv_k, conv_v, conv_attention, conv_mlp] = &layer.conv;
         let [norm_q, norm_k, norm_v] = &layer.attention_norm;
         Ok(LayerWeights {
-            q: matrix(layer.q)?,
-            k: matrix(layer.k)?,
-            v: matrix(layer.v)?,
-            attention_out: matrix(layer.attention_out)?,
-            gate: matrix(layer.gate)?,
-            sink: matrix(layer.sink)?,
-            relative: matrix(layer.relative)?,
+            q: matrix("attn_q", layer.q)?,
+            k: matrix("attn_k", layer.k)?,
+            v: matrix("attn_v", layer.v)?,
+            attention_out: matrix("attn_output", layer.attention_out)?,
+            gate: matrix("attn_gate", layer.gate)?,
+            sink: matrix("attn_sink_proj", layer.sink)?,
+            relative: matrix("attn_rel", layer.relative)?,
             relative_bias: vector(&layer.relative_bias)?,
             q_scale: vector(&layer.q_scale)?,
             relative_scale: vector(&layer.relative_scale)?,
@@ -337,7 +373,12 @@ impl Device {
             ],
             dynamic: layer
                 .dynamic
-                .map(|[k, v]| Ok::<_, anyhow::Error>([matrix(k)?, matrix(v)?]))
+                .map(|[k, v]| {
+                    Ok::<_, anyhow::Error>([
+                        matrix("attn_k_conv_proj", k)?,
+                        matrix("attn_v_conv_proj", v)?,
+                    ])
+                })
                 .transpose()?,
             attention_norm: [vector(norm_q)?, vector(norm_k)?, vector(norm_v)?],
             attention_query: layer
@@ -346,15 +387,23 @@ impl Device {
                 .transpose()?,
             mlp_query: vector(&layer.mlp_query)?,
             mlp_norm: vector(&layer.mlp_norm)?,
-            router: matrix(layer.router)?,
+            router: matrix("ffn_gate_inp", layer.router)?,
             router_bias: layer.router_bias.as_deref().map(vector).transpose()?,
             messages: layer
                 .loop_weights
                 .as_ref()
                 .map(|weights| -> Result<_> {
-                    let controller = |(down, gain, forget)| {
+                    let controller = |stream, (down, gain, forget): (Tensor, Tensor, Tensor)| {
+                        for (name, tensor) in [("gain", gain), ("forget", forget)] {
+                            ensure!(
+                                !matches!(tensor.shape().0, Kind::Iq4Nl),
+                                "IQ4_NL is not supported for dense CUDA matrix loop_{stream}_ctrl_{name}.weight"
+                            );
+                        }
                         Ok::<_, anyhow::Error>(Controller {
-                            down: matrix(down)?,
+                            down: self.matrix(map, down).with_context(|| {
+                                format!("could not upload loop_{stream}_ctrl_down.weight")
+                            })?,
                             gain_forget: self.stacked(map, gain, forget)?,
                         })
                     };
@@ -362,14 +411,58 @@ impl Device {
                     Ok((
                         vector(&weights.queries.values(map)?)?,
                         [
-                            controller(q)?,
-                            controller(k)?,
-                            controller(v)?,
-                            controller(mlp)?,
+                            controller("q", q)?,
+                            controller("k", k)?,
+                            controller("v", v)?,
+                            controller("ffn", mlp)?,
                         ],
                     ))
                 })
                 .transpose()?,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tensor::IQ4_NL_VALUES;
+    use half::f16;
+
+    #[test]
+    fn iq4_nl_repacked_weights_match_tensor_rows_bit_for_bit() -> Result<()> {
+        let (width, rows) = (96, 5);
+        let blocks = width / 32;
+        let raw: Vec<u8> = (0..rows * blocks)
+            .flat_map(|block| {
+                let bits = [0x8000u16, 1, 0xad32, 0x3921, 0x5710][block % 5];
+                bits.to_le_bytes().into_iter().chain((0..16).map(move |j| {
+                    let lo = (block + j) % 16;
+                    let hi = (3 * block + 5 * j + 1) % 16;
+                    (lo | (hi << 4)) as u8
+                }))
+            })
+            .collect();
+        let tensor = Tensor::new(Kind::Iq4Nl, &[width, rows], 0)?;
+        let len = repacked_len(Kind::Iq4Nl, raw.len(), rows);
+        assert_eq!(len, rows * blocks * 18);
+        let mut packed = vec![0; len];
+        assert_eq!(
+            repack_expert(Kind::Iq4Nl, &raw, (width, rows), &mut packed, f32::NAN)?,
+            KIND_NL4_REPACKED
+        );
+        let (values, scales) = packed.split_at(rows * width / 2);
+        for row in 0..rows {
+            let expected = tensor.row(&raw, row)?;
+            for (column, value) in expected.into_iter().enumerate() {
+                let index = row * width + column;
+                let word = u32::from_le_bytes(values.as_chunks::<4>().0[index / 8]);
+                let code = ((word >> (4 * (index % 8))) & 15) as usize;
+                let scale = f16::from_le_bytes(scales.as_chunks::<2>().0[index / 32]).to_f32();
+                let actual = scale * f32::from(IQ4_NL_VALUES[code]);
+                assert_eq!(value.to_bits(), actual.to_bits(), "row {row}, col {column}");
+            }
+        }
+        Ok(())
     }
 }
