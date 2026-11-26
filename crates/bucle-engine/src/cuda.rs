@@ -80,6 +80,21 @@ impl ContextCapacity<'_> {
 /// run on the CPU. An 8,451-token prompt on two GTX 1080s prefilled in 96.9 s at 64,
 /// 82.8 s at 256 and 89.8 s at 512; 1,024 ran out of VRAM at a 16k context.
 const PREFILL_CHUNK: usize = 256;
+/// Largest prefill chunk. A long prefill borrows expert-cache VRAM for chunks up to
+/// this size (`CudaState::lend_for_prefill`): at large chunks nearly every expert of a
+/// layer is routed, so streaming the misses to the GPU costs less per token than the
+/// CPU computing them. On one GTX 1080 with every miss staged, opencode's 8,451-token
+/// prompt prefilled at 141.0 tokens/s with 256-token chunks, 147.4 at 512, 152.0 at
+/// 1,024 and 162.2 at 2,048 (#58).
+const PREFILL_CHUNK_MAX: usize = 2048;
+/// Transient prefill VRAM per token beyond the 256-token chunk, per routed expert and
+/// hidden channel, with both chunks in flight: expert gathers, gate and value scratch,
+/// hit outputs, projections, the AttnRes stack and dense intermediates. Measured on
+/// Inkling 2 Mini (width 2,304, top 8): peak incremental VRAM 5,054 MiB at 256-token
+/// chunks and 6,718 MiB at 2,048, less the larger sliding rings, about 0.85 MiB per
+/// token, which is 48 bytes per route and channel. Attention partials grow with the
+/// context and are added separately.
+const PREFILL_LEND_BYTES_PER_ROUTE_WIDTH: usize = 48;
 /// Decode visits the main thread enqueues ahead of the CPU miss thread (`decode_chunk`).
 const DECODE_LEAD: usize = 3;
 const _: () = assert!(PREFILL_CHUNK >= VERIFY_TOKENS);
@@ -146,7 +161,7 @@ mod workers;
 use decode_hits::{DecodeHits, Message as DecodeMessage, VisitRing};
 use device::{Device, THREADS, grid, launch};
 pub use expert_cache::PoolDevice;
-use expert_cache::{Admission, CacheStats, ExpertCache, HitBuffers};
+use expert_cache::{Admission, CacheStats, ExpertCache, HitBuffers, PrefillLease};
 use experts::{ExpertWeights, ExpertWork};
 use kv_pages::{PeerAttention, PeerSlot, Placement};
 pub use kv_plan::{KvDevice, KvLocation, KvPlan, plan_kv};
@@ -972,7 +987,9 @@ impl Device {
         // A chunk appends all K/V before attention, so leave room for its
         // future positions without evicting keys needed by its first token.
         let context = if layer.sliding {
-            let ring = context.limit.min(model.config.window + PREFILL_CHUNK - 1);
+            let ring = context
+                .limit
+                .min(model.config.window + PREFILL_CHUNK_MAX - 1);
             ContextCapacity {
                 limit: ring,
                 page_rows: ring,
@@ -1998,7 +2015,7 @@ impl<'a> CudaState<'a> {
                 .all(|layer| layer.head_width <= THREADS as usize),
             "CUDA requires attention head width <= {THREADS}"
         );
-        let max_batch_width = (i32::MAX as usize) / PREFILL_CHUNK;
+        let max_batch_width = (i32::MAX as usize) / PREFILL_CHUNK_MAX;
         ensure!(
             config.width <= max_batch_width
                 && config.vocab <= max_batch_width
@@ -2582,11 +2599,115 @@ impl<'a> CudaState<'a> {
             );
             self.grow_kv(pages)?;
         }
+        let lease = self.lend_for_prefill(ids.len())?;
+        let chunk_tokens = lease.as_ref().map_or(PREFILL_CHUNK, |(_, tokens)| *tokens);
+        let output = self.run_chunks(ids, chunk_tokens, (trace, logits, allow_tail_skip));
+        let returned = match lease {
+            Some((lease, _)) => self.return_prefill(lease),
+            None => Ok(()),
+        };
+        let output = output?;
+        returned?;
+        Ok(output)
+    }
+
+    /// For a prefill call longer than one 256-token chunk with the expert cache on:
+    /// the chunk size, and the expert-cache VRAM lent to its buffers and to a staging
+    /// ring of one layer's experts. Count-based, so the same call lends the same slots.
+    fn lend_for_prefill(&mut self, len: usize) -> Result<Option<(PrefillLease, usize)>> {
+        if len <= PREFILL_CHUNK || self.pending.is_some() {
+            return Ok(None);
+        }
+        let model = self.model;
+        let config = &model.config;
+        let Some(cache) = self.stage.expert_cache.as_mut() else {
+            return Ok(None);
+        };
+        let tokens = len
+            .next_power_of_two()
+            .clamp(PREFILL_CHUNK, PREFILL_CHUNK_MAX);
+        let top = model
+            .layers
+            .iter()
+            .map(|layer| layer.experts_used)
+            .max()
+            .context("model has no layers")?;
+        let experts = model
+            .layers
+            .iter()
+            .map(|layer| layer.router.rows())
+            .max()
+            .context("model has no layers")?;
+        let pages = (self.position + len).div_ceil(self.context.page_rows);
+        let partials = model
+            .layers
+            .iter()
+            .map(|layer| layer.heads * (layer.head_width + 2))
+            .max()
+            .context("model has no layers")?
+            * size_of::<f32>()
+            * pages;
+        let per_token = PREFILL_LEND_BYTES_PER_ROUTE_WIDTH * top * config.width + 2 * partials;
+        let bytes = (tokens - PREFILL_CHUNK)
+            .checked_mul(per_token)
+            .context("prefill loan overflow")?;
+        let staged = cache.staging()?.map_or(0, |(_, count)| count);
+        // Old chunk buffers are reallocated at the new size; free them first.
+        self.stage.expert_buffers = [None, None];
+        // Freed slots leave stale pointers in the decode slot table. Only decode reads
+        // it, never during this call, and `return_prefill` refreshes it; the extra
+        // staging slots would not fit the table anyway.
+        let lease =
+            match cache.lend_for_prefill(&self.stage.pool, bytes, experts.saturating_sub(staged)) {
+                Ok(lease) => lease,
+                Err(error) => {
+                    if let Some(decode) = &mut self.stage.decode_hits {
+                        decode.poison();
+                    }
+                    return Err(error);
+                }
+            };
+        eprintln!(
+            "prefill chunk {tokens} tokens, {} expert slots lent, {} staging slots added",
+            lease.lent_slots(),
+            lease.extra_staging()
+        );
+        Ok(Some((lease, tokens)))
+    }
+
+    /// Frees the large chunk buffers, then gives the lent slots back refilled.
+    fn return_prefill(&mut self, lease: PrefillLease) -> Result<()> {
+        self.stage.expert_buffers = [None, None];
+        self.stage.pool.primary().stream.synchronize()?;
+        let Some(cache) = self.stage.expert_cache.as_mut() else {
+            return Ok(());
+        };
+        if let Err(error) = cache.return_prefill(&self.stage.pool, self.model, lease) {
+            if let Some(decode) = &mut self.stage.decode_hits {
+                decode.poison();
+            }
+            return Err(error);
+        }
+        if let (Some(cache), Some(decode)) = (&self.stage.expert_cache, &mut self.stage.decode_hits)
+            && let Err(error) = cache.refresh_decode_slots(&self.stage.pool, decode)
+        {
+            decode.poison();
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    fn run_chunks(
+        &mut self,
+        ids: &[usize],
+        chunk_tokens: usize,
+        (trace, logits, allow_tail_skip): (bool, Logits, bool),
+    ) -> Result<Output> {
         if !ids.is_empty()
             && self.placement.distributed()
             && (ids.len() > 1 || !self.placement.host_indices().is_empty())
         {
-            let batch = ids.len().min(PREFILL_CHUNK);
+            let batch = ids.len().min(chunk_tokens);
             let mut drained = false;
             for (slot, &layer) in self
                 .stage
@@ -2611,7 +2732,7 @@ impl<'a> CudaState<'a> {
             None
         };
         let mut output = Output::default();
-        let chunks: Vec<&[usize]> = ids.chunks(PREFILL_CHUNK).collect();
+        let chunks: Vec<&[usize]> = ids.chunks(chunk_tokens).collect();
         let rows = |index: usize| match logits {
             Logits::Last if index + 1 < chunks.len() => Logits::Skip,
             rows => rows,
@@ -4153,7 +4274,7 @@ mod tests {
         let path =
             std::env::var_os("BUCLE_TEST_MODEL").context("set BUCLE_TEST_MODEL to the GGUF")?;
         let model = Model::load(path)?;
-        let limit = model.config.window + PREFILL_CHUNK + 1;
+        let limit = model.config.window + PREFILL_CHUNK_MAX + 1;
         let page_rows = ATTEND_SPLIT as usize;
         for format in [KvFormat::F32, KvFormat::F16, KvFormat::Q8] {
             let run = |pages| -> Result<Vec<u32>> {

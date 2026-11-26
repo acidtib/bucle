@@ -17,7 +17,7 @@ use crate::{
 };
 
 use super::{
-    PREFILL_CHUNK, Vector,
+    PREFILL_CHUNK, PREFILL_CHUNK_MAX, Vector,
     decode_hits::{DecodeHits, SlotTable},
     device::{Device, THREADS, grid, launch},
     experts::{ExpertWork, Group},
@@ -475,6 +475,79 @@ impl Policy {
         Ok(())
     }
 
+    /// Takes `slot` out of its class while a long prefill borrows its VRAM, and drops
+    /// what it held. Returns the class so `restore` can put it back.
+    fn lend(&mut self, slot: usize) -> Result<usize> {
+        let class = self
+            .class_slots
+            .iter()
+            .position(|slots| slots.contains(&slot))
+            .context("lent cache slot class")?;
+        if let Some(slots) = self.class_slots.get_mut(class) {
+            slots.retain(|&held| held != slot);
+        }
+        if let Some(resident) = self
+            .resident
+            .get_mut(slot)
+            .context("lent cache slot")?
+            .take()
+        {
+            self.lookup.remove(&resident.key);
+        }
+        Ok(class)
+    }
+
+    /// Returns a lent slot to its class, keeping the list in ascending index order.
+    fn restore(&mut self, slot: usize, class: usize) -> Result<()> {
+        let slots = self
+            .class_slots
+            .get_mut(class)
+            .context("restored cache slot class")?;
+        let at = slots.partition_point(|&held| held < slot);
+        slots.insert(at, slot);
+        Ok(())
+    }
+
+    /// Admissions that refill empty `(slot, class)` pairs with each class's most-routed
+    /// experts over the whole run that are not resident, in slot order. Ties go to the
+    /// lower layer, then the lower expert, so the refill is deterministic.
+    fn refill(&self, slots: &[(usize, usize)]) -> Result<Vec<Admission>> {
+        let mut admissions = Vec::with_capacity(slots.len());
+        let mut chosen = std::collections::HashSet::new();
+        for (class, _) in self.class_slots.iter().enumerate() {
+            let targets: Vec<_> = slots
+                .iter()
+                .filter(|&&(_, slot_class)| slot_class == class)
+                .map(|&(slot, _)| slot)
+                .collect();
+            if targets.is_empty() {
+                continue;
+            }
+            let mut candidates = Vec::new();
+            for (layer, layer_class) in self.classes.iter().enumerate() {
+                if *layer_class != Some(class) {
+                    continue;
+                }
+                let counts = self.total.get(layer).context("cache layer counts")?;
+                for (expert, &count) in counts.iter().enumerate() {
+                    if !self.lookup.contains_key(&(layer, expert)) {
+                        candidates.push((count, layer, expert));
+                    }
+                }
+            }
+            candidates.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+            for (slot, (_, layer, expert)) in targets.into_iter().zip(candidates) {
+                if chosen.insert((layer, expert)) {
+                    admissions.push(Admission {
+                        slot,
+                        key: (layer, expert),
+                    });
+                }
+            }
+        }
+        Ok(admissions)
+    }
+
     fn trim_device(
         &mut self,
         ordinal: usize,
@@ -927,6 +1000,27 @@ fn staging_device(budgets: &[usize]) -> Option<usize> {
     }
 }
 
+/// VRAM a long prefill borrows from the expert cache (`ExpertCache::lend_for_prefill`):
+/// policy slots taken out of the cache, and extra staging slots added after the
+/// policy and staging slots. Prefill's own buffers grow with the chunk, and at large
+/// chunks nearly every expert of a layer is routed, so a bigger staging ring streams
+/// what the CPU would otherwise compute.
+pub(super) struct PrefillLease {
+    /// `(slot, class, device, gate_up bytes, down bytes)` of each lent policy slot.
+    lent: Vec<(usize, usize, usize, usize, usize)>,
+    extra_staging: usize,
+}
+
+impl PrefillLease {
+    pub(super) fn lent_slots(&self) -> usize {
+        self.lent.len()
+    }
+
+    pub(super) fn extra_staging(&self) -> usize {
+        self.extra_staging
+    }
+}
+
 pub(super) struct ExpertCache {
     policy: Policy,
     slots: Vec<Option<Slot>>,
@@ -1195,14 +1289,14 @@ impl ExpertCache {
             .map(|layer| layer.experts_used)
             .max()
             .unwrap_or(0);
-        let routes = PREFILL_CHUNK * top;
+        let routes = PREFILL_CHUNK_MAX * top;
         let peers = pool
             .peers()
             .filter(|&(ordinal, _)| uploaders.get(ordinal).is_some_and(Option::is_some))
             .map(|(ordinal, device)| -> Result<Peer> {
                 Ok(Peer {
                     ordinal,
-                    input: device.buffer(PREFILL_CHUNK * model.config.width)?,
+                    input: device.buffer(PREFILL_CHUNK_MAX * model.config.width)?,
                     decode: DecodeHitPacket::new(device, model.config.width, top)?,
                     buffers: HitBuffers::new(device, model.config.width, routes)?,
                     device: device.clone(),
@@ -1362,6 +1456,201 @@ impl ExpertCache {
     /// `device` must be the pool device that allocated the slots. Their frees may
     /// be queued on its compute stream; order any allocation on another stream
     /// after that stream before reusing the memory.
+    /// Staging slots after the policy slots, and their device.
+    pub(super) fn staging(&self) -> Result<Option<(usize, usize)>> {
+        let Some(&first) = self.staged.first() else {
+            return Ok(None);
+        };
+        let device = self
+            .slots
+            .get(first)
+            .and_then(Option::as_ref)
+            .context("staging slot")?
+            .device;
+        Ok(Some((device, self.staged.len())))
+    }
+
+    /// Bytes of one staging slot.
+    pub(super) fn staging_stride(&self) -> Result<usize> {
+        let Some(&first) = self.staged.first() else {
+            return Ok(0);
+        };
+        let slot = self
+            .slots
+            .get(first)
+            .and_then(Option::as_ref)
+            .context("staging slot")?;
+        Ok(slot.gate_up.data.len() + slot.down.data.len())
+    }
+
+    fn drain(&self, pool: &Pool, ordinal: usize) -> Result<()> {
+        pool.get(ordinal)
+            .context("expert cache device")?
+            .stream
+            .synchronize()?;
+        if let Some(uploader) = self.uploaders.get(ordinal).and_then(Option::as_ref) {
+            uploader.stream.synchronize()?;
+        }
+        Ok(())
+    }
+
+    /// Frees at least `bytes` of GPU 0's highest policy slots and adds `extra` staging
+    /// slots on the staging device, freeing their bytes on that device first.
+    /// `return_prefill` undoes both. Count-based, so the same call lends the same slots.
+    pub(super) fn lend_for_prefill(
+        &mut self,
+        pool: &Pool,
+        bytes: usize,
+        extra: usize,
+    ) -> Result<PrefillLease> {
+        let staging = self.staging()?;
+        let extra = if staging.is_some() { extra } else { 0 };
+        let stride = self.staging_stride()?;
+        let staging_device = staging.map(|(device, _)| device);
+        let mut want = vec![0usize; self.uploaders.len()];
+        *want.first_mut().context("expert cache device")? = bytes;
+        if let Some(device) = staging_device {
+            let slot = want.get_mut(device).context("expert staging device")?;
+            *slot = slot.saturating_add(extra.saturating_mul(stride));
+        }
+        for (ordinal, &bytes) in want.iter().enumerate() {
+            if bytes != 0 {
+                self.drain(pool, ordinal)?;
+            }
+        }
+        let mut lent = Vec::new();
+        let mut freed = vec![0usize; want.len()];
+        let policy_slots = self.policy.resident.len();
+        for index in (0..policy_slots).rev() {
+            let Some(device) = self
+                .slots
+                .get(index)
+                .and_then(Option::as_ref)
+                .map(|slot| slot.device)
+            else {
+                continue;
+            };
+            let (Some(&need), Some(have)) = (want.get(device), freed.get_mut(device)) else {
+                continue;
+            };
+            if *have >= need {
+                continue;
+            }
+            let class = self.policy.lend(index)?;
+            let slot = self
+                .slots
+                .get_mut(index)
+                .and_then(Option::take)
+                .context("lent expert slot")?;
+            let (gate, down) = (slot.gate_up.data.len(), slot.down.data.len());
+            *have += gate + down;
+            lent.push((index, class, device, gate, down));
+        }
+        if let Some(device) = staging_device {
+            let target = pool.get(device).context("expert staging device")?;
+            let (gate, down) = self
+                .staged
+                .first()
+                .and_then(|&first| self.slots.get(first))
+                .and_then(Option::as_ref)
+                .map(|slot| (slot.gate_up.data.len(), slot.down.data.len()))
+                .context("staging slot")?;
+            for _ in 0..extra {
+                let matrix = |bytes| -> Result<Matrix> {
+                    Ok(Matrix {
+                        data: target
+                            .buffer(bytes)
+                            .context("could not allocate prefill staging slots")?,
+                        kind: KIND_Q8_REPACKED,
+                        width: 0,
+                        rows: 0,
+                    })
+                };
+                self.staged.push(self.slots.len());
+                self.staged_keys.push(None);
+                self.slots.push(Some(Slot {
+                    device,
+                    gate_up: matrix(gate)?,
+                    down: matrix(down)?,
+                    content: None,
+                    ready: None,
+                    uploaded_token: 0,
+                    released: None,
+                }));
+            }
+        }
+        Ok(PrefillLease {
+            lent,
+            extra_staging: extra,
+        })
+    }
+
+    /// Drops the extra staging slots, reallocates the lent policy slots at their
+    /// indices and refills them with the run's most-routed experts that are not
+    /// resident, so decode after a long prefill finds the cache as full as before.
+    /// Returns the experts uploaded.
+    pub(super) fn return_prefill(
+        &mut self,
+        pool: &Pool,
+        model: &Model,
+        lease: PrefillLease,
+    ) -> Result<usize> {
+        let staging_device = self.staging()?.map(|(device, _)| device);
+        self.drain(pool, 0)?;
+        if let Some(device) = staging_device {
+            self.drain(pool, device)?;
+        }
+        for _ in 0..lease.extra_staging {
+            let index = self.staged.pop().context("prefill staging slot")?;
+            self.staged_keys.pop();
+            ensure!(
+                index + 1 == self.slots.len(),
+                "prefill staging slots must be the last slots"
+            );
+            self.slots.pop();
+        }
+        for &(_, _, device, _, _) in &lease.lent {
+            self.drain(pool, device)?;
+        }
+        let mut restored = Vec::with_capacity(lease.lent.len());
+        for &(index, class, device, gate, down) in &lease.lent {
+            let target = pool.get(device).context("lent expert slot device")?;
+            let matrix = |bytes| -> Result<Matrix> {
+                Ok(Matrix {
+                    data: target
+                        .buffer(bytes)
+                        .context("could not reallocate a lent expert slot")?,
+                    kind: KIND_Q8_REPACKED,
+                    width: 0,
+                    rows: 0,
+                })
+            };
+            let slot = self.slots.get_mut(index).context("lent expert slot")?;
+            ensure!(slot.is_none(), "lent expert slot {index} is occupied");
+            *slot = Some(Slot {
+                device,
+                gate_up: matrix(gate)?,
+                down: matrix(down)?,
+                content: None,
+                ready: None,
+                uploaded_token: 0,
+                released: None,
+            });
+            self.policy.restore(index, class)?;
+            restored.push((index, class));
+        }
+        let admissions = self.policy.refill(&restored)?;
+        let count = admissions.len();
+        for admission in admissions {
+            let layer = model
+                .layers
+                .get(admission.key.0)
+                .context("refilled expert layer")?;
+            self.upload(model, layer, admission)?;
+        }
+        Ok(count)
+    }
+
     pub(super) fn return_loan(
         &mut self,
         device: &Device,
@@ -2708,6 +2997,58 @@ mod tests {
             policy.install(admission)?;
         }
         assert!(policy.resident.iter().all(Option::is_some));
+        Ok(())
+    }
+
+    #[test]
+    fn prefill_lend_restores_slots_in_order_and_refills_hottest_missing() -> Result<()> {
+        // Two layers of four experts in one class, four slots.
+        let mut policy = Policy::new(
+            [4, 4],
+            vec![Some(0), Some(0)],
+            vec![vec![0, 1, 2, 3]],
+            vec![0; 4],
+        );
+        policy.install(Admission {
+            slot: 0,
+            key: (0, 0),
+        })?;
+        policy.install(Admission {
+            slot: 3,
+            key: (1, 2),
+        })?;
+        *policy
+            .total
+            .get_mut(0)
+            .and_then(|row| row.get_mut(3))
+            .unwrap() = 9;
+        *policy
+            .total
+            .get_mut(1)
+            .and_then(|row| row.get_mut(1))
+            .unwrap() = 9;
+        *policy
+            .total
+            .get_mut(1)
+            .and_then(|row| row.get_mut(2))
+            .unwrap() = 20;
+        // Lending slot 3 drops (1, 2), which then counts as missing.
+        assert_eq!(policy.lend(3)?, 0);
+        assert_eq!(policy.lend(1)?, 0);
+        assert_eq!(policy.class_slots[0], vec![0, 2]);
+        assert!(!policy.lookup.contains_key(&(1, 2)));
+        policy.restore(3, 0)?;
+        policy.restore(1, 0)?;
+        assert_eq!(policy.class_slots[0], vec![0, 1, 2, 3]);
+        let refill = policy.refill(&[(1, 0), (3, 0)])?;
+        let keys: Vec<_> = refill.iter().map(|a| (a.slot, a.key)).collect();
+        // Most routed first; the tie at 9 goes to the lower layer. (0, 0) is resident.
+        assert_eq!(keys, vec![(1, (1, 2)), (3, (0, 3))]);
+        assert_eq!(
+            policy.refill(&[(1, 0), (3, 0)])?.len(),
+            2,
+            "refill is repeatable"
+        );
         Ok(())
     }
 
