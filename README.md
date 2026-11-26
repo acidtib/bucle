@@ -22,10 +22,14 @@ visit. The loop shape comes from the model config, never hard-coded.
 
 The dense weights (attention, AttnRes mix, routers) live on GPU 0. The routed experts
 (128 per layer, 8 chosen per token) are too big for VRAM, so they stay memory-mapped
-from the model files in RAM (they appear as page cache, not process memory). Hot
-experts are cached in VRAM on every GPU and computed there; the rest are
-computed on the CPU from RAM. Results merge in route order, so outputs do not depend
-on which device computed a route.
+from the model file in RAM (they appear as page cache, not process memory). Hot
+experts are cached in VRAM on every visible GPU and computed there; the rest are
+computed on the CPU from RAM by a pool of spinning worker threads. Results merge in
+route order. With the expert cache off, outputs are bit-identical however the work is
+split; with it on, a route computed on the GPU instead of the CPU can round differently.
+
+Cache uploads come from a pinned copy of the cached experts, already repacked for the
+GPU kernels (about 15 GB for UD-Q4_K_XL). K/V is stored in FP16 by default.
 
 Supported files:
 
@@ -37,29 +41,34 @@ Supported files:
   NVFP4/MXFP8 experts in place of its Q8_0 experts (`convert-experts`, see
   `tools/compare/README.md`).
 
-Other GGUF quantizations (IQ4_NL, k-quants) are not supported yet
-([#9](https://github.com/acidtib/bucle/issues/9)).
+Other GGUF quantizations are not supported yet. ggml-org's IQ4_NL GGUF is in progress
+([#42](https://github.com/acidtib/bucle/issues/42)).
 
 ## Where it stands
 
-Two GTX 1080s (PCIe 3.0 x8 each), i7-9700K, 4 GiB of expert cache on GPU 0 and 7 GiB
-on GPU 1, tokens per second, against llama.cpp's best placement on the same file
-(`docs/milestone-4-report.md`):
+Reference machine: i7-9700K, 64 GB of RAM, GTX 1080s on PCIe 3.0 x8. UD-Q4_K_XL,
+opencode's first 4,096 prompt tokens then 128 greedy decode steps, tokens per second,
+default settings (`docs/milestone-8-report.md`):
 
-| File | Workload | Bucle | llama.cpp |
-|---|---|---:|---:|
-| Unsloth UD-Q4_K_XL (17.6 GB) | Chat decode | 23.26 | 15.54 |
-| | Prose prefill (2,000 tokens) | 62.65 | 77.53 |
-| ggml-org Q8_0 (27.8 GB) | Chat decode | 16.6 | 8.63 |
-| | Prose prefill | 50.40 | 41.14 |
-| | Decode after 2,000 tokens | 11.94 | 7.46 |
+| GPUs | Prefill | Decode |
+|---:|---:|---:|
+| 1 GTX 1080 | 142 | 22.0 |
+| 2 GTX 1080 | 199 | 31.8 |
+
+On one card the automatic context is 43,008 tokens. The last head-to-head with
+llama.cpp's best placement on the same file and two cards (`docs/milestone-4-report.md`)
+measured chat decode at 31.9 tokens/s against 15.3, and prose prefill at 205 against
+76.4. That comparison used a different workload from the table above.
+
+Chat, serve, prefix reuse across turns and DSpark were checked end to end against
+plain greedy decode, and tool calls against llama-server, on one and two cards
+(`docs/milestone-5-report.md`).
 
 ## Build and run
 
 ```sh
 RUSTFLAGS="-C target-cpu=native" cargo build --release --features cuda
-target/release/bucle bench MODEL.gguf --device cuda --expert-cache-mib 4096 \
-  --tokens 1 2 3
+target/release/bucle bench MODEL.gguf --device cuda --tokens 1,2,3 --steps 32
 ```
 
 `bucle --help` lists the commands. Correctness gates and benchmarks are in
@@ -88,16 +97,17 @@ is also used automatically with pipes. The right column hides automatically
 below 78 columns. Chat keeps the previous turns on the GPU.
 
 Both commands default to greedy generation. Add `--draft FILE.gguf` to use
-DSpark with greedy generation. The context is sized from the first GPU's total
-VRAM minus a 768 MiB desktop reserve, the engine and a 3 GiB expert cache (about
-21.5k tokens on a GTX 1080, 11k with the drafter loaded, and the same at every
-launch). GPU 0's expert cache then takes the free VRAM left after the engine and
-the context rows, so desktop use shrinks the cache rather than the context;
-every other visible GPU joins with the VRAM it has free. Startup prints the
-chosen pool. Each token of context costs 64 KiB of first-GPU VRAM. Use
-`--context` and
-`--expert-cache-mib` (GPU 0's budget; 0 keeps every expert on the CPU) to
-override them.
+DSpark with greedy generation. The context is sized from the first GPU's total VRAM
+after a desktop reserve, the engine and a minimum expert cache: 43,008 tokens on a GTX 1080 with FP16 K/V, the same at
+every launch. GPU 0's expert cache then takes the free VRAM left after the engine and
+the context rows, so desktop use shrinks the cache rather than the context; every
+other visible GPU joins with the VRAM it has free. Startup prints the chosen context
+and pool. Override them with `--context` and `--expert-cache-mib` (GPU 0's budget; 0
+keeps every expert on the CPU).
+
+Opt-in trade-offs, measured in `docs/milestone-8-report.md`: `--kv-format q8_0` stores
+K/V as Q8_0 for about 1.9x the context, and `--tail-skip N` skips low-ranked experts
+that missed every GPU (faster decode, slightly lossy).
 
 The server listens on `127.0.0.1` only, without authentication. Use model
 `inkling-2-mini`. For OpenAI clients, set the base URL to
@@ -129,8 +139,8 @@ provider to the project's `opencode.json`:
 
 Keep `limit.context` at or below the context the server prints at startup
 (also reported as `max_model_len` by `/v1/models`). The first turn
-prefills the whole prompt (about 45 s on two GTX 1080s); later turns
-reuse it and take seconds.
+prefills the whole prompt (about 67 s on one GTX 1080 and 43 s on two); later
+turns reuse it and take a few seconds.
 
 ## Workspace layout
 
@@ -148,6 +158,8 @@ consumer, build configuration, or release artifact. Otherwise use a module.
 ## Docs
 
 - `AGENTS.md`: rules for contributors and coding agents.
+- `docs/mission.md`: goals and where the project stands.
 - `docs/inkling-2-mini.md`: the architecture spec.
+- `tools/compare/README.md`: correctness gates and benchmarks.
 - `docs/milestone-*-report.md`: what each milestone changed and measured.
 - GitHub issues on `acidtib/bucle`: planned and open work, grouped by milestone.
