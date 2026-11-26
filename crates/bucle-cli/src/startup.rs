@@ -5,7 +5,7 @@ use bucle_engine::{
     Model,
     cuda::{
         AttentionFormat, CudaState, INITIAL_KV_TOKENS, KvDevice, KvFormat, KvLocation, KvPlan,
-        plan_kv,
+        PrefillActivations, plan_kv,
     },
 };
 use bucle_tokens::{ChatTemplate, Tokenizer};
@@ -62,6 +62,9 @@ pub(crate) struct ModelArgs {
     /// Attention weight storage. q8_0 keeps checkpoint precision; q5_0 is lossy and opt-in.
     #[arg(long, value_name = "q8_0|q5_0", default_value = "q8_0")]
     attn_format: AttentionFormat,
+    /// Activation precision for tiled CUDA prefill. q8_0 is lossy and opt-in.
+    #[arg(long, value_name = "f32|q8_0", default_value = "f32")]
+    prefill_activations: PrefillActivations,
     /// Lossy, opt-in: in decode and verification, skip a routed expert that is resident on
     /// no GPU and that every token ranks below place N. Prefill and --routes runs use exact routing.
     #[arg(long, value_name = "N")]
@@ -96,14 +99,20 @@ pub(crate) fn with_session(
         .iter()
         .map(|bytes| bytes / MIB)
         .collect();
-    let mut state = plan.build(&model, false, format, args.attn_format)?;
+    let mut state = plan.build(
+        &model,
+        false,
+        format,
+        args.attn_format,
+        args.prefill_activations,
+    )?;
     state.set_tail_skip(args.tail_skip)?;
     if let Some(draft) = &args.draft {
         state
             .attach_drafter(draft)
             .context("load DSpark drafter; reduce the first GPU cache if VRAM is low")?;
     }
-    print_expert_pool(&state, &model, args.attn_format)?;
+    print_expert_pool(&state, &model, args.attn_format, args.prefill_activations)?;
     run(
         &mut Session::new(state, tokenizer, template, context, args.draft.is_some()),
         &budgets,
@@ -207,6 +216,7 @@ impl MemoryPlan {
         benchmark: bool,
         format: KvFormat,
         attention: AttentionFormat,
+        prefill_activations: PrefillActivations,
     ) -> Result<CudaState<'a>> {
         let context = self.kv.limit;
         CudaState::with_page_plan(
@@ -216,7 +226,7 @@ impl MemoryPlan {
             benchmark,
             (&self.expert_base_bytes, &self.expert_loan_bytes),
             format,
-            attention,
+            (attention, prefill_activations),
         )
         .with_context(|| {
             format!(
@@ -331,9 +341,13 @@ pub fn print_expert_pool(
     state: &CudaState<'_>,
     model: &Model,
     attention: AttentionFormat,
+    prefill_activations: PrefillActivations,
 ) -> Result<()> {
     let saved_mib = attention.bytes_saved(model) as f64 / (1024.0 * 1024.0);
     eprintln!("Attention weights: {attention}, {saved_mib:.1} MiB VRAM saved on GPU 0");
+    if prefill_activations != PrefillActivations::F32 {
+        eprintln!("Prefill activations: {prefill_activations} (lossy tiled projections)");
+    }
     let pool = state.expert_pool();
     if pool.is_empty() {
         let name = CudaContext::new(0)?.name()?;

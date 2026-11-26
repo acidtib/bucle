@@ -138,6 +138,10 @@ struct Input {
     #[cfg(feature = "cuda")]
     #[arg(long, value_name = "q8_0|q5_0")]
     attn_format: Option<bucle_engine::cuda::AttentionFormat>,
+    /// Activation precision for tiled CUDA prefill (default: f32). q8_0 is lossy and opt-in.
+    #[cfg(feature = "cuda")]
+    #[arg(long, value_name = "f32|q8_0")]
+    prefill_activations: Option<bucle_engine::cuda::PrefillActivations>,
     /// Lossy, opt-in: in decode and verification, skip a routed expert that is resident on
     /// no GPU and that every token ranks below place N. Prefill and --routes runs use exact routing.
     #[cfg(feature = "cuda")]
@@ -324,6 +328,11 @@ fn main() -> Result<()> {
         input.attn_format.is_none() || matches!(input.device, Device::Cuda),
         "--attn-format requires --device cuda"
     );
+    #[cfg(feature = "cuda")]
+    ensure!(
+        input.prefill_activations.is_none() || matches!(input.device, Device::Cuda),
+        "--prefill-activations requires --device cuda"
+    );
     let mut model = Model::load(&input.model)?;
     if let Some(path) = &input.experts {
         model.attach_experts(path)?;
@@ -350,6 +359,7 @@ fn main() -> Result<()> {
             .unwrap_or(bucle_cli::KvFormatArg::F16)
             .into();
         let attention = input.attn_format.unwrap_or_default();
+        let prefill_activations = input.prefill_activations.unwrap_or_default();
         let plan = bucle_cli::plan_memory(
             &model,
             draft,
@@ -358,7 +368,7 @@ fn main() -> Result<()> {
             format,
             attention,
         )?;
-        let mut state = plan.build(&model, benchmark, format, attention)?;
+        let mut state = plan.build(&model, benchmark, format, attention, prefill_activations)?;
         state.set_tail_skip(input.tail_skip)?;
         if let Command::Bench {
             draft: Some(path), ..
@@ -366,7 +376,7 @@ fn main() -> Result<()> {
         {
             state.attach_drafter(path)?;
         }
-        bucle_cli::print_expert_pool(&state, &model, attention)?;
+        bucle_cli::print_expert_pool(&state, &model, attention, prefill_activations)?;
         return run(&command, input, &mut state);
     }
     #[cfg(feature = "cuda")]

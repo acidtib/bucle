@@ -523,7 +523,7 @@ mod tests {
 
     use bucle_engine::{
         Model,
-        cuda::{AttentionFormat, KV_PAGE, KvFormat, KvPlan},
+        cuda::{AttentionFormat, KV_PAGE, KvFormat, KvPlan, PrefillActivations},
     };
 
     use super::*;
@@ -651,7 +651,7 @@ mod tests {
             false,
             (&[expert_cache_mib * 1024 * 1024], &[0]),
             KvFormat::F32,
-            AttentionFormat::Q8,
+            (AttentionFormat::Q8, PrefillActivations::F32),
         )
     }
 

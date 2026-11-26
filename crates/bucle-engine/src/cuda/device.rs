@@ -9,6 +9,8 @@ use cudarc::{
     nvrtc::Ptx,
 };
 
+use super::PrefillActivations;
+
 pub(super) const THREADS: u32 = 128;
 
 pub(super) fn grid(x: u32, y: u32, shared_mem_bytes: u32) -> LaunchConfig {
@@ -36,6 +38,7 @@ macro_rules! kernels {
         #[derive(Clone)]
         pub(super) struct Device {
             pub(super) stream: Arc<CudaStream>,
+            pub(super) prefill_activations: PrefillActivations,
             $(pub(super) $name: CudaFunction,)+
         }
 
@@ -60,6 +63,7 @@ macro_rules! kernels {
                 )).context("could not load sm_61 cubin")?;
                 Ok(Self {
                     stream: context.new_stream()?,
+                    prefill_activations: PrefillActivations::default(),
                     $($name: module.load_function(stringify!($name))?,)+
                 })
             }
@@ -108,6 +112,11 @@ kernels!(
     experts_tiled_nv4r,
     experts_tiled_nl4r,
     experts_tiled_mx8r,
+    quantize_prefill_q8,
+    tiled_q8r_dp4a,
+    tiled_multi_q8r_dp4a,
+    experts_tiled_q8r_dp4a,
+    experts_tiled_nv4r_dp4a,
     matvec_wide,
     matbatch_wide,
     matvec_columns,

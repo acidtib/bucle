@@ -711,6 +711,156 @@ TILED_ENTRY(tiled_nl4r, format_nl4)
 TILED_ENTRY(tiled_mx8r, format_mx8)
 TILED_ENTRY(tiled_q5r, format_q5)
 
+// One warp per activation block. Scales stay in FP32; unlike the K/V quantizer,
+// use division by the scale itself so the codes follow round(x / scale).
+extern "C" __global__ void quantize_prefill_q8(const float *input, signed char *codes,
+                                               float *scales, uint blocks) {
+    const uint i = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint block = i / warp;
+    if (block >= blocks) return;
+    const float x = input[i];
+    float amax = fabsf(x);
+    for (uint offset = warp / 2; offset; offset /= 2)
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, offset));
+    const float scale = amax / 127.0f;
+    codes[i] = scale == 0.0f ? 0 : static_cast<signed char>(roundf(x / scale));
+    if (i % warp == 0) scales[block] = scale;
+}
+
+// Each nibble supplies a byte selector for 2 * |E2M1|. Select from a second
+// table for negative nibbles to get four exact signed int8 codes.
+__device__ int nv4_dp4a_codes(uint nibbles) {
+    const uint mag = nibbles & 0x7777u;
+    const uint sign = __byte_perm(0, 0xffffffffu, (nibbles & 0x8888u) >> 1);
+    const uint pos = __byte_perm(0x03020100u, 0x0c080604u, mag);
+    const uint neg = __byte_perm(0xfdfeff00u, 0xf4f8fafcu, mag);
+    return static_cast<int>((pos & ~sign) | (neg & sign));
+}
+
+template <uint format>
+__device__ void project_tiled_dp4a(const char *weights, const signed char *codes,
+                                  const float *scales, float *out, uint width,
+                                  uint stored, uint rows, uint batch, float cap) {
+    constexpr uint packed_depth = tile_depth / 4;
+    constexpr uint groups = format == format_nv4 ? 2 : 1;
+    constexpr uint group_depth = packed_depth / groups;
+    // Each int holds four consecutive columns of one row/token, so dp4a consumes
+    // it directly. Adjacent rows/tokens at the same packed depth are laid out
+    // together for the aligned int4 loads into each thread's 4 x 4 dot tile.
+    __shared__ __align__(16) int tile_w[packed_depth][tile_pitch];
+    __shared__ __align__(16) int tile_x[packed_depth][tile_pitch];
+    __shared__ float tile_ws[groups][tile_rows], tile_xs[tile_tokens];
+    const uint row_base = blockIdx.x * tile_rows, token_base = blockIdx.y * tile_tokens;
+    if (row_base >= rows || token_base >= batch) return;
+    const uint t = threadIdx.x;
+    const uint line = t / 4, pair = t % 4;
+    const uint row = row_base + line, token = token_base + line;
+    const uint row_group = t / 16, token_group = t % 16;
+    float sums[4][4] = {};
+    for (uint depth = 0; depth < width; depth += tile_depth) {
+        const uint column = depth + pair * 8;
+        int2 w = {};
+        if (format == format_nv4) {
+            if (row < rows) {
+                const uint nibbles = __ldg(reinterpret_cast<const uint *>(
+                    weights + size_t(row) * (width / 2) + column / 2));
+                w = make_int2(nv4_dp4a_codes(nibbles), nv4_dp4a_codes(nibbles >> 16));
+            }
+            if (pair % 2 == 0) {
+                const auto *ws = reinterpret_cast<const unsigned char *>(weights) +
+                                 size_t(stored) * (width / 2);
+                // e4m3_over_256 decodes scale / 256. Also fold in the 1/2
+                // that compensates for doubling E2M1 into integer codes.
+                tile_ws[pair / 2][line] = row < rows
+                    ? e4m3_over_256(__ldg(ws + size_t(row) * (width / 16) + column / 16)) * 128.0f
+                    : 0.0f;
+            }
+        } else {
+            if (row < rows)
+                w = __ldg(reinterpret_cast<const int2 *>(weights + size_t(row) * width + column));
+            if (pair == 0) {
+                const auto *ws = reinterpret_cast<const __half *>(weights + size_t(stored) * width);
+                tile_ws[0][line] = row < rows
+                    ? __half2float(__ldg(ws + size_t(row) * (width / 32) + depth / 32))
+                    : 0.0f;
+            }
+        }
+        int2 x = {};
+        if (token < batch)
+            x = __ldg(reinterpret_cast<const int2 *>(codes + size_t(token) * width + column));
+        if (pair == 0)
+            tile_xs[line] = token < batch ? __ldg(scales + size_t(token) * (width / 32) + depth / 32) : 0.0f;
+        tile_w[2 * pair][line] = w.x;
+        tile_w[2 * pair + 1][line] = w.y;
+        tile_x[2 * pair][line] = x.x;
+        tile_x[2 * pair + 1][line] = x.y;
+        __syncthreads();
+        #pragma unroll
+        for (uint g = 0; g < groups; ++g) {
+            int dots[4][4] = {};
+            #pragma unroll
+            for (uint k = 0; k < group_depth; ++k) {
+                const uint d = g * group_depth + k;
+                const int4 a = reinterpret_cast<const int4 *>(tile_w[d])[row_group];
+                const int4 b = reinterpret_cast<const int4 *>(tile_x[d])[token_group];
+                const int wr[4] = {a.x, a.y, a.z, a.w}, xr[4] = {b.x, b.y, b.z, b.w};
+                #pragma unroll
+                for (uint i = 0; i < 4; ++i)
+                    #pragma unroll
+                    for (uint j = 0; j < 4; ++j)
+                        dots[i][j] = __dp4a(wr[i], xr[j], dots[i][j]);
+            }
+            // Lossy by design: round activations to int8, then scale each exact
+            // integer dot once and add it to the FP32 sum in column order.
+            #pragma unroll
+            for (uint i = 0; i < 4; ++i) {
+                const float ws = tile_ws[g][row_group * 4 + i];
+                #pragma unroll
+                for (uint j = 0; j < 4; ++j)
+                    sums[i][j] += float(dots[i][j]) * (ws * tile_xs[token_group * 4 + j]);
+            }
+        }
+        __syncthreads();
+    }
+    #pragma unroll
+    for (uint i = 0; i < 4; ++i) {
+        const uint r = row_base + row_group * 4 + i;
+        if (r >= rows) continue;
+        float factor = 1.0f;
+        if (format == format_nv4) {
+            const size_t offset = size_t(stored) * (width / 2 + width / 16) + size_t(r) * 4;
+            if (offset % 4 == 0) {
+                factor = __ldg(reinterpret_cast<const float *>(weights + offset));
+            } else {
+                // An odd number of rows with only 32-column alignment can place
+                // the factor plane at a two-byte boundary.
+                const auto *halves = reinterpret_cast<const uint16_t *>(weights + offset);
+                factor = __uint_as_float(uint(__ldg(halves)) | (uint(__ldg(halves + 1)) << 16));
+            }
+        }
+        #pragma unroll
+        for (uint j = 0; j < 4; ++j) {
+            const uint tok = token_base + token_group * 4 + j;
+            if (tok >= batch) continue;
+            const float sum = sums[i][j] * factor;
+            out[size_t(tok) * rows + r] = cap == 0 ? sum : cap * tanhf(sum / cap);
+        }
+    }
+}
+
+extern "C" __global__ void tiled_q8r_dp4a(const char *weights, const signed char *codes,
+                                          const float *scales, float *out, uint width,
+                                          uint stored, uint rows, uint batch, float cap) {
+    project_tiled_dp4a<format_q8>(weights, codes, scales, out, width, stored, rows, batch, cap);
+}
+
+extern "C" __global__ void tiled_multi_q8r_dp4a(Projections projections, const signed char *codes,
+                                                const float *scales, uint width, uint batch) {
+    const uint z = blockIdx.z;
+    project_tiled_dp4a<format_q8>(projections.weights[z], codes, scales, projections.out[z],
+                                  width, projections.stored[z], projections.stored[z], batch, 0.0f);
+}
+
 extern "C" __global__ void tiled_multi_q8r(Projections projections, const float *input,
                                            uint width, uint batch) {
     const uint z = blockIdx.z;
@@ -843,6 +993,18 @@ GROUPED_TILED_ENTRY(experts_tiled_q8r, format_q8)
 GROUPED_TILED_ENTRY(experts_tiled_nv4r, format_nv4)
 GROUPED_TILED_ENTRY(experts_tiled_nl4r, format_nl4)
 GROUPED_TILED_ENTRY(experts_tiled_mx8r, format_mx8)
+
+#define GROUPED_DP4A_ENTRY(name, format)                                                       \
+    extern "C" __global__ void name(const ExpertTask *tasks, const signed char *codes,        \
+                                    const float *scales, float *out, uint width, uint rows) { \
+        const ExpertTask task = tasks[blockIdx.z];                                             \
+        const size_t start = size_t(task.start) * width;                                       \
+        project_tiled_dp4a<format>(task.weights, codes + start, scales + start / 32,           \
+                                   out + size_t(task.start) * rows, width, rows, rows,        \
+                                   task.count, 0.0f);                                          \
+    }
+GROUPED_DP4A_ENTRY(experts_tiled_q8r_dp4a, format_q8)
+GROUPED_DP4A_ENTRY(experts_tiled_nv4r_dp4a, format_nv4)
 
 extern "C" __global__ void normalize(const float *input, const float *weight, float *out,
                                      uint width, uint heads, uint has_weight, uint clip,

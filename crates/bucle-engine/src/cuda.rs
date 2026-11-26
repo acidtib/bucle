@@ -218,6 +218,41 @@ impl AttentionFormat {
     }
 }
 
+/// Activation precision for eligible CUDA tiled prefill projections.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PrefillActivations {
+    #[default]
+    F32,
+    /// Lossy int8 activations with FP32 scales, used only with Q8 and NVFP4 weights.
+    Q8,
+}
+
+impl std::str::FromStr for PrefillActivations {
+    type Err = &'static str;
+
+    fn from_str(value: &str) -> std::result::Result<Self, Self::Err> {
+        match value {
+            "f32" => Ok(Self::F32),
+            "q8_0" => Ok(Self::Q8),
+            _ => Err("expected f32 or q8_0"),
+        }
+    }
+}
+
+impl std::fmt::Display for PrefillActivations {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::F32 => "f32",
+            Self::Q8 => "q8_0",
+        })
+    }
+}
+
+struct Q8Activations {
+    codes: CudaSlice<i8>,
+    scales: Vector,
+}
+
 /// One page's keys or values in their stored format.
 enum KvBuffer {
     Mapped(host_attention::Buffer),
@@ -1145,6 +1180,28 @@ impl Device {
         Ok(out)
     }
 
+    fn quantize_prefill(&self, input: &CudaView<f32>) -> Result<Q8Activations> {
+        const BLOCK: u32 = 32;
+        let len = u32::try_from(input.len()).context("prefill activation size exceeds u32")?;
+        ensure!(
+            len > 0 && len.is_multiple_of(BLOCK),
+            "prefill activations need complete blocks of {BLOCK} values"
+        );
+        let blocks = len / BLOCK;
+        let mut codes = self.buffer(len as usize)?;
+        let mut scales = self.buffer(blocks as usize)?;
+        launch!(
+            self,
+            quantize_prefill_q8,
+            grid(len.div_ceil(THREADS), 1, 0),
+            input,
+            &mut codes,
+            &mut scales,
+            &blocks
+        );
+        Ok(Q8Activations { codes, scales })
+    }
+
     fn project(
         &self,
         matrix: &Matrix,
@@ -1165,6 +1222,30 @@ impl Device {
         }
         .filter(|_| tiled && batch >= TILED_MIN_BATCH && matrix.width.is_multiple_of(32));
         if let Some(kernel) = tiled_kernel {
+            let config = LaunchConfig {
+                grid_dim: (rows.div_ceil(TILE_ROWS), batch.div_ceil(TILE_TOKENS), 1),
+                block_dim: (TILE_THREADS, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            if self.prefill_activations == PrefillActivations::Q8 && matrix.kind == KIND_Q8_REPACKED
+            {
+                let Q8Activations { codes, scales } = self.quantize_prefill(&input.as_view())?;
+                launch!(
+                    self,
+                    tiled_q8r_dp4a,
+                    config,
+                    &matrix.data,
+                    &codes,
+                    &scales,
+                    &mut out,
+                    &matrix.width,
+                    &matrix.rows,
+                    &rows,
+                    &batch,
+                    &cap
+                );
+                return Ok(out);
+            }
             let mut args = self.stream.launch_builder(kernel);
             args.arg(&matrix.data)
                 .arg(input)
@@ -1174,11 +1255,6 @@ impl Device {
                 .arg(&rows)
                 .arg(&batch)
                 .arg(&cap);
-            let config = LaunchConfig {
-                grid_dim: (rows.div_ceil(TILE_ROWS), batch.div_ceil(TILE_TOKENS), 1),
-                block_dim: (TILE_THREADS, 1, 1),
-                shared_mem_bytes: 0,
-            };
             // SAFETY: matches the tiled kernels' signature (the repacked projections'),
             // with live buffers sized for `rows` outputs per token and width % 32 == 0.
             unsafe { args.launch(config) }.context("tiled projection")?;
@@ -1370,6 +1446,27 @@ impl Device {
             };
             (kernel, config)
         };
+        if tiled && self.prefill_activations == PrefillActivations::Q8 {
+            let dp4a = match kind {
+                KIND_Q8_REPACKED => Some(&self.experts_tiled_q8r_dp4a),
+                KIND_NV4_REPACKED => Some(&self.experts_tiled_nv4r_dp4a),
+                _ => None,
+            };
+            if let Some(kernel) = dp4a {
+                let Q8Activations { codes, scales } = self.quantize_prefill(input)?;
+                let mut args = self.stream.launch_builder(kernel);
+                args.arg(tasks)
+                    .arg(&codes)
+                    .arg(&scales)
+                    .arg(out)
+                    .arg(&width)
+                    .arg(&rows);
+                // SAFETY: same task and output layout as the FP32 launch below. The
+                // quantized input keeps the packed row order with one scale per 32 codes.
+                unsafe { args.launch(config) }.context("grouped dp4a expert projection")?;
+                return Ok(());
+            }
+        }
         let mut args = self.stream.launch_builder(kernel);
         args.arg(tasks).arg(input).arg(out).arg(&width).arg(&rows);
         // SAFETY: matches the grouped kernels' signature. Every task points at a live
@@ -1434,8 +1531,6 @@ impl Device {
             (true, false, false) => (&self.matbatch_multi_q5r, 4),
         };
         let width = first.width;
-        let mut args = self.stream.launch_builder(kernel);
-        args.arg(&projections).arg(input).arg(&width).arg(&batch);
         let (row_blocks, threads) = if tiled {
             (most_rows.div_ceil(TILE_ROWS), TILE_THREADS)
         } else if batch == 1 || q5 {
@@ -1449,6 +1544,22 @@ impl Device {
             block_dim: (threads, 1, 1),
             shared_mem_bytes: 0,
         };
+        if tiled && !q5 && self.prefill_activations == PrefillActivations::Q8 {
+            let Q8Activations { codes, scales } = self.quantize_prefill(&input.as_view())?;
+            launch!(
+                self,
+                tiled_multi_q8r_dp4a,
+                config,
+                &projections,
+                &codes,
+                &scales,
+                &width,
+                &batch
+            );
+            return Ok(outputs);
+        }
+        let mut args = self.stream.launch_builder(kernel);
+        args.arg(&projections).arg(input).arg(&width).arg(&batch);
         // SAFETY: matches `Projections` and the multi-projection kernels; every pointer
         // is a live matrix or an output sized for its rows times `batch`.
         unsafe { args.launch(config) }.context("multi-matrix projection")?;
@@ -2087,7 +2198,7 @@ impl<'a> CudaState<'a> {
             benchmark,
             (&budgets, &loans),
             KvFormat::F32,
-            AttentionFormat::Q8,
+            (AttentionFormat::Q8, PrefillActivations::F32),
         )
     }
 
@@ -2102,7 +2213,7 @@ impl<'a> CudaState<'a> {
         benchmark: bool,
         expert_memory: (&[usize], &[usize]),
         format: KvFormat,
-        attention: AttentionFormat,
+        (attention, prefill_activations): (AttentionFormat, PrefillActivations),
     ) -> Result<Self> {
         // `max_past` in the convolution kernels keeps the history ring in registers.
         ensure!(
@@ -2162,7 +2273,7 @@ impl<'a> CudaState<'a> {
         let cache_enabled =
             validate_expert_memory(&plan, initial_pages, kv_bytes_per_token, budgets, loans)?;
         let placement = Placement::new(&plan.page_devices, context.max_pages(), budgets.len())?;
-        let pool = Pool::new(budgets.len())?;
+        let pool = Pool::new(budgets.len(), prefill_activations)?;
         let q4_kernels = if format == KvFormat::Q4 {
             std::iter::once((0, pool.primary()))
                 .chain(pool.peers())
@@ -4123,6 +4234,7 @@ impl<'a> CudaState<'a> {
 mod tests {
     use super::weights::{repack_expert, repack_q8, repacked_len, tests::ggml_q5_values};
     use super::*;
+    use crate::prefill_reference::{E2M1_INT8, quantize_block};
     use crate::tensor::{Kind, Tensor};
     use cudarc::driver::CudaContext;
     use half::{bf16, f16};
@@ -4237,7 +4349,7 @@ mod tests {
             false,
             (budgets, &loans),
             KvFormat::F16,
-            AttentionFormat::Q8,
+            (AttentionFormat::Q8, PrefillActivations::F32),
         )?;
         let force = |state: &mut CudaState, routes: &[usize]| -> Result<()> {
             let ids = routes
@@ -4482,7 +4594,7 @@ mod tests {
                     false,
                     (&[0], &[0]),
                     format,
-                    AttentionFormat::Q8,
+                    (AttentionFormat::Q8, PrefillActivations::F32),
                 )?;
                 let mut bits = Vec::new();
                 let mut record = |row: Vec<f32>| bits.extend(row.into_iter().map(f32::to_bits));
@@ -4557,7 +4669,7 @@ mod tests {
                 false,
                 (&[512 << 20], &loans),
                 KvFormat::F32,
-                AttentionFormat::Q8,
+                (AttentionFormat::Q8, PrefillActivations::F32),
             )?;
             let slots = |state: &CudaState<'_>| {
                 state
@@ -4609,7 +4721,7 @@ mod tests {
                 false,
                 (&vec![3072 << 20; devices], &vec![0; devices]),
                 KvFormat::F16,
-                AttentionFormat::Q8,
+                (AttentionFormat::Q8, PrefillActivations::F32),
             )?;
             let row = state.prefill_last(&prompt)?;
             let cache = state
@@ -5106,6 +5218,181 @@ mod tests {
             for output in device.mats(&[&matrix, &matrix], &single, (1, false))? {
                 assert_eq!(bits(&device.stream.clone_dtoh(&output)?), bits(row));
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a CUDA device"]
+    fn prefill_quantizer_matches_cpu_bits() -> Result<()> {
+        let Some(device) = device()? else {
+            return Ok(());
+        };
+        // Include incomplete launch blocks, a zero scale, exact half ties, and
+        // values small enough that their scales would underflow in FP16.
+        let mut input = samples(67, 11 * 32);
+        input[..32].fill(-0.0);
+        input[32..37].copy_from_slice(&[127.0, -0.5, 0.5, -2.5, 2.5]);
+        input[64..96].iter_mut().for_each(|x| *x *= 1e-8);
+        let gpu = device.stream.clone_htod(&input)?;
+        let Q8Activations { codes, scales } = device.quantize_prefill(&gpu.as_view())?;
+        let codes = device.stream.clone_dtoh(&codes)?;
+        let scales = device.stream.clone_dtoh(&scales)?;
+        for ((input, codes), scale) in input
+            .as_chunks::<32>()
+            .0
+            .iter()
+            .zip(codes.as_chunks::<32>().0)
+            .zip(scales)
+        {
+            let (expected_scale, expected_codes) = quantize_block(input);
+            assert_eq!(scale.to_bits(), expected_scale.to_bits());
+            assert_eq!(*codes, expected_codes);
+        }
+        Ok(())
+    }
+
+    fn prefill_dot(kind: Kind, row: &[u8], activations: &[(f32, [i8; 32])]) -> f64 {
+        let (factor, groups, columns, bytes) = if matches!(kind, Kind::Nv4) {
+            let (factor, groups) = row.split_first_chunk::<4>().unwrap();
+            (f64::from(f32::from_le_bytes(*factor)), groups, 16, 9)
+        } else {
+            (1.0, row, 32, 34)
+        };
+        let mut result = 0.0;
+        for (group, weights) in groups.chunks_exact(bytes).enumerate() {
+            let (x_scale, x_codes) = &activations[group * columns / 32];
+            let x_codes = &x_codes[group * columns % 32..][..columns];
+            let scale = if matches!(kind, Kind::Nv4) {
+                f64::from(crate::tensor::e4m3(weights[0])) * 0.5
+            } else {
+                f64::from(f16::from_le_bytes([weights[0], weights[1]]).to_f32())
+            };
+            let dot: i32 = x_codes
+                .iter()
+                .enumerate()
+                .map(|(k, &x)| {
+                    let w = if matches!(kind, Kind::Nv4) {
+                        E2M1_INT8[usize::from((weights[1 + k / 2] >> (4 * (k % 2))) & 15)]
+                    } else {
+                        weights[2 + k] as i8
+                    };
+                    i32::from(w) * i32::from(x)
+                })
+                .sum();
+            result += f64::from(dot) * (scale * f64::from(*x_scale));
+        }
+        result * factor
+    }
+
+    fn assert_prefill_dot(actual: &[f32], expected: &[f64], rows: usize) {
+        assert_eq!(actual.len(), expected.len());
+        for (actual, expected) in actual.chunks_exact(rows).zip(expected.chunks_exact(rows)) {
+            let squared_error: f64 = actual
+                .iter()
+                .zip(expected)
+                .map(|(&a, e)| (f64::from(a) - e).powi(2))
+                .sum();
+            let squared_norm: f64 = expected.iter().map(|e| e * e).sum();
+            assert!(
+                squared_error.sqrt() <= 1e-5 * squared_norm.sqrt(),
+                "relative L2 error {}",
+                (squared_error / squared_norm).sqrt()
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a CUDA device"]
+    fn tiled_dp4a_projections_match_fp64_quantized_dots() -> Result<()> {
+        let Some(mut device) = device()? else {
+            return Ok(());
+        };
+        device.prefill_activations = PrefillActivations::Q8;
+        let (first, second, rows) = (69u32, 17u32, 67usize);
+        let batch = first + second;
+        for (kind, width) in [(Kind::Q8, 1152), (Kind::Nv4, 96)] {
+            let values = samples(71, width * rows);
+            let mut raw = Vec::new();
+            for (r, values) in values.chunks_exact(width).enumerate() {
+                if matches!(kind, Kind::Q8) {
+                    for block in values.as_chunks::<32>().0 {
+                        raw.extend(f16::from_f32(block[0] * 0.01).to_le_bytes());
+                        raw.extend(block.iter().map(|x| (x * 128.0) as i8 as u8));
+                    }
+                } else {
+                    raw.extend((0.5_f32 + r as f32 * 0.03).to_le_bytes());
+                    for block in values.as_chunks::<16>().0 {
+                        raw.push(((block[0].abs() * 128.0) as u8).min(126));
+                        let nibble = |x: f32| ((x + 1.0) * 8.0) as u8 & 15;
+                        raw.extend(
+                            block
+                                .as_chunks::<2>()
+                                .0
+                                .iter()
+                                .map(|&[a, b]| nibble(a) | (nibble(b) << 4)),
+                        );
+                    }
+                }
+            }
+            let mut packed = vec![0; raw.len()];
+            let matrix = Matrix {
+                kind: repack_expert(kind, &raw, (width, rows), &mut packed, 1.0)?,
+                data: device.stream.clone_htod(&packed)?,
+                width: width as u32,
+                rows: rows as u32,
+            };
+            let input = samples(73, batch as usize * width);
+            let expected: Vec<f64> = input
+                .chunks_exact(width)
+                .flat_map(|input| {
+                    let activations: Vec<_> = input
+                        .as_chunks::<32>()
+                        .0
+                        .iter()
+                        .map(quantize_block)
+                        .collect();
+                    raw.chunks_exact(raw.len() / rows)
+                        .map(move |row| prefill_dot(kind, row, &activations))
+                })
+                .collect();
+            let input = device.stream.clone_htod(&input)?;
+            if matches!(kind, Kind::Q8) {
+                let single = device.mat(&matrix, &input, (batch, true))?;
+                let single = device.stream.clone_dtoh(&single)?;
+                assert_prefill_dot(&single, &expected, rows);
+                for output in device.mats(&[&matrix, &matrix], &input, (batch, true))? {
+                    let actual = device.stream.clone_dtoh(&output)?;
+                    assert!(
+                        actual
+                            .iter()
+                            .zip(&single)
+                            .all(|(a, b)| a.to_bits() == b.to_bits())
+                    );
+                }
+            }
+            // The second run reads codes and scales at a nonzero offset, and
+            // its blockIdx.y == 1 tile must skip the short task.
+            let ptr = matrix.data.device_ptr(&device.stream).0;
+            let tasks = device.stream.clone_htod(&[
+                ptr,
+                u64::from(first) << 32,
+                0,
+                0,
+                ptr,
+                (u64::from(second) << 32) | u64::from(first),
+            ])?;
+            let mut out = device.buffer(expected.len())?;
+            device.experts(
+                matrix.kind,
+                &tasks.as_view(),
+                &input.as_view(),
+                &mut out,
+                (matrix.width, matrix.rows),
+                (first, 3),
+                (true, false),
+            )?;
+            assert_prefill_dot(&device.stream.clone_dtoh(&out)?, &expected, rows);
         }
         Ok(())
     }

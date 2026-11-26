@@ -2,6 +2,8 @@ mod forward;
 mod gguf;
 mod model;
 mod native;
+#[cfg(test)]
+mod prefill_reference;
 mod state;
 mod tensor;
 

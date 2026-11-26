@@ -1,6 +1,6 @@
 use anyhow::Result;
 
-use super::device::Device;
+use super::{PrefillActivations, device::Device};
 
 /// The CUDA devices for one state, in visible ordinal order with GPU 0 first.
 /// Even an idle peer with a zero expert budget gets a context and a compute stream.
@@ -12,10 +12,18 @@ pub(super) struct Pool {
 }
 
 impl Pool {
-    pub(super) fn new(device_count: usize) -> Result<Self> {
+    pub(super) fn new(
+        device_count: usize,
+        prefill_activations: PrefillActivations,
+    ) -> Result<Self> {
+        let open = |ordinal| {
+            let mut device = Device::new(ordinal)?;
+            device.prefill_activations = prefill_activations;
+            Ok(device)
+        };
         // The convenience constructor can omit the budget list, but still needs GPU 0.
-        let primary = Device::new(0)?;
-        let peers = (1..device_count).map(Device::new).collect::<Result<_>>()?;
+        let primary = open(0)?;
+        let peers = (1..device_count).map(open).collect::<Result<_>>()?;
         Ok(Self { primary, peers })
     }
 

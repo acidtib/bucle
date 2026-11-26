@@ -2772,6 +2772,7 @@ fn launch_device_hits(
 ) -> Result<()> {
     let ranks = buffers.ranks.as_mut_slice()?;
     let mut packed = 0;
+    let mut tiled_input_end = 0;
     // Tasks for the tiled kernels first (prefill experts with enough rows to fill a
     // tile), then the per-row ones; each set is one launch per stage.
     let mut tasks = [Vec::new(), Vec::new()];
@@ -2808,6 +2809,9 @@ fn launch_device_hits(
         let (gate_pointer, _) = slot.gate_up.data.device_ptr(&device.stream);
         let (down_pointer, _) = slot.down.data.device_ptr(&device.stream);
         let set = usize::from(!(tiled && count as u32 >= super::TILED_MIN_BATCH));
+        if set == 0 {
+            tiled_input_end = packed + count;
+        }
         tasks[set].push((gate_pointer, down_pointer, run));
         widest[set] = widest[set].max(count as u32);
         used.push(index);
@@ -2916,10 +2920,24 @@ fn launch_device_hits(
     }
     let mut gates = device.buffer(gate_rows as usize * packed as usize)?;
     for (start, end, set_widest, set_experts, set_tiled) in sets {
+        if set_experts == 0 {
+            continue;
+        }
+        // Task metadata is grouped by launch, but runs still follow expert order.
+        // Don't quantize or allocate scratch for rows past the last tiled run.
+        let tiled_source;
+        let source = if set_tiled {
+            tiled_source = input
+                .try_slice(..tiled_input_end * width as usize)
+                .context("tiled expert input rows")?;
+            &tiled_source
+        } else {
+            &input
+        };
         device.experts(
             gate_kind,
             &words.slice(start..end),
-            &input,
+            source,
             &mut gates,
             (width, gate_rows),
             (set_widest, set_experts),
@@ -2939,10 +2957,20 @@ fn launch_device_hits(
     );
     let mut values = device.buffer(width as usize * packed as usize)?;
     for (start, end, set_widest, set_experts, set_tiled) in sets {
+        if set_experts == 0 {
+            continue;
+        }
+        let source = if set_tiled {
+            active
+                .try_slice(..tiled_input_end * hidden as usize)
+                .context("tiled expert activation rows")?
+        } else {
+            active.as_view()
+        };
         device.experts(
             down_kind,
             &words.slice(task_words + start..task_words + end),
-            &active.as_view(),
+            &source,
             &mut values,
             (hidden, width),
             (set_widest, set_experts),
