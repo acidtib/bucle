@@ -89,16 +89,18 @@ GTX 1080 and 44 s on two. Later turns reuse the cache and take a few seconds.
 
 ## Options
 
-Startup picks the context limit from GPU 0's VRAM, 43,008 tokens on a GTX 1080.
-Chat and serve allocate full-attention K/V for at most 8,192 tokens initially and
-lend the unused VRAM to GPU 0's expert cache. When more tokens are needed, the
-allocation doubles or grows to fit the request, up to the limit, and the expert
-cache returns slots. Sliding-window rings stay fixed. Startup prints the context
-limit, initial K/V capacity, and expert pool.
+Chat and serve plan the context limit from available VRAM across the visible GPUs,
+up to the model's limit. Full-attention K/V starts with at most 8,192 tokens on
+GPU 0. As the conversation grows, each GPU gives back expert slots to make room
+for its new K/V pages. After the first page, placement balances the rows held by
+each GPU by memory bandwidth. Sliding-window rings stay fixed on GPU 0. Startup
+prints the context limit, planned page counts per GPU, initial K/V capacity, and
+expert pool. One-shot commands such as `bench`, `logits`, and `decode` use the same
+pool planner and preallocate K/V for their run length.
 
 - `--context N` sets the context limit, including generated tokens.
-- `--expert-cache-mib N` sets GPU 0's expert budget at the context limit. 0 keeps every
-  expert on the CPU.
+- `--expert-cache-mib N` sets GPU 0's expert budget at the context limit. 0 disables
+  expert caching on every GPU without changing K/V placement.
 - `--draft dspark.gguf` turns on DSpark speculative decoding.
 - `--kv-format q8_0` stores K/V in 8 bits for about 1.9 times the context.
 - `--attn-format q5_0` stores attention weights in 5 bits. It frees 230 MiB for experts and

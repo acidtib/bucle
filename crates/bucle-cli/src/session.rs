@@ -521,7 +521,10 @@ impl Output<'_> {
 mod tests {
     use std::time::Instant;
 
-    use bucle_engine::Model;
+    use bucle_engine::{
+        Model,
+        cuda::{AttentionFormat, KV_PAGE, KvFormat, KvPlan},
+    };
 
     use super::*;
 
@@ -640,11 +643,16 @@ mod tests {
         capacity: usize,
         expert_cache_mib: usize,
     ) -> Result<CudaState<'_>> {
-        if expert_cache_mib == 0 {
-            CudaState::new(model, capacity, false)
-        } else {
-            CudaState::with_expert_cache(model, capacity, false, &[expert_cache_mib])
-        }
+        let pages = capacity.div_ceil(KV_PAGE);
+        CudaState::with_page_plan(
+            model,
+            KvPlan::new(capacity, vec![0; pages]),
+            pages,
+            false,
+            (&[expert_cache_mib * 1024 * 1024], &[0]),
+            KvFormat::F32,
+            AttentionFormat::Q8,
+        )
     }
 
     #[test]

@@ -23,6 +23,10 @@ impl Pool {
         &self.primary
     }
 
+    pub(super) fn len(&self) -> usize {
+        1 + self.peers.len()
+    }
+
     pub(super) fn get(&self, ordinal: usize) -> Option<&Device> {
         match ordinal {
             0 => Some(self.primary()),

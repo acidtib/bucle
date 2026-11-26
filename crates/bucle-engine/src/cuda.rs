@@ -45,6 +45,7 @@ struct ContextCapacity {
 }
 
 impl ContextCapacity {
+    #[cfg(test)]
     fn new(limit: usize, pages: usize) -> Self {
         Self {
             limit,
@@ -67,12 +68,6 @@ impl ContextCapacity {
             .filter(|&needed| needed <= self.limit)
             .context("CUDA request context capacity exceeded")?;
         Ok(self.pages.max(page_count(needed, self.page_rows)))
-    }
-
-    fn expert_loan(self, bytes_per_token: usize) -> Result<usize> {
-        (self.limit - self.allocated_rows())
-            .checked_mul(bytes_per_token)
-            .context("CUDA K/V loan size overflow")
     }
 }
 /// Tokens per prefill chunk. Larger chunks fill the tiled kernels and spread per-visit
@@ -136,6 +131,8 @@ mod dspark;
 mod expert_cache;
 mod experts;
 mod host_memory;
+mod kv_pages;
+mod kv_plan;
 mod pool;
 mod weights;
 mod workers;
@@ -145,6 +142,8 @@ use device::{Device, THREADS, grid, launch};
 pub use expert_cache::PoolDevice;
 use expert_cache::{Admission, CacheStats, ExpertCache, HitBuffers};
 use experts::{ExpertWeights, ExpertWork};
+use kv_pages::{PeerAttention, PeerSlot, Placement};
+pub use kv_plan::{KvDevice, KvPlan, plan_kv};
 use pool::Pool;
 use weights::{
     Controller, KIND_F32_COLUMNS, KIND_MX8_REPACKED, KIND_NL4_REPACKED, KIND_NV4_REPACKED,
@@ -216,7 +215,7 @@ macro_rules! launch_kv {
             macro_rules! run {
                 ($kernel:ident) => {
                     launch!($device, $kernel, $grid, $($before,)* &kv.table, &kv.page_rows,
-                        &kv.capacity, $($after),*)
+                        &kv.capacity, &kv.index_address, $($after),*)
                 };
             }
             match kv.format {
@@ -340,6 +339,10 @@ struct KvPage {
 struct KvPages {
     pages: Vec<KvPage>,
     table: CudaSlice<KvPageEntry>,
+    indices: Option<Vec<u32>>,
+    // Tables and the immutable global-page list are used on their owning stream.
+    _device_indices: Option<CudaSlice<u32>>,
+    index_address: u64,
     format: KvFormat,
     page_rows: u32,
     capacity: u32,
@@ -347,6 +350,7 @@ struct KvPages {
 }
 
 impl KvPages {
+    #[cfg(test)]
     fn new(
         device: &Device,
         format: KvFormat,
@@ -355,20 +359,66 @@ impl KvPages {
         page_rows: usize,
         pages: usize,
     ) -> Result<Self> {
+        Self::planned(
+            device,
+            format,
+            width,
+            ContextCapacity {
+                limit: capacity,
+                page_rows,
+                pages,
+            },
+            None,
+        )
+    }
+
+    fn planned(
+        device: &Device,
+        format: KvFormat,
+        width: usize,
+        context: ContextCapacity,
+        indices: Option<&[u32]>,
+    ) -> Result<Self> {
         // Reserve space for the small table up front; only its populated prefix is read.
+        let device_indices = indices
+            .map(|indices| device.stream.clone_htod(indices))
+            .transpose()?;
+        let index_address = device_indices
+            .as_ref()
+            .map_or(0, |indices| indices.device_ptr(&device.stream).0);
         let mut kv = Self {
             pages: Vec::new(),
-            table: device.buffer(page_count(capacity, page_rows))?,
+            table: device.buffer(indices.map_or_else(|| context.max_pages(), <[u32]>::len))?,
+            indices: indices.map(<[u32]>::to_vec),
+            _device_indices: device_indices,
+            index_address,
             format,
-            page_rows: u32::try_from(page_rows)?,
-            capacity: u32::try_from(capacity)?,
+            page_rows: u32::try_from(context.page_rows)?,
+            capacity: u32::try_from(context.limit)?,
             width,
         };
-        kv.add_pages(device, pages)?;
+        kv.add_pages(device, context.pages)?;
         Ok(kv)
     }
 
+    fn active_indices(&self, end: u32) -> &[u32] {
+        let indices = self.indices.as_deref().unwrap_or_default();
+        let needed = end.div_ceil(self.page_rows);
+        let (active, _) = indices.split_at(indices.partition_point(|&page| page < needed));
+        active
+    }
+
+    fn active(&self, end: u32) -> u32 {
+        self.indices.as_ref().map_or_else(
+            || end.div_ceil(self.page_rows),
+            |_| self.active_indices(end).len() as u32,
+        )
+    }
+
     fn add_pages(&mut self, device: &Device, pages: usize) -> Result<()> {
+        let pages = self.indices.as_ref().map_or(pages, |indices| {
+            indices.partition_point(|&index| (index as usize) < pages)
+        });
         if pages <= self.pages.len() {
             return Ok(());
         }
@@ -377,6 +427,11 @@ impl KvPages {
         // This slot is updated only once all of its new allocations succeed.
         let new_pages = (self.pages.len()..pages)
             .map(|page| {
+                let page = self
+                    .indices
+                    .as_ref()
+                    .and_then(|indices| indices.get(page))
+                    .map_or(page, |&page| page as usize);
                 let len = page_len(self.capacity as usize, self.page_rows as usize, page)
                     .checked_mul(self.width)
                     .context("CUDA K/V page size overflow")?;
@@ -403,6 +458,7 @@ impl KvPages {
 
 struct Slot {
     kv: KvPages,
+    peers: Vec<PeerSlot>,
     sliding: bool,
     conv: [Vector; 4],
 }
@@ -666,6 +722,8 @@ struct Stage {
     // Fields drop in order: drain decode streams before freeing the cache's slots,
     // and keep the pool's devices alive until both are gone.
     decode_hits: Option<DecodeHits>,
+    // Drain DMA before dropping the slots that own the pinned staging.
+    peer_attention: PeerAttention,
     /// Indexed by physical layer.
     layers: Vec<LayerWeights>,
     /// Indexed by visit slot.
@@ -711,6 +769,8 @@ pub struct CudaState<'a> {
     output_query: Vector,
     position: usize,
     context: ContextCapacity,
+    kv_plan: KvPlan,
+    placement: Placement,
     kv_bytes_per_token: usize,
     forced_routes: Option<Routes>,
     tail_skip: Option<usize>,
@@ -754,14 +814,20 @@ impl Device {
         layer: &Layer,
         context: ContextCapacity,
         format: KvFormat,
+        indices: Option<&[u32]>,
+        peers: Vec<PeerSlot>,
     ) -> Result<Slot> {
         // A chunk appends all K/V before attention, so leave room for its
         // future positions without evicting keys needed by its first token.
-        let (capacity, page_rows, pages) = if layer.sliding {
+        let context = if layer.sliding {
             let ring = context.limit.min(model.config.window + PREFILL_CHUNK - 1);
-            (ring, ring, 1)
+            ContextCapacity {
+                limit: ring,
+                page_rows: ring,
+                pages: 1,
+            }
         } else {
-            (context.limit, context.page_rows, context.pages)
+            context
         };
         let alloc = |len| self.stream.alloc_zeros::<f32>(len);
         let kv = layer.kv_width();
@@ -775,7 +841,8 @@ impl Device {
         );
         // Attention reads only positions already written by append_kv.
         Ok(Slot {
-            kv: KvPages::new(self, format, kv, capacity, page_rows, pages)?,
+            kv: KvPages::planned(self, format, kv, context, indices)?,
+            peers,
             sliding: layer.sliding,
             conv: [
                 alloc(kv * past)?,
@@ -1326,6 +1393,35 @@ impl Device {
         kv: &KvPages,
         (position, rows): (u32, u32),
     ) -> Result<()> {
+        self.append_rows([k, v], kv, (position, rows), 0, u32::MAX)
+    }
+
+    fn append_span(
+        &self,
+        k: &Vector,
+        v: &Vector,
+        kv: &KvPages,
+        chunk: Chunk,
+        rows: std::ops::Range<u32>,
+        local: u32,
+    ) -> Result<()> {
+        self.append_rows(
+            [k, v],
+            kv,
+            (chunk.position + rows.start, rows.end - rows.start),
+            rows.start,
+            local,
+        )
+    }
+
+    fn append_rows(
+        &self,
+        [k, v]: [&Vector; 2],
+        kv: &KvPages,
+        (position, rows): (u32, u32),
+        source_row: u32,
+        local: u32,
+    ) -> Result<()> {
         let width = kv.width as u32;
         // THREADS is whole warps and Q8 widths are whole blocks, so each warp of
         // append_kv_q8 quantizes one block.
@@ -1335,7 +1431,7 @@ impl Device {
             grid(width.div_ceil(THREADS), rows, 0),
             [k, v],
             kv,
-            [&width, &position]
+            [&width, &position, &source_row, &local]
         );
         Ok(())
     }
@@ -1350,17 +1446,30 @@ impl Device {
         shape: [u32; 6],
         (position, batch, sliding): (u32, u32, bool),
     ) -> Result<Vector> {
+        let pages = if sliding {
+            1
+        } else {
+            (position + batch).div_ceil(kv.page_rows)
+        };
+        let mut partial = self.buffer::<f32>(partial_page_len(shape, batch) * pages as usize)?;
+        self.attend_partials(inputs, kv, shape, (position, batch, sliding), &mut partial)?;
+        let [q, ..] = inputs;
+        self.merge_partials(q, shape, batch, pages, &partial)
+    }
+
+    fn attend_partials(
+        &self,
+        inputs: [&Vector; 4],
+        kv: &KvPages,
+        shape: [u32; 6],
+        (position, batch, sliding): (u32, u32, bool),
+        partial: &mut Vector,
+    ) -> Result<()> {
         let [q, relative, sinks, table] = inputs;
         let [width, heads, kv_heads, rel_width, extent, window] = shape;
         let group = heads / kv_heads;
         let end = position + batch;
-        let pages = if sliding {
-            1
-        } else {
-            end.div_ceil(kv.page_rows)
-        };
-        let page_len = batch as usize * heads as usize * (width as usize + 2);
-        let mut partial = self.buffer::<f32>(page_len * pages as usize)?;
+        let pages = if sliding { 1 } else { kv.active(end) };
         if batch > SPLIT_BATCH
             && width == THREADS
             && rel_width == TILED_RELATIVE
@@ -1379,17 +1488,8 @@ impl Device {
                 [q, relative, sinks, table],
                 kv,
                 [
-                    &mut partial,
-                    &width,
-                    &heads,
-                    &kv_heads,
-                    &rel_width,
-                    &extent,
-                    &window,
-                    &position,
-                    &batch,
-                    &tokens,
-                    &sliding,
+                    partial, &width, &heads, &kv_heads, &rel_width, &extent, &window, &position,
+                    &batch, &tokens, &sliding,
                 ]
             );
         } else {
@@ -1412,13 +1512,21 @@ impl Device {
             } else {
                 0
             };
-            let total_blocks = end.div_ceil(split) - first_block;
+            let total_blocks = if let Some(&last) = kv.active_indices(end).last() {
+                // Every earlier local page has a full set of blocks, but the last
+                // local page is short only if it is also the last global page seen.
+                let last_rows = (end - last * kv.page_rows).min(kv.page_rows);
+                (pages - 1) * (kv.page_rows / split) + last_rows.div_ceil(split)
+            } else {
+                end.div_ceil(split) - first_block
+            };
             let blocks_per_page = if sliding {
                 total_blocks
             } else {
                 kv.page_rows / split
             };
-            let mut blocks = self.buffer::<f32>(page_len * total_blocks as usize)?;
+            let mut blocks =
+                self.buffer::<f32>(partial_page_len(shape, batch) * total_blocks as usize)?;
             let mut dims = grid(if gqa { kv_heads } else { heads }, batch, 0);
             dims.grid_dim.2 = total_blocks;
             if gqa {
@@ -1470,19 +1578,32 @@ impl Device {
                 attend_page,
                 page_grid,
                 &blocks,
-                &mut partial,
+                partial,
                 &width,
                 &heads,
                 &total_blocks,
-                &blocks_per_page
+                &blocks_per_page,
+                &kv.index_address
             );
         }
+        Ok(())
+    }
+
+    fn merge_partials(
+        &self,
+        q: &Vector,
+        shape: [u32; 6],
+        batch: u32,
+        pages: u32,
+        partial: &Vector,
+    ) -> Result<Vector> {
+        let [width, heads, ..] = shape;
         let mut out = self.buffer(q.len())?;
         launch!(
             self,
             attend_merge,
             grid(heads, batch, 0),
-            &partial,
+            partial,
             &mut out,
             &width,
             &heads,
@@ -1541,8 +1662,33 @@ impl Device {
     }
 }
 
+fn partial_page_len([width, heads, ..]: [u32; 6], batch: u32) -> usize {
+    batch as usize * heads as usize * (width as usize + 2)
+}
+
+fn validate_expert_memory(
+    plan: &KvPlan,
+    initial_pages: usize,
+    bytes_per_token: usize,
+    bases: &[usize],
+    loans: &[usize],
+) -> Result<bool> {
+    ensure!(
+        !bases.is_empty() && bases.len() == loans.len(),
+        "expert cache budgets and K/V loans must match the CUDA device count"
+    );
+    let enabled = bases.iter().chain(loans).any(|&bytes| bytes != 0);
+    if enabled {
+        ensure!(
+            plan.bytes_from_page(initial_pages, bases.len(), bytes_per_token)? == loans,
+            "expert K/V loans must match the unallocated pages on each CUDA device"
+        );
+    }
+    Ok(enabled)
+}
+
 impl<'a> CudaState<'a> {
-    /// VRAM each token of context capacity adds on the engine's device: K/V rows in the
+    /// VRAM each token of context capacity adds to its page's device: K/V rows in the
     /// full-attention slots, stored in `format`. Sliding-window rings stop growing at
     /// the window and belong to the fixed cost.
     pub fn context_bytes_per_token(model: &Model, format: KvFormat) -> Result<usize> {
@@ -1555,78 +1701,52 @@ impl<'a> CudaState<'a> {
     }
 
     /// `expert_cache_mib` holds one expert budget per CUDA device, indexed by ordinal.
-    /// A zero budget leaves that device in the CUDA pool without expert slots,
-    /// and a peer expert cache needs a cache on device 0. The K/V cache is F32.
+    /// A zero budget leaves that device in the CUDA pool without expert slots.
+    /// Preallocates all K/V pages on GPU 0 in F32.
     pub fn with_expert_cache(
         model: &'a Model,
         capacity: usize,
         benchmark: bool,
         expert_cache_mib: &[usize],
     ) -> Result<Self> {
-        Self::with_expert_cache_format(model, capacity, benchmark, expert_cache_mib, KvFormat::F32)
-    }
-
-    /// Like `with_expert_cache`, with an explicit K/V storage format.
-    pub fn with_expert_cache_format(
-        model: &'a Model,
-        capacity: usize,
-        benchmark: bool,
-        expert_cache_mib: &[usize],
-        format: KvFormat,
-    ) -> Result<Self> {
-        Self::with_expert_cache_formats(
+        ensure!(
+            (1..=model.context_length().min(i32::MAX as usize)).contains(&capacity),
+            "invalid CUDA request context limit {capacity}"
+        );
+        let pages = page_count(capacity, KV_PAGE);
+        let mut budgets = expert_cache_mib
+            .iter()
+            .map(|budget| {
+                budget
+                    .checked_mul(1024 * 1024)
+                    .context("expert cache budget is too large")
+            })
+            .collect::<Result<Vec<_>>>()?;
+        if budgets.is_empty() {
+            budgets.push(0);
+        }
+        let loans = vec![0; budgets.len()];
+        Self::with_page_plan(
             model,
-            capacity,
+            KvPlan::new(capacity, vec![0; pages]),
+            pages,
             benchmark,
-            expert_cache_mib,
-            format,
+            (&budgets, &loans),
+            KvFormat::F32,
             AttentionFormat::Q8,
         )
     }
 
-    /// Like `with_expert_cache_format`, with an explicit attention weight format as well.
-    pub fn with_expert_cache_formats(
+    /// Builds a state with the given full-attention placement and initial page count.
+    /// `expert_memory` is (base budgets at the limit, loans for unallocated pages),
+    /// both in bytes and CUDA ordinal order. Include zero entries for idle devices.
+    /// Two all-zero vectors disable expert caching without changing page placement.
+    pub fn with_page_plan(
         model: &'a Model,
-        capacity: usize,
+        plan: KvPlan,
+        initial_pages: usize,
         benchmark: bool,
-        expert_cache_mib: &[usize],
-        format: KvFormat,
-        attention: AttentionFormat,
-    ) -> Result<Self> {
-        Self::with_context_capacity(
-            model,
-            ContextCapacity::new(capacity, page_count(capacity, KV_PAGE)),
-            benchmark,
-            expert_cache_mib,
-            format,
-            attention,
-        )
-    }
-
-    /// Builds a conversation state. The expert budgets are for the full context;
-    /// GPU 0 can also borrow the bytes for full-attention rows not allocated yet.
-    pub fn with_growing_context(
-        model: &'a Model,
-        limit: usize,
-        expert_cache_mib: &[usize],
-        format: KvFormat,
-        attention: AttentionFormat,
-    ) -> Result<Self> {
-        Self::with_context_capacity(
-            model,
-            ContextCapacity::new(limit, 1),
-            false,
-            expert_cache_mib,
-            format,
-            attention,
-        )
-    }
-
-    fn with_context_capacity(
-        model: &'a Model,
-        context: ContextCapacity,
-        benchmark: bool,
-        expert_cache_mib: &[usize],
+        expert_memory: (&[usize], &[usize]),
         format: KvFormat,
         attention: AttentionFormat,
     ) -> Result<Self> {
@@ -1636,13 +1756,14 @@ impl<'a> CudaState<'a> {
             "the CUDA backend supports convolution kernels of at most 9 taps"
         );
         let config = &model.config;
+        let context = ContextCapacity {
+            limit: plan.limit,
+            page_rows: plan.page_rows,
+            pages: initial_pages,
+        };
         ensure!(
-            expert_cache_mib.first().copied().unwrap_or(0) != 0
-                || expert_cache_mib.iter().skip(1).all(|&budget| budget == 0),
-            "a peer expert cache also needs a cache on the first GPU"
-        );
-        ensure!(
-            context.page_rows.is_multiple_of(ATTEND_SPLIT as usize) && context.page_rows != 0,
+            context.page_rows.is_multiple_of(ATTEND_SPLIT as usize)
+                && (1..=i32::MAX as usize).contains(&context.page_rows),
             "CUDA K/V page size must be a positive multiple of {ATTEND_SPLIT}"
         );
         ensure!(
@@ -1653,7 +1774,6 @@ impl<'a> CudaState<'a> {
             context.pages
         );
         let kv_bytes_per_token = Self::context_bytes_per_token(model, format)?;
-        let loan = context.expert_loan(kv_bytes_per_token)?;
         // The current attention kernel owns one output channel per thread.
         ensure!(
             model
@@ -1682,8 +1802,13 @@ impl<'a> CudaState<'a> {
             model.schedule.visits().len() <= 4096,
             "too many visits for CUDA AttnRes scratch"
         );
-        let pool = Pool::new(expert_cache_mib.len())?;
-        // Every physical layer's dense weights and every visit slot live on GPU 0.
+        let (budgets, loans) = expert_memory;
+        let cache_enabled =
+            validate_expert_memory(&plan, initial_pages, kv_bytes_per_token, budgets, loans)?;
+        let placement = Placement::new(&plan.page_devices, context.max_pages(), budgets.len())?;
+        let pool = Pool::new(budgets.len())?;
+        let peer_attention = PeerAttention::new(&pool, &placement, model)?;
+        // Dense weights and convolution histories live on GPU 0.
         let device = pool.primary();
         let initial_free = if benchmark {
             device.stream.context().mem_get_info()?.0
@@ -1716,12 +1841,17 @@ impl<'a> CudaState<'a> {
             .iter()
             .enumerate()
             .map(|(slot, &layer)| {
+                let layer = model.layers.get(layer).context("invalid slot layer")?;
+                let indices =
+                    (!layer.sliding && placement.distributed()).then(|| placement.indices(0));
                 device
                     .slot(
                         model,
-                        model.layers.get(layer).context("invalid slot layer")?,
+                        layer,
                         context,
                         format,
+                        indices,
+                        peer_attention.slots(&placement, layer, format, context)?,
                     )
                     .with_context(|| {
                         format!(
@@ -1732,8 +1862,8 @@ impl<'a> CudaState<'a> {
             })
             .collect::<Result<_>>()?;
         device.stream.synchronize()?;
-        let expert_cache = (expert_cache_mib.first().copied().unwrap_or(0) != 0)
-            .then(|| ExpertCache::new(&pool, model, expert_cache_mib, loan))
+        let expert_cache = cache_enabled
+            .then(|| ExpertCache::new(&pool, model, budgets, loans))
             .transpose()?;
         let decode_hits = expert_cache
             .as_ref()
@@ -1753,6 +1883,7 @@ impl<'a> CudaState<'a> {
             model,
             stage: Stage {
                 decode_hits,
+                peer_attention,
                 layers,
                 slots,
                 expert_buffers: [None, None],
@@ -1769,6 +1900,8 @@ impl<'a> CudaState<'a> {
             output_query,
             position: 0,
             context,
+            kv_plan: plan,
+            placement,
             kv_bytes_per_token,
             forced_routes: None,
             tail_skip: None,
@@ -1791,25 +1924,44 @@ impl<'a> CudaState<'a> {
             ..self.context
         };
         let capacity = context.allocated_rows();
-        let loan = context.expert_loan(self.kv_bytes_per_token)?;
-        // Return expert slots first to make room for new pages.
-        let returned = if let Some(cache) = &mut stage.expert_cache {
-            cache.return_loan(stage.pool.primary(), loan)?
-        } else {
-            0
-        };
+        let new_devices = self
+            .kv_plan
+            .page_devices
+            .get(self.context.pages..pages)
+            .context("CUDA K/V growth outside page plan")?;
+        let mut returned = 0;
         // Full-attention rows below position stay in their existing pages, including
         // the prefix saved by a checkpoint. Rings and convolution histories never move.
         let mut grow = || -> Result<()> {
+            if let Some(cache) = &mut stage.expert_cache {
+                let remaining = self.kv_plan.bytes_from_page(
+                    pages,
+                    stage.pool.len(),
+                    self.kv_bytes_per_token,
+                )?;
+                // Give back the loan on every device about to allocate pages.
+                for (ordinal, loan) in remaining.into_iter().enumerate() {
+                    if new_devices.contains(&ordinal) {
+                        let device = stage.pool.get(ordinal).context("CUDA K/V loan device")?;
+                        let count = cache.return_loan(device, ordinal, loan)?;
+                        returned += count;
+                        if ordinal != 0 && count != 0 {
+                            // Peer K/V pages are allocated on a different stream.
+                            device.stream.synchronize()?;
+                        }
+                    }
+                }
+            }
             for slot in stage.slots.iter_mut().filter(|slot| !slot.sliding) {
                 slot.kv.add_pages(stage.pool.primary(), pages)?;
+                stage.peer_attention.grow(&mut slot.peers, pages)?;
             }
             Ok(())
         };
         let grown = grow();
         // Invalidate freed pointers even if an allocation failed. The live
         // expert-to-slot map is snapshotted as usual at the next decode token.
-        if returned != 0
+        if (returned != 0 || grown.is_err())
             && let (Some(cache), Some(decode)) = (&stage.expert_cache, &mut stage.decode_hits)
             && let Err(error) = cache.refresh_decode_slots(&stage.pool, decode)
         {
@@ -1818,7 +1970,9 @@ impl<'a> CudaState<'a> {
         }
         grown.with_context(|| format!("grow CUDA K/V to {capacity} tokens"))?;
         self.context = context;
-        eprintln!("K/V grown to {capacity} tokens, {returned} expert slots returned on GPU 0");
+        eprintln!(
+            "K/V grown to {capacity} tokens, new page devices (CUDA ordinals): {new_devices:?}, {returned} expert slots returned"
+        );
         Ok(())
     }
 
@@ -2159,6 +2313,10 @@ impl<'a> CudaState<'a> {
         if let Some(decode) = &self.stage.decode_hits {
             decode.ensure_usable()?;
         }
+        ensure!(
+            !self.stage.peer_attention.failed,
+            "CUDA peer attention is unusable after an enqueue failure"
+        );
         let pages = self.context.for_call(self.position, ids.len())?;
         ensure!(
             ids.iter().all(|&id| id < self.model.config.vocab),
@@ -2175,6 +2333,25 @@ impl<'a> CudaState<'a> {
                 "grow CUDA K/V with an unresolved verification chunk"
             );
             self.grow_kv(pages)?;
+        }
+        if ids.len() > 1 && self.placement.distributed() {
+            let batch = ids.len().min(PREFILL_CHUNK);
+            let mut drained = false;
+            for (slot, &layer) in self
+                .stage
+                .slots
+                .iter_mut()
+                .zip(self.model.schedule.physical_by_slot())
+            {
+                let layer = self.model.layers.get(layer).context("invalid slot layer")?;
+                self.stage.peer_attention.prepare(
+                    &mut slot.peers,
+                    layer,
+                    batch,
+                    self.position + ids.len(),
+                    &mut drained,
+                )?;
+            }
         }
         let skip = if allow_tail_skip && self.forced_routes.is_none() {
             self.tail_skip
@@ -2690,13 +2867,31 @@ impl<'a> CudaState<'a> {
         } else {
             config.rel_extent as u32
         };
-        device.append_kv(&k, &v, &slot.kv, (chunk.position, chunk.batch))?;
-        let attention = device.attend(
-            [&q, &relative, &sinks, &weights.relative_bias],
-            &slot.kv,
-            [head_width, heads, kv_heads, rel_width, extent, window],
-            (chunk.position, chunk.batch, slot.sliding),
-        )?;
+        let shape = [head_width, heads, kv_heads, rel_width, extent, window];
+        let attention = if slot.peers.is_empty() {
+            device.append_kv(&k, &v, &slot.kv, (chunk.position, chunk.batch))?;
+            device.attend(
+                [&q, &relative, &sinks, &weights.relative_bias],
+                &slot.kv,
+                shape,
+                (chunk.position, chunk.batch, slot.sliding),
+            )?
+        } else {
+            let attention = stage.peer_attention.attend(
+                &self.placement,
+                visit.layer,
+                (&slot.kv, &slot.peers),
+                [&q, &k, &v, &relative, &sinks, &weights.relative_bias],
+                shape,
+                chunk,
+            );
+            if attention.is_err() {
+                // A partially queued visit may have outstanding DMA without a
+                // matching wait. Do not reuse its staging; Drop drains the streams.
+                stage.peer_attention.failed = true;
+            }
+            attention?
+        };
         let attention_end = timing.event(device)?;
 
         let gated = device.pointwise(&attention, &gating, true)?;
@@ -3393,6 +3588,97 @@ mod tests {
         Ok(())
     }
 
+    fn peer_page_logits(
+        model: &Model,
+        ordinals: Vec<usize>,
+        budgets: &[usize],
+    ) -> Result<Vec<u32>> {
+        let page_rows = 2 * ATTEND_SPLIT as usize;
+        let plan = KvPlan::with_page_rows(3 * page_rows + 5, ordinals, page_rows);
+        let loans = if budgets.iter().any(|&budget| budget != 0) {
+            plan.bytes_from_page(
+                1,
+                budgets.len(),
+                model.context_bytes_per_token(KvFormat::F16)?,
+            )?
+        } else {
+            vec![0; budgets.len()]
+        };
+        let mut state = CudaState::with_page_plan(
+            model,
+            plan,
+            1,
+            false,
+            (budgets, &loans),
+            KvFormat::F16,
+            AttentionFormat::Q8,
+        )?;
+        let mut bits = Vec::new();
+        let mut record = |row: Vec<f32>| bits.extend(row.into_iter().map(f32::to_bits));
+        record(state.prefill_last(&vec![13225; page_rows - 1])?);
+        assert_eq!(state.context.pages, 1);
+        state.checkpoint()?;
+        for row in state.prefill(&vec![2375; 2 * page_rows])? {
+            record(row);
+        }
+        assert_eq!(state.context.pages, 3);
+        for token in [0, 198, 47] {
+            record(state.decode(token)?);
+        }
+        assert_eq!(state.context.pages, 4);
+        state.rewind()?;
+        record(state.prefill_last(&[2375, 198])?);
+        record(state.decode(47)?);
+        Ok(bits)
+    }
+
+    fn peer_page_test_model() -> Result<Option<Model>> {
+        if !unsafe { cudarc::driver::sys::is_culib_present() } {
+            return Ok(None);
+        }
+        let count = match CudaContext::device_count() {
+            Err(cudarc::driver::DriverError(
+                cudarc::driver::sys::CUresult::CUDA_ERROR_NO_DEVICE,
+            )) => 0,
+            count => count?,
+        };
+        if count < 2 {
+            return Ok(None);
+        }
+        let path =
+            std::env::var_os("BUCLE_TEST_MODEL").context("set BUCLE_TEST_MODEL to the GGUF")?;
+        Ok(Some(Model::load(path)?))
+    }
+
+    #[test]
+    #[ignore = "requires the Inkling 2 Mini GGUF and two CUDA devices"]
+    fn peer_page_placement_preserves_logits() -> Result<()> {
+        let Some(model) = peer_page_test_model()? else {
+            return Ok(());
+        };
+        let baseline = peer_page_logits(&model, vec![0, 0, 0, 0], &[0, 0])?;
+        for plan in [vec![0, 1, 0, 1], vec![0, 1, 1, 1]] {
+            assert!(
+                baseline == peer_page_logits(&model, plan.clone(), &[0, 0])?,
+                "K/V placement {plan:?} changed logit bits"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires the Inkling 2 Mini GGUF and two CUDA devices"]
+    fn peer_page_placement_repeats_with_cached_experts() -> Result<()> {
+        let Some(model) = peer_page_test_model()? else {
+            return Ok(());
+        };
+        for plan in [vec![0, 0, 0, 0], vec![0, 1, 0, 1], vec![0, 1, 1, 1]] {
+            let run = || peer_page_logits(&model, plan.clone(), &[512 << 20, 512 << 20]);
+            assert!(run()? == run()?, "cached logit bits differ for {plan:?}");
+        }
+        Ok(())
+    }
+
     #[test]
     fn context_capacity_grows_by_whole_pages_without_doubling() -> Result<()> {
         let limit = 43_008;
@@ -3426,6 +3712,7 @@ mod tests {
             (KV_PAGE + 275, &[KV_PAGE, 275][..]),
             (3 * KV_PAGE + 1024, &[KV_PAGE, KV_PAGE, KV_PAGE, 1024][..]),
         ] {
+            let plan = KvPlan::new(limit, vec![0; expected_page_rows.len()]);
             assert_eq!(
                 ContextCapacity::new(limit, 1).max_pages(),
                 expected_page_rows.len()
@@ -3437,11 +3724,38 @@ mod tests {
                 let context = ContextCapacity::new(limit, page + 1);
                 assert_eq!(context.allocated_rows(), allocated);
                 assert_eq!(
-                    context.expert_loan(token_bytes)?,
-                    (limit - allocated) * token_bytes
+                    plan.bytes_from_page(context.pages, 1, token_bytes)?,
+                    [(limit - allocated) * token_bytes]
                 );
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn state_requires_per_device_loans_for_unallocated_pages() -> Result<()> {
+        let page_rows = 256;
+        let token_bytes = 32 * 1024;
+        let plan = KvPlan::with_page_rows(3 * page_rows + 5, vec![0, 1, 1, 0], page_rows);
+        let bases = [0, 512 << 20, 0];
+        let loans = [5 * token_bytes, page_rows * token_bytes, 0];
+        assert!(validate_expert_memory(
+            &plan,
+            2,
+            token_bytes,
+            &bases,
+            &loans
+        )?);
+        // The same total on the wrong devices must not be accepted.
+        let incorrect = [loans[1], loans[0], 0];
+        assert!(validate_expert_memory(&plan, 2, token_bytes, &bases, &incorrect).is_err());
+        assert!(!validate_expert_memory(
+            &plan,
+            2,
+            token_bytes,
+            &[0; 3],
+            &[0; 3]
+        )?);
         Ok(())
     }
 
@@ -3455,15 +3769,14 @@ mod tests {
         let page_rows = ATTEND_SPLIT as usize;
         for format in [KvFormat::F32, KvFormat::F16, KvFormat::Q8] {
             let run = |pages| -> Result<Vec<u32>> {
-                let mut state = CudaState::with_context_capacity(
+                let plan =
+                    KvPlan::with_page_rows(limit, vec![0; page_count(limit, page_rows)], page_rows);
+                let mut state = CudaState::with_page_plan(
                     &model,
-                    ContextCapacity {
-                        limit,
-                        page_rows,
-                        pages,
-                    },
+                    plan,
+                    pages,
                     false,
-                    &[0],
+                    (&[0], &[0]),
                     format,
                     AttentionFormat::Q8,
                 )?;
@@ -3530,15 +3843,15 @@ mod tests {
             std::env::var_os("BUCLE_TEST_MODEL").context("set BUCLE_TEST_MODEL to the GGUF")?;
         let model = Model::load(path)?;
         let run = || -> Result<Vec<u32>> {
-            let mut state = CudaState::with_context_capacity(
+            let plan = KvPlan::with_page_rows(768, vec![0; 3], 256);
+            let loans =
+                plan.bytes_from_page(1, 1, model.context_bytes_per_token(KvFormat::F32)?)?;
+            let mut state = CudaState::with_page_plan(
                 &model,
-                ContextCapacity {
-                    limit: 768,
-                    page_rows: 256,
-                    pages: 1,
-                },
+                plan,
+                1,
                 false,
-                &[512],
+                (&[512 << 20], &loans),
                 KvFormat::F32,
                 AttentionFormat::Q8,
             )?;
@@ -4824,7 +5137,8 @@ mod tests {
                 &channel_width,
                 &head_count,
                 &splits,
-                &splits
+                &splits,
+                &kv.index_address
             );
             launch!(
                 device,
@@ -4835,7 +5149,8 @@ mod tests {
                 &channel_width,
                 &head_count,
                 &splits,
-                &splits
+                &splits,
+                &kv.index_address
             );
             launch!(
                 device,

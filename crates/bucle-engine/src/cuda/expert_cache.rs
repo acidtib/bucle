@@ -475,32 +475,38 @@ impl Policy {
         Ok(())
     }
 
-    fn trim_gpu_zero(&mut self, class: usize, keep: usize, removed: &mut Vec<usize>) -> Result<()> {
+    fn trim_device(
+        &mut self,
+        ordinal: usize,
+        class: usize,
+        keep: usize,
+        removed: &mut Vec<usize>,
+    ) -> Result<()> {
         let slots = self
             .class_slots
             .get_mut(class)
             .context("cache slot class")?;
-        let mut gpu_zero = slots
+        let mut count = slots
             .iter()
-            .filter(|&&slot| self.devices.get(slot) == Some(&0))
+            .filter(|&&slot| self.devices.get(slot) == Some(&ordinal))
             .count();
         // Class slot lists start in ascending index order. Keep the global indices
         // stable: holes avoid remapping peer slots, staging slots and residency.
         let mut cutoff = usize::MAX;
         for &slot in slots.iter().rev() {
-            if gpu_zero <= keep {
+            if count <= keep {
                 break;
             }
-            if self.devices.get(slot) == Some(&0) {
+            if self.devices.get(slot) == Some(&ordinal) {
                 cutoff = slot;
                 removed.push(slot);
-                gpu_zero -= 1;
+                count -= 1;
                 if let Some(resident) = self.resident.get_mut(slot).context("cache slot")?.take() {
                     self.lookup.remove(&resident.key);
                 }
             }
         }
-        slots.retain(|&slot| slot < cutoff || self.devices.get(slot) != Some(&0));
+        slots.retain(|&slot| slot < cutoff || self.devices.get(slot) != Some(&ordinal));
         Ok(())
     }
 }
@@ -839,12 +845,17 @@ pub struct PoolDevice {
     pub cache_mib: usize,
 }
 
-/// GPU 0 keeps its base budget plus the bytes still lent by unallocated K/V.
+/// Each device keeps its base budget plus the bytes still lent by unallocated K/V.
 struct KvLoan {
-    base_policy_bytes: usize,
+    base_policy_bytes: Vec<Option<usize>>,
     total_demand: usize,
     /// (model demand in bytes, bytes per slot), indexed by policy class.
     classes: Vec<(usize, usize)>,
+}
+
+struct PolicySlots {
+    counts: Vec<Vec<usize>>,
+    base_resident_bytes: u64,
 }
 
 fn budget_slots(budget: usize, demand: usize, stride: usize, total: usize) -> usize {
@@ -856,8 +867,9 @@ fn policy_slot_counts(
     budgets: &[usize],
     classes: &[(usize, usize)],
     total_demand: usize,
-    loan: usize,
-) -> Result<Vec<Vec<usize>>> {
+    loans: &[usize],
+) -> Result<PolicySlots> {
+    ensure!(budgets.len() == loans.len(), "expert K/V loan device count");
     let mut remaining: Vec<_> = classes
         .iter()
         .map(|&(demand, stride)| demand / stride)
@@ -876,23 +888,34 @@ fn policy_slot_counts(
                 .collect::<Vec<_>>(),
         );
     }
-    // A temporary loan must not displace a peer's permanent slots when the
-    // devices can hold every expert in a class between them.
-    let budget = budgets
-        .first()
-        .context("GPU 0 expert budget")?
-        .checked_add(loan)
-        .context("expert K/V loan overflow")?;
-    let primary = counts.first_mut().context("GPU 0 expert slot counts")?;
-    for ((count, &(demand, stride)), remaining) in primary.iter_mut().zip(classes).zip(remaining) {
-        let with_loan = budget_slots(budget, demand, stride, total_demand);
-        *count += (with_loan - *count).min(remaining);
+    let base_resident_bytes = counts
+        .iter()
+        .flat_map(|counts| counts.iter().zip(classes))
+        .map(|(&count, &(_, stride))| (count * stride) as u64)
+        .sum();
+    // Place permanent slots before any loans, so temporary slots on one device
+    // never displace permanent slots on another.
+    for ((counts, &budget), &loan) in counts.iter_mut().zip(budgets).zip(loans) {
+        let budget = budget
+            .checked_add(loan)
+            .context("expert K/V loan overflow")?;
+        for ((count, &(demand, stride)), remaining) in
+            counts.iter_mut().zip(classes).zip(&mut remaining)
+        {
+            let with_loan = budget_slots(budget, demand, stride, total_demand);
+            let extra = (with_loan - *count).min(*remaining);
+            *count += extra;
+            *remaining -= extra;
+        }
     }
-    Ok(counts)
+    Ok(PolicySlots {
+        counts,
+        base_resident_bytes,
+    })
 }
 
-fn staging_device(budgets_mib: &[usize]) -> Option<usize> {
-    let first_budgeted_peer = budgets_mib
+fn staging_device(budgets: &[usize]) -> Option<usize> {
+    let first_budgeted_peer = budgets
         .iter()
         .enumerate()
         .skip(1)
@@ -920,9 +943,8 @@ pub(super) struct ExpertCache {
     mirror: Option<ExpertMirror>,
     /// Uploaders indexed by CUDA device ordinal, one per device with cache slots.
     uploaders: Vec<Option<Uploader>>,
-    /// Every GPU above device 0 with a nonzero budget, in ordinal order.
+    /// Every GPU above device 0 with policy or staging slots, in ordinal order.
     peers: Vec<Peer>,
-    budgets_mib: Vec<usize>,
     pub stats: CacheStats,
 }
 
@@ -933,12 +955,16 @@ impl ExpertCache {
         self.policy.epoch = position / AGE_INTERVAL;
     }
 
-    /// `budgets_mib` is one base slot budget per CUDA device, indexed by ordinal.
-    /// Only GPU 0 can borrow `loan` bytes from the K/V cache.
-    pub fn new(pool: &Pool, model: &Model, budgets_mib: &[usize], loan: usize) -> Result<Self> {
+    /// Base budgets and unallocated K/V loans, in bytes and CUDA ordinal order.
+    pub(super) fn new(
+        pool: &Pool,
+        model: &Model,
+        budgets: &[usize],
+        loans: &[usize],
+    ) -> Result<Self> {
         ensure!(
-            budgets_mib.first().is_some_and(|&budget| budget != 0),
-            "the expert cache needs a budget on CUDA device 0"
+            budgets.len() == loans.len() && budgets.len() == 1 + pool.peers().len(),
+            "expert cache budgets and K/V loans must match the CUDA device count"
         );
         let device = pool.primary();
         let mut experts_per_layer = Vec::new();
@@ -1017,11 +1043,11 @@ impl ExpertCache {
         let mut slots = Vec::new();
         let mut staged = Vec::new();
         let mut format_slots = vec![Vec::new(); formats.len()];
-        let mut uploaders = (0..budgets_mib.len()).map(|_| None).collect::<Vec<_>>();
+        let mut uploaders = (0..budgets.len()).map(|_| None).collect::<Vec<_>>();
         let (largest_gate, largest_down) = formats
             .iter()
             .fold((0, 0), |(gate, down), &(g, d)| (gate.max(g), down.max(d)));
-        let staging_device = staging_device(budgets_mib);
+        let staging_device = staging_device(budgets);
         let staging_stride = largest_gate
             .checked_add(largest_down)
             .context("expert staging slot size overflow")?;
@@ -1033,14 +1059,7 @@ impl ExpertCache {
             .map(|(&(gate, down), &bytes)| total_demand.div_ceil(bytes / (gate + down)))
             .min()
             .context("expert cache has no slot classes")?;
-        let mut policy_budgets = budgets_mib
-            .iter()
-            .map(|budget| {
-                budget
-                    .checked_mul(MIB)
-                    .context("expert cache budget is too large")
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let mut policy_budgets = budgets.to_vec();
         // Size staging from the base budget only: it cannot be reclaimed.
         let staging_count = if let Some(index) = staging_device {
             let budget = policy_budgets
@@ -1053,15 +1072,18 @@ impl ExpertCache {
         } else {
             0
         };
-        let base_policy_bytes = *policy_budgets.first().context("GPU 0 expert budget")?;
         let class_sizes: Vec<_> = demand
             .iter()
             .zip(&formats)
             .map(|(&demand, &(gate, down))| (demand, gate + down))
             .collect();
-        let slot_counts = policy_slot_counts(&policy_budgets, &class_sizes, total_demand, loan)?;
-        for (index, (&budget_mib, counts)) in budgets_mib.iter().zip(slot_counts).enumerate() {
-            if budget_mib == 0 {
+        let PolicySlots {
+            counts,
+            base_resident_bytes,
+        } = policy_slot_counts(&policy_budgets, &class_sizes, total_demand, loans)?;
+        for (index, counts) in counts.into_iter().enumerate() {
+            let has_staging = Some(index) == staging_device && staging_count != 0;
+            if !has_staging && counts.iter().all(|&count| count == 0) {
                 continue;
             }
             let target = pool.get(index).context("missing expert cache device")?;
@@ -1070,7 +1092,7 @@ impl ExpertCache {
                 .zip(&formats)
                 .map(|(count, (gate, down))| count * (gate + down))
                 .sum();
-            if Some(index) == staging_device {
+            if has_staging {
                 bytes += staging_count * staging_stride;
             }
             let (free, _) = target.stream.context().mem_get_info()?;
@@ -1175,7 +1197,7 @@ impl ExpertCache {
         let routes = PREFILL_CHUNK * top;
         let peers = pool
             .peers()
-            .filter(|&(ordinal, _)| budgets_mib.get(ordinal).is_some_and(|&budget| budget != 0))
+            .filter(|&(ordinal, _)| uploaders.get(ordinal).is_some_and(Option::is_some))
             .map(|(ordinal, device)| -> Result<Peer> {
                 Ok(Peer {
                     ordinal,
@@ -1195,23 +1217,6 @@ impl ExpertCache {
         // Experts resident in a GPU cache are not read through the map.
         // Budget the mirror for the experts still resident at full context, so
         // returning the loan does not increase host RAM pressure beyond the plan.
-        let resident_bytes = class_slots
-            .iter()
-            .zip(&loan_classes)
-            .map(|(class, &(bytes, stride))| {
-                let gpu_zero = class
-                    .iter()
-                    .filter(|&&index| {
-                        slots
-                            .get(index)
-                            .and_then(Option::as_ref)
-                            .is_some_and(|slot| slot.device == 0)
-                    })
-                    .count();
-                let base = budget_slots(base_policy_bytes, bytes, stride, total_demand);
-                ((class.len() - gpu_zero + gpu_zero.min(base)) * stride) as u64
-            })
-            .sum::<u64>();
         let mut visits = vec![0; model.layers.len()];
         for visit in model.schedule().visits() {
             *visits
@@ -1220,7 +1225,7 @@ impl ExpertCache {
         }
         let plan = plan_mirror(
             memory,
-            file_bytes.saturating_sub(resident_bytes),
+            file_bytes.saturating_sub(base_resident_bytes),
             classes
                 .iter()
                 .zip(layer_bytes)
@@ -1295,7 +1300,7 @@ impl ExpertCache {
             "Pinned expert mirror: {summary} (host RAM {:.1} GiB, {:.1} GiB available, {:.1} GiB of the model file read by the CPU){}",
             memory.total as f64 / GIB as f64,
             memory.available as f64 / GIB as f64,
-            file_bytes.saturating_sub(resident_bytes) as f64 / GIB as f64,
+            file_bytes.saturating_sub(base_resident_bytes) as f64 / GIB as f64,
             if use_staging {
                 "; using upload staging buffers"
             } else {
@@ -1311,8 +1316,12 @@ impl ExpertCache {
         let mut cache = Self {
             policy: Policy::new(experts_per_layer, classes, class_slots, devices),
             slots,
-            kv_loan: (loan != 0).then_some(KvLoan {
-                base_policy_bytes,
+            kv_loan: loans.iter().any(|&loan| loan != 0).then(|| KvLoan {
+                base_policy_bytes: policy_budgets
+                    .into_iter()
+                    .zip(loans)
+                    .map(|(base, &loan)| (loan != 0).then_some(base))
+                    .collect(),
                 total_demand,
                 classes: loan_classes,
             }),
@@ -1323,8 +1332,7 @@ impl ExpertCache {
             mirror,
             uploaders,
             peers,
-            budgets_mib: budgets_mib.to_vec(),
-            stats: CacheStats::new(budgets_mib.len(), top),
+            stats: CacheStats::new(budgets.len(), top),
         };
         // Preload the cache at start: a chat prefill that reuses the prompt's experts
         // misses 32% of its routes on an empty cache, and those misses run on the
@@ -1347,24 +1355,44 @@ impl ExpertCache {
         Ok(cache)
     }
 
-    pub(super) fn return_loan(&mut self, device: &Device, remaining: usize) -> Result<usize> {
+    /// `device` must be the pool device that allocated the slots. Their frees may
+    /// be queued on its compute stream; order any allocation on another stream
+    /// after that stream before reusing the memory.
+    pub(super) fn return_loan(
+        &mut self,
+        device: &Device,
+        ordinal: usize,
+        remaining: usize,
+    ) -> Result<usize> {
         let Some(loan) = &self.kv_loan else {
             return Ok(0);
         };
-        let budget = loan.base_policy_bytes + remaining;
+        let Some(base) = *loan
+            .base_policy_bytes
+            .get(ordinal)
+            .context("expert K/V loan device")?
+        else {
+            return Ok(0);
+        };
+        let Some(uploader) = self.uploaders.get(ordinal).and_then(Option::as_ref) else {
+            return Ok(0);
+        };
+        ensure!(
+            device.stream.context().ordinal() == ordinal,
+            "expert K/V loan device mismatch"
+        );
+        let budget = base
+            .checked_add(remaining)
+            .context("expert K/V loan overflow")?;
         // Compute and uploads use these allocations without automatic event
-        // tracking. Drain both GPU 0 streams before dropping any slots.
+        // tracking. Drain the target device's streams before dropping any slots.
         device.stream.synchronize()?;
-        self.uploaders
-            .first()
-            .and_then(Option::as_ref)
-            .context("GPU 0 expert uploader")?
-            .stream
-            .synchronize()?;
+        uploader.stream.synchronize()?;
         let mut removed = Vec::new();
         for (class, &(demand, stride)) in loan.classes.iter().enumerate() {
             let keep = budget_slots(budget, demand, stride, loan.total_demand);
-            self.policy.trim_gpu_zero(class, keep, &mut removed)?;
+            self.policy
+                .trim_device(ordinal, class, keep, &mut removed)?;
         }
         for &index in &removed {
             drop(
@@ -1570,7 +1598,7 @@ impl ExpertCache {
         if let (true, Some((model, weights))) = (tiled, staging) {
             self.stage(model, (layer, weights), work)?;
         }
-        let mut hits = vec![0; self.budgets_mib.len().max(1)];
+        let mut hits = vec![0; self.device_count().max(1)];
         for group in &mut work.groups {
             if let Some(index) = group.cache_slot {
                 let slot = self
@@ -1640,7 +1668,7 @@ impl ExpertCache {
     }
 
     pub fn device_count(&self) -> usize {
-        self.budgets_mib.len()
+        self.uploaders.len()
     }
 
     /// One peer's hit outputs for this visit, once downloaded, if it had hits.
@@ -1653,7 +1681,7 @@ impl ExpertCache {
 
     pub fn pool(&self) -> Vec<PoolDevice> {
         let policy_slots = self.policy.resident.len();
-        (0..self.budgets_mib.len())
+        (0..self.device_count())
             .filter_map(|ordinal| {
                 let (slots, staging_slots, bytes) = self
                     .slots
@@ -2216,41 +2244,61 @@ mod tests {
     fn kv_loan_does_not_displace_peer_expert_slots() -> Result<()> {
         let classes = [(24, 4), (24, 8)];
         assert_eq!(
-            policy_slot_counts(&[20, 28], &classes, 48, 0)?,
+            policy_slot_counts(&[20, 28], &classes, 48, &[0, 0])?.counts,
             [[2, 1], [3, 1]]
         );
         assert_eq!(
-            policy_slot_counts(&[20, 28], &classes, 48, 32)?,
+            policy_slot_counts(&[20, 28], &classes, 48, &[32, 0])?.counts,
             [[3, 2], [3, 1]]
         );
         Ok(())
     }
 
     #[test]
-    fn returning_kv_loan_removes_only_highest_gpu_zero_slots_per_class() -> Result<()> {
+    fn zero_base_device_gets_only_loan_slots_after_peers_keep_their_base() -> Result<()> {
+        let slots = policy_slot_counts(&[0, 16, 0], &[(40, 4)], 40, &[24, 0, 24])?;
+        assert_eq!(slots.counts, [[6], [4], [0]]);
+        assert_eq!(slots.base_resident_bytes, 16);
+        let slots = policy_slot_counts(&[0, 16, 0], &[(40, 4)], 40, &[12, 0, 24])?;
+        assert_eq!(slots.counts, [[3], [4], [3]]);
+        Ok(())
+    }
+
+    #[test]
+    fn returning_peer_loan_only_trims_highest_peer_policy_slots() -> Result<()> {
         let mut policy = Policy::new(
-            [3, 3],
+            [4, 4],
             vec![Some(0), Some(1)],
-            vec![vec![0, 1, 2, 5], vec![3, 4, 6]],
-            vec![0, 0, 0, 0, 0, 1, 1],
+            vec![vec![0, 2, 3, 4], vec![1, 5, 6]],
+            vec![0, 0, 1, 1, 1, 1, 1],
         );
-        for (slot, key) in [(0, (0, 0)), (2, (0, 1)), (4, (1, 0)), (5, (0, 2))] {
+        let staged = policy.resident.len();
+        for (slot, key) in [
+            (0, (0, 0)),
+            (1, (1, 0)),
+            (2, (0, 1)),
+            (3, (0, 2)),
+            (4, (0, 3)),
+            (5, (1, 1)),
+            (6, (1, 2)),
+        ] {
             policy.install(Admission { slot, key })?;
         }
         // Equal byte demand, but the second format's slots cost twice as much.
         let mut removed = Vec::new();
         for (class, stride) in [4, 8].into_iter().enumerate() {
             let keep = budget_slots(16, 24, stride, 48);
-            policy.trim_gpu_zero(class, keep, &mut removed)?;
+            policy.trim_device(1, class, keep, &mut removed)?;
         }
-        assert_eq!(removed, [2, 4]);
-        assert_eq!(policy.class_slots, [vec![0, 1, 5], vec![3, 6]]);
+        assert_eq!(removed, [4, 6]);
+        assert!(!removed.contains(&staged));
+        assert_eq!(policy.class_slots, [vec![0, 2, 3], vec![1, 5]]);
         assert_eq!(policy.lookup.get(&(0, 0)), Some(&0));
-        assert_eq!(policy.lookup.get(&(0, 2)), Some(&5));
-        assert!(!policy.lookup.contains_key(&(0, 1)));
-        assert!(!policy.lookup.contains_key(&(1, 0)));
-        assert!(policy.resident[2].is_none());
+        assert_eq!(policy.lookup.get(&(1, 0)), Some(&1));
+        assert!(!policy.lookup.contains_key(&(0, 3)));
+        assert!(!policy.lookup.contains_key(&(1, 2)));
         assert!(policy.resident[4].is_none());
+        assert!(policy.resident[6].is_none());
         Ok(())
     }
 
@@ -2788,10 +2836,9 @@ mod tests {
             staged_keys: Vec::new(),
             stage_clock: 0,
             decode_tokens: 0,
-            uploaders: Vec::new(),
+            uploaders: vec![None],
             peers: Vec::new(),
             mirror: None,
-            budgets_mib: vec![1],
             stats: CacheStats::default(),
         };
         cache.policy.install(Admission {

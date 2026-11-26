@@ -1094,10 +1094,27 @@ __device__ __forceinline__ size_t kv_index(uint row, uint heads, uint head, uint
 struct kv_slot {
     const kv_page *pages;
     uint page_rows, capacity;
+    // Null for a ring or an identity-mapped full-attention slot.
+    const uint *indices;
 
     __device__ __forceinline__ uint page_index(uint row) const {
         // A ring has just one page, even for absolute rows past capacity.
         return row < page_rows || page_rows >= capacity ? 0 : row / page_rows;
+    }
+
+    __device__ __forceinline__ uint global_page(uint local) const {
+        return indices ? indices[local] : local;
+    }
+
+    __device__ __forceinline__ uint block_start(uint block, uint split, uint &local) const {
+        if (!indices) {
+            const uint row = block * split;
+            local = page_index(row);
+            return row;
+        }
+        const uint blocks_per_page = page_rows / split;
+        local = block / blocks_per_page;
+        return global_page(local) * page_rows + (block % blocks_per_page) * split;
     }
 };
 
@@ -1116,34 +1133,37 @@ __device__ __forceinline__ void kv_store(q8_kv kv, size_t index, float x) {
 
 template <typename KV>
 __device__ void append_kv_impl(const float *k, const float *v, kv_slot slot,
-                              uint width, uint position) {
+                              uint width, uint position, uint source_row, uint local) {
     const uint channel = blockIdx.x * blockDim.x + threadIdx.x;
     if (channel >= width) return;
-    const size_t src = size_t(blockIdx.y) * width + channel;
+    const size_t src = size_t(source_row + blockIdx.y) * width + channel;
     // The whole block writes one row and uses the same page.
     const uint row = position + blockIdx.y;
     const uint stored = row < slot.capacity ? row : row % slot.capacity;
     const uint page_index = slot.page_index(stored);
-    const kv_page page = slot.pages[page_index];
+    const kv_page page = slot.pages[local == uint(-1) ? page_index : local];
     const size_t dst = size_t(stored - page_index * slot.page_rows) * width + channel;
     kv_store(page.keys.view<KV>(), dst, k[src]);
     kv_store(page.values.view<KV>(), dst, v[src]);
 }
 
 extern "C" __global__ void append_kv(const float *k, const float *v, const kv_page *pages,
-                                     uint page_rows, uint capacity, uint width, uint position) {
-    append_kv_impl<float *>(k, v, {pages, page_rows, capacity}, width, position);
+                                     uint page_rows, uint capacity, const uint *,
+                                     uint width, uint position, uint source_row, uint local) {
+    append_kv_impl<float *>(k, v, {pages, page_rows, capacity, nullptr}, width, position, source_row, local);
 }
 
 extern "C" __global__ void append_kv_f16(const float *k, const float *v, const kv_page *pages,
-                                         uint page_rows, uint capacity, uint width, uint position) {
-    append_kv_impl<__half *>(k, v, {pages, page_rows, capacity}, width, position);
+                                         uint page_rows, uint capacity, const uint *,
+                                         uint width, uint position, uint source_row, uint local) {
+    append_kv_impl<__half *>(k, v, {pages, page_rows, capacity, nullptr}, width, position, source_row, local);
 }
 
 // One warp per 32-channel block. Width is a multiple of 32, so warps exit whole.
 extern "C" __global__ void append_kv_q8(const float *k, const float *v, const kv_page *pages,
-                                        uint page_rows, uint capacity, uint width, uint position) {
-    append_kv_impl<q8_kv>(k, v, {pages, page_rows, capacity}, width, position);
+                                        uint page_rows, uint capacity, const uint *,
+                                        uint width, uint position, uint source_row, uint local) {
+    append_kv_impl<q8_kv>(k, v, {pages, page_rows, capacity, nullptr}, width, position, source_row, local);
 }
 
 // Fixed absolute row ranges make a page's partial independent of the device that
@@ -1167,13 +1187,13 @@ __device__ void attend_impl(const float *q, const float *relative, const float *
     __shared__ float carry;
     const uint head = blockIdx.x;
     const uint pos = position + blockIdx.y;
-    const uint start_row = (first_block + blockIdx.z) * split;
+    uint local_page;
+    const uint start_row = slot.block_start(first_block + blockIdx.z, split, local_page);
     const uint first = max(start_row, pos + 1 - min(pos + 1, window));
     const uint last = min(start_row + split, pos + 1);
-    const uint page_index = slot.page_index(start_row);
-    const uint page_start = page_index * slot.page_rows;
+    const uint page_start = slot.global_page(local_page) * slot.page_rows;
     const bool wrap_rows = last > slot.capacity;
-    const kv_page page = slot.pages[page_index];
+    const kv_page page = slot.pages[local_page];
     const KV keys = page.keys.view<KV>(), values = page.values.view<KV>();
     const uint lane = threadIdx.x % warp;
     const uint kv_head = head / (heads / kv_heads);
@@ -1236,33 +1256,33 @@ __device__ void attend_impl(const float *q, const float *relative, const float *
 
 extern "C" __global__ void attend(const float *q, const float *relative, const float *sinks,
                                   const float *table, const kv_page *pages, uint page_rows,
-                                  uint capacity,
+                                  uint capacity, const uint *indices,
                                   float *partial, uint width, uint heads, uint kv_heads,
                                   uint rel_width, uint extent, uint window,
                                   uint position, uint split, uint first_block) {
-    attend_impl<const float *>(q, relative, sinks, table, {pages, page_rows, capacity},
+    attend_impl<const float *>(q, relative, sinks, table, {pages, page_rows, capacity, indices},
                               partial, width, heads, kv_heads, rel_width, extent,
                               window, position, split, first_block);
 }
 
 extern "C" __global__ void attend_f16(const float *q, const float *relative,
                                       const float *sinks, const float *table,
-                                      const kv_page *pages, uint page_rows, uint capacity,
+                                      const kv_page *pages, uint page_rows, uint capacity, const uint *indices,
                                       float *partial, uint width, uint heads, uint kv_heads,
                                       uint rel_width, uint extent, uint window,
                                       uint position, uint split, uint first_block) {
-    attend_impl<const __half *>(q, relative, sinks, table, {pages, page_rows, capacity},
+    attend_impl<const __half *>(q, relative, sinks, table, {pages, page_rows, capacity, indices},
                                partial, width, heads, kv_heads, rel_width, extent,
                                window, position, split, first_block);
 }
 
 extern "C" __global__ void attend_q8(const float *q, const float *relative,
                                       const float *sinks, const float *table,
-                                      const kv_page *pages, uint page_rows, uint capacity,
+                                      const kv_page *pages, uint page_rows, uint capacity, const uint *indices,
                                       float *partial, uint width, uint heads, uint kv_heads,
                                       uint rel_width, uint extent, uint window,
                                       uint position, uint split, uint first_block) {
-    attend_impl<q8_kv>(q, relative, sinks, table, {pages, page_rows, capacity},
+    attend_impl<q8_kv>(q, relative, sinks, table, {pages, page_rows, capacity, indices},
                        partial, width, heads, kv_heads, rel_width, extent,
                        window, position, split, first_block);
 }
@@ -1301,7 +1321,8 @@ __device__ void attend_split_impl(const float *q, const float *relative,
     const uint lane = threadIdx.x % warp;
     const uint swarp = threadIdx.x / warp;
     const uint pos = position + blockIdx.y;
-    const uint start_row = (first_block + blockIdx.z) * split;
+    uint local_page;
+    const uint start_row = slot.block_start(first_block + blockIdx.z, split, local_page);
     const uint first = max(start_row, pos + 1 - min(pos + 1, window));
     const uint last = min(start_row + split, pos + 1);
     const uint count = last > first ? last - first : 0;
@@ -1348,10 +1369,9 @@ __device__ void attend_split_impl(const float *q, const float *relative,
         }
         return;
     }
-    const uint page_index = slot.page_index(start_row);
-    const uint page_start = page_index * slot.page_rows;
+    const uint page_start = slot.global_page(local_page) * slot.page_rows;
     const bool wrap_rows = last > slot.capacity;
-    const kv_page page = slot.pages[page_index];
+    const kv_page page = slot.pages[local_page];
     const KV keys = page.keys.view<KV>(), values = page.values.view<KV>();
     // Logits: warps take the block's distances round robin, and every lane loads its
     // float4 of the key row once.
@@ -1444,36 +1464,36 @@ __device__ void attend_split_impl(const float *q, const float *relative,
 
 extern "C" __global__ void attend_split(const float *q, const float *relative,
                                         const float *sinks, const float *table,
-                                        const kv_page *pages, uint page_rows, uint capacity,
+                                        const kv_page *pages, uint page_rows, uint capacity, const uint *indices,
                                         float *partial, uint width, uint heads,
                                         uint kv_heads, uint rel_width, uint extent,
                                         uint window, uint position,
                                         uint split, uint first_block) {
-    attend_split_impl<const float *>(q, relative, sinks, table, {pages, page_rows, capacity},
+    attend_split_impl<const float *>(q, relative, sinks, table, {pages, page_rows, capacity, indices},
                                     partial, width, heads, kv_heads, rel_width, extent,
                                     window, position, split, first_block);
 }
 
 extern "C" __global__ void attend_split_f16(const float *q, const float *relative,
                                             const float *sinks, const float *table,
-                                            const kv_page *pages, uint page_rows, uint capacity,
+                                            const kv_page *pages, uint page_rows, uint capacity, const uint *indices,
                                             float *partial, uint width, uint heads,
                                             uint kv_heads, uint rel_width, uint extent,
                                             uint window, uint position,
                                             uint split, uint first_block) {
-    attend_split_impl<const __half *>(q, relative, sinks, table, {pages, page_rows, capacity},
+    attend_split_impl<const __half *>(q, relative, sinks, table, {pages, page_rows, capacity, indices},
                                      partial, width, heads, kv_heads, rel_width, extent,
                                      window, position, split, first_block);
 }
 
 extern "C" __global__ void attend_split_q8(const float *q, const float *relative,
                                             const float *sinks, const float *table,
-                                            const kv_page *pages, uint page_rows, uint capacity,
+                                            const kv_page *pages, uint page_rows, uint capacity, const uint *indices,
                                             float *partial, uint width, uint heads,
                                             uint kv_heads, uint rel_width, uint extent,
                                             uint window, uint position,
                                             uint split, uint first_block) {
-    attend_split_impl<q8_kv>(q, relative, sinks, table, {pages, page_rows, capacity},
+    attend_split_impl<q8_kv>(q, relative, sinks, table, {pages, page_rows, capacity, indices},
                              partial, width, heads, kv_heads, rel_width, extent,
                              window, position, split, first_block);
 }
@@ -1550,7 +1570,8 @@ __device__ void attend_tiled_impl(const float *q, const float *relative, const f
     const uint first_pos = position + first;
     const uint last_pos = first_pos + here - 1;
     const uint lowest = first_pos + 1 - min(first_pos + 1, window);
-    const uint page_start = blockIdx.z * slot.page_rows;
+    const uint global_page = slot.global_page(blockIdx.z);
+    const uint page_start = global_page * slot.page_rows;
     const uint first_key = sliding ? lowest : page_start;
     const uint end = sliding ? last_pos + 1 : min(last_pos + 1, page_start + slot.page_rows);
     const bool wrap_rows = end > slot.capacity;
@@ -1659,7 +1680,7 @@ __device__ void attend_tiled_impl(const float *q, const float *relative, const f
     for (uint j = 0; j < warp_queries; ++j) {
         const uint n = base_query + j;
         if (n < count) {
-            float *state = partial + (size_t(blockIdx.z) * batch * heads + query_row(n))
+            float *state = partial + (size_t(global_page) * batch * heads + query_row(n))
                                      * (width + 2);
             state[4 * lane] = result[j].x;
             state[4 * lane + 1] = result[j].y;
@@ -1676,11 +1697,12 @@ __device__ void attend_tiled_impl(const float *q, const float *relative, const f
 
 extern "C" __global__ void attend_tiled(const float *q, const float *relative, const float *sinks,
                                         const float *table, const kv_page *pages, uint page_rows,
-                                        uint capacity, float *partial, uint width, uint heads,
+                                        uint capacity, const uint *indices,
+                                        float *partial, uint width, uint heads,
                                         uint kv_heads, uint rel_width, uint extent,
                                         uint window, uint position, uint batch, uint tokens,
                                         uint sliding) {
-    attend_tiled_impl<const float *>(q, relative, sinks, table, {pages, page_rows, capacity},
+    attend_tiled_impl<const float *>(q, relative, sinks, table, {pages, page_rows, capacity, indices},
                                     partial, width, heads, kv_heads, rel_width, extent,
                                     window, position, batch, tokens, sliding);
 }
@@ -1688,11 +1710,12 @@ extern "C" __global__ void attend_tiled(const float *q, const float *relative, c
 extern "C" __global__ void attend_tiled_f16(const float *q, const float *relative,
                                             const float *sinks, const float *table,
                                             const kv_page *pages, uint page_rows, uint capacity,
+                                            const uint *indices,
                                             float *partial, uint width, uint heads, uint kv_heads,
                                             uint rel_width, uint extent,
                                             uint window, uint position, uint batch,
                                             uint tokens, uint sliding) {
-    attend_tiled_impl<const __half *>(q, relative, sinks, table, {pages, page_rows, capacity},
+    attend_tiled_impl<const __half *>(q, relative, sinks, table, {pages, page_rows, capacity, indices},
                                      partial, width, heads, kv_heads, rel_width, extent,
                                      window, position, batch, tokens, sliding);
 }
@@ -1700,24 +1723,27 @@ extern "C" __global__ void attend_tiled_f16(const float *q, const float *relativ
 extern "C" __global__ void attend_tiled_q8(const float *q, const float *relative,
                                             const float *sinks, const float *table,
                                             const kv_page *pages, uint page_rows, uint capacity,
+                                            const uint *indices,
                                             float *partial, uint width, uint heads, uint kv_heads,
                                             uint rel_width, uint extent,
                                             uint window, uint position, uint batch,
                                             uint tokens, uint sliding) {
-    attend_tiled_impl<q8_kv>(q, relative, sinks, table, {pages, page_rows, capacity},
+    attend_tiled_impl<q8_kv>(q, relative, sinks, table, {pages, page_rows, capacity, indices},
                              partial, width, heads, kv_heads, rel_width, extent,
                              window, position, batch, tokens, sliding);
 }
 
 // Merge the blocks of one page in absolute row order. Masked blocks have no mass.
 extern "C" __global__ void attend_page(const float *partial, float *page, uint width,
-                                       uint heads, uint total_blocks, uint blocks_per_page) {
+                                       uint heads, uint total_blocks, uint blocks_per_page,
+                                       const uint *indices) {
     const size_t query = size_t(blockIdx.y) * heads + blockIdx.x;
     const uint stride = width + 2;
     const uint first_block = blockIdx.z * blocks_per_page;
     const uint splits = min(blocks_per_page, total_blocks - first_block);
     const float *states = partial + (query * total_blocks + first_block) * stride;
-    float *out = page + (size_t(blockIdx.z) * gridDim.y * heads + query) * stride;
+    const uint global_page = indices ? indices[blockIdx.z] : blockIdx.z;
+    float *out = page + (size_t(global_page) * gridDim.y * heads + query) * stride;
     __shared__ float maximum;
     extern __shared__ float factors[];
     if (threadIdx.x == 0) {

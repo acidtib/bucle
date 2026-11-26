@@ -48,11 +48,9 @@ macro_rules! kernels {
                     .with_context(|| format!("could not open CUDA device {ordinal}"))?;
                 // Automatic event tracking recorded and awaited events on every buffer
                 // argument, about 17,000 driver calls per decode token. Work runs on one
-                // compute stream; the expert cache's upload stream is the only other one,
-                // and `expert_cache.rs` orders it against compute with explicit events.
-                // cudarc then also stops recording pinned host buffers' events, so
-                // every host read or rewrite of a pinned buffer waits on an explicit
-                // event (expert downloads here, hit outputs and staging in the cache).
+                // compute stream for each kind of work. Expert uploads and peer attention
+                // use separate streams ordered with explicit events, including the pinned
+                // staging transfers, since cudarc will not track those buffers either.
                 // SAFETY: No buffer has been allocated yet, so every buffer is untracked,
                 // the cache synchronizes every cross-stream use of its slots, and every
                 // pinned buffer access waits on an explicit event as described above.
@@ -151,6 +149,13 @@ kernels!(
 );
 
 impl Device {
+    pub(super) fn on_new_stream(&self) -> Result<Self> {
+        Ok(Self {
+            stream: self.stream.context().new_stream()?,
+            ..self.clone()
+        })
+    }
+
     pub(super) fn buffer<T: DeviceRepr>(&self, len: usize) -> Result<CudaSlice<T>> {
         // SAFETY: Private scratch buffers are initialized by a kernel or a
         // copy before any kernel or host transfer reads them.

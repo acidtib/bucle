@@ -123,8 +123,8 @@ struct Input {
     #[cfg(feature = "cuda")]
     #[arg(long, value_enum, default_value = "cpu")]
     device: Device,
-    /// Expert weight budget in MiB on GPU 0. Zero keeps every expert on the CPU. By
-    /// default, GPU 0 and every other visible GPU take a budget from free VRAM.
+    /// Expert weight budget in MiB on GPU 0 at the context limit. Zero disables the GPU
+    /// expert cache on all devices. By default, each GPU shares its budget with K/V.
     #[cfg(feature = "cuda")]
     #[arg(long)]
     expert_cache_mib: Option<usize>,
@@ -350,7 +350,7 @@ fn main() -> Result<()> {
             .unwrap_or(bucle_cli::KvFormatArg::F16)
             .into();
         let attention = input.attn_format.unwrap_or_default();
-        let (_, budgets) = bucle_cli::plan_memory(
+        let plan = bucle_cli::plan_memory(
             &model,
             draft,
             Some(capacity),
@@ -358,9 +358,7 @@ fn main() -> Result<()> {
             format,
             attention,
         )?;
-        let mut state = bucle_engine::cuda::CudaState::with_expert_cache_formats(
-            &model, capacity, benchmark, &budgets, format, attention,
-        )?;
+        let mut state = plan.build(&model, benchmark, format, attention)?;
         state.set_tail_skip(input.tail_skip)?;
         if let Command::Bench {
             draft: Some(path), ..
