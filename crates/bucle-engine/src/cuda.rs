@@ -2828,7 +2828,8 @@ impl<'a> CudaState<'a> {
             config.epsilon,
         )?);
         self.timing.dense += Timing::seconds(&initial, &self.timing.event(device)?)?;
-        let stack = device.buffer(len * (model.schedule.visits().len() + 1))?;
+        // Writes go to `carry.blocks.len()`, which stays below the live block count.
+        let stack = device.buffer(len * model.schedule.attn_res_blocks(config.block))?;
         let taps = self
             .drafter
             .as_ref()

@@ -64,11 +64,45 @@ impl Schedule {
     pub fn physical_by_slot(&self) -> &[usize] {
         &self.physical_by_slot
     }
+
+    /// Most completed AttnRes blocks alive at once when a block starts every `block`
+    /// layers. Each pass after the first resets the list to the prelude's blocks, so
+    /// this is far below the number of block starts (4 for Inkling 2 Mini, not 9).
+    pub fn attn_res_blocks(&self, block: usize) -> usize {
+        let (mut alive, mut most, mut prelude) = (0, 0, 0);
+        for visit in &self.visits {
+            if visit.layer == self.start {
+                if visit.pass == 0 {
+                    prelude = alive;
+                } else {
+                    alive = prelude;
+                }
+            }
+            if block != 0 && visit.layer.is_multiple_of(block) {
+                alive += 1;
+                most = most.max(alive);
+            }
+        }
+        most
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn attn_res_blocks_reset_each_pass() {
+        // Inkling 2 Mini: block 0 at layer 0, two core blocks per pass, one coda block.
+        for passes in [1, 3, 5] {
+            assert_eq!(
+                Schedule::new(6, 18, passes, 24).unwrap().attn_res_blocks(6),
+                4
+            );
+        }
+        // Without a reset, a 2-layer block on a 3-pass loop would count 1 + 3 * 2 + 1.
+        assert_eq!(Schedule::new(2, 6, 3, 8).unwrap().attn_res_blocks(2), 4);
+    }
 
     #[test]
     fn fixed_and_variable_loops() {
