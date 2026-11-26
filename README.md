@@ -40,7 +40,23 @@ found: 45 prefill and 10.5 decode on one GTX 1080. Bucle does 145 and 23.4 on th
 llama.cpp got no faster with the second card. Details are in `docs/milestone-5-report.md` and
 `docs/milestone-8-report.md`.
 
+## Install
+
+Download a build from the [releases](https://github.com/acidtib/bucle/releases) page and unpack
+it. `x86_64-linux-avx2` is for CPUs with AVX2 (most from 2013 on); `x86_64-linux` runs on any
+x86-64 CPU. Both need Linux with glibc 2.31 or newer and an NVIDIA driver for CUDA 12 (525 or
+newer), and target Pascal (GTX 10-series) and newer GPUs.
+
+```sh
+tar xzf bucle-v0.1.0-x86_64-linux-avx2.tar.gz
+./bucle-v0.1.0-x86_64-linux-avx2/bucle chat Inkling-2-Mini-UD-Q4_K_XL.gguf
+```
+
+A pushed `v*` tag builds and publishes a release (`.github/workflows/release.yml`).
+
 ## Build
+
+With Rust and CUDA 12.x `nvcc`:
 
 ```sh
 RUSTFLAGS="-C target-cpu=native" cargo build --release --features cuda

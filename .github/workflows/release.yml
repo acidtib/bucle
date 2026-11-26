@@ -1,0 +1,84 @@
+# Builds the CUDA (sm_61) Linux binaries. A pushed `v*` tag publishes them as a GitHub
+# Release; a manual run only uploads them as workflow artifacts.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    # Ubuntu 20.04 (glibc 2.31) so the binary runs on older distros too. CUDA 12.x
+    # still targets Pascal (sm_61); the kernels are embedded as a cubin and the
+    # driver library is loaded at run time, so the binary links only libc.
+    container: nvidia/cuda:12.4.1-devel-ubuntu20.04
+    strategy:
+      matrix:
+        include:
+          # AVX2 CPUs (Haswell, 2013, and later). The AVX2 kernels are picked at run
+          # time either way; this build also lets the compiler use AVX2 elsewhere.
+          - name: x86_64-linux-avx2
+            cpu: x86-64-v3
+          - name: x86_64-linux
+            cpu: x86-64
+    env:
+      CARGO_TERM_COLOR: always
+      DEBIAN_FRONTEND: noninteractive
+    steps:
+      - name: System packages
+        run: apt-get update && apt-get install -y --no-install-recommends curl ca-certificates git build-essential
+      - uses: actions/checkout@v4
+      - name: Rust
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ matrix.name }}-${{ hashFiles('Cargo.lock') }}
+      - name: Test
+        run: cargo test --release
+      - name: Build
+        env:
+          RUSTFLAGS: -C target-cpu=${{ matrix.cpu }}
+        run: cargo build --release --features cuda
+      - name: Package
+        run: |
+          version="${GITHUB_REF_NAME}"
+          [ "${GITHUB_REF_TYPE}" = tag ] || version="$(git rev-parse --short HEAD)"
+          dir="bucle-${version}-${{ matrix.name }}"
+          mkdir "$dir"
+          cp target/release/bucle README.md "$dir/"
+          tar czf "$dir.tar.gz" "$dir"
+          sha256sum "$dir.tar.gz" > "$dir.tar.gz.sha256"
+          echo "PACKAGE=$dir" >> "$GITHUB_ENV"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: ${{ env.PACKAGE }}.tar.gz*
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "Bucle $GITHUB_REF_NAME" \
+            --generate-notes
