@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use anyhow::{Context, Result, ensure};
 use bucle_engine::{
     Model,
-    cuda::{AttentionFormat, CudaState, KvFormat},
+    cuda::{AttentionFormat, CudaState, INITIAL_KV_TOKENS, KvFormat},
 };
 use bucle_tokens::{ChatTemplate, Tokenizer};
 use clap::Args;
@@ -44,9 +44,9 @@ pub(crate) struct ModelArgs {
     /// expert cache.
     #[arg(long)]
     context: Option<usize>,
-    /// Expert weight cache budget in MiB on the first GPU (CUDA device 0). Zero keeps
-    /// every expert on the CPU. By default, every visible GPU takes a budget from its
-    /// free VRAM.
+    /// Expert weight cache budget at the context limit, in MiB on CUDA device 0.
+    /// Zero keeps every expert on the CPU. By default, every visible GPU takes a
+    /// budget from its free VRAM.
     #[arg(long)]
     expert_cache_mib: Option<usize>,
     /// K/V cache storage format. F16 (the default) halves K/V VRAM, q8_0 stores 8-bit
@@ -86,21 +86,16 @@ pub(crate) fn with_session(
         args.attn_format,
     )?;
     eprintln!(
-        "Context {context} tokens{}",
+        "Context limit {context} tokens{}, initial K/V {initial} tokens",
         if args.context.is_none() {
             " (auto)"
         } else {
             ""
-        }
+        },
+        initial = context.min(INITIAL_KV_TOKENS)
     );
-    let state = CudaState::with_expert_cache_formats(
-        &model,
-        context,
-        false,
-        &budgets,
-        format,
-        args.attn_format,
-    );
+    let state =
+        CudaState::with_growing_context(&model, context, &budgets, format, args.attn_format);
     let mut state = state.with_context(|| {
         format!(
             "allocate CUDA state for {context} tokens with expert cache budgets {budgets:?} MiB; \
@@ -198,7 +193,6 @@ pub fn plan_memory(
     let (_, total) = readings.first().copied().context("CUDA device 0")?;
     let fixed = FIXED_MIB + usize::from(draft) * DRAFTER_MIB;
     let per_token = CudaState::context_bytes_per_token(model, format)?;
-    let context_mib = |tokens: usize| (tokens * per_token).div_ceil(1024 * 1024);
     let context = match context {
         Some(context) => context,
         None => {
@@ -212,26 +206,31 @@ pub fn plan_memory(
         &free,
         expert_cache_mib,
         fixed.saturating_sub(saved_mib),
-        context_mib(context),
+        (context, per_token),
     )?;
     Ok((context, budgets))
 }
 
-/// Chooses the expert budget on every visible device. Device 0 keeps `fixed_mib` plus
-/// its context rows free and takes the rest, rounded down to 128 MiB, unless
+/// Chooses the base expert budget on every visible device. Device 0 keeps `fixed_mib`
+/// plus its full context rows free and takes the rest, rounded down to 128 MiB, unless
 /// `expert_cache_mib` overrides it. When device 0 holds a cache, every peer takes its
 /// free VRAM minus a fixed reserve, rounded down the same way; a zero budget leaves
-/// that device out of the pool.
+/// that device out of the pool. Conversation states borrow the exact difference
+/// between the full and initial K/V allocations on top of this base budget.
 fn plan_budgets(
     free: &[usize],
     expert_cache_mib: Option<usize>,
     fixed_mib: usize,
-    context_mib: usize,
+    (context, bytes_per_token): (usize, usize),
 ) -> Result<Vec<usize>> {
     let available = free.first().copied().context("no CUDA devices available")?;
     let first = match expert_cache_mib {
         Some(budget) => budget,
         None => {
+            let context_mib = context
+                .checked_mul(bytes_per_token)
+                .context("CUDA K/V budget overflow")?
+                .div_ceil(1024 * 1024);
             let reserve = fixed_mib.saturating_add(context_mib);
             ensure!(
                 available >= reserve,
@@ -345,23 +344,41 @@ mod tests {
     fn expert_budgets_cover_three_devices() -> Result<()> {
         // Device 0 keeps 2,900 MiB of engine VRAM and 1,000 MiB of context rows; its
         // 6,100 MiB of spare rounds down to 6,016. Peers keep 1,024 MiB each.
-        let budgets = plan_budgets(&[10000, 8192, 4000], None, 2900, 1000)?;
+        let budgets = plan_budgets(&[10000, 8192, 4000], None, 2900, (16_000, TOKEN_BYTES))?;
         assert_eq!(budgets, [6016, 7168, 2944]);
         Ok(())
     }
 
     #[test]
     fn a_zero_first_budget_leaves_every_expert_on_the_cpu() -> Result<()> {
-        let budgets = plan_budgets(&[10000, 8192, 4000], Some(0), 2900, 1000)?;
+        let budgets = plan_budgets(&[10000, 8192, 4000], Some(0), 2900, (16_000, TOKEN_BYTES))?;
         assert_eq!(budgets, [0, 0, 0]);
         Ok(())
     }
 
     #[test]
     fn an_explicit_first_budget_still_sizes_every_peer() -> Result<()> {
-        let budgets = plan_budgets(&[10000, 8192, 1000], Some(2048), 2900, 1000)?;
+        let budgets = plan_budgets(
+            &[10000, 8192, 1000],
+            Some(2048),
+            2900,
+            (16_000, TOKEN_BYTES),
+        )?;
         // Device 2 has no VRAM left after its reserve, so it stays out of the pool.
         assert_eq!(budgets, [2048, 7168, 0]);
+        Ok(())
+    }
+
+    #[test]
+    fn startup_budget_reserves_the_context_limit_before_the_loan() -> Result<()> {
+        let free = [7_424, 8_192];
+        let row_bytes = 32 * 1024;
+        let limit = auto_context_tokens(8_100, FIXED_MIB, MIN_AUTO_CACHE_MIB, row_bytes, 65_536)?;
+        assert_eq!(limit, 43_008);
+        let base = plan_budgets(&free, None, FIXED_MIB, (limit, row_bytes))?;
+        let small = plan_budgets(&free, None, FIXED_MIB, (INITIAL_KV_TOKENS, row_bytes))?;
+        assert_eq!(base, [3_072, 7_168]);
+        assert_eq!(small, [4_224, 7_168]);
         Ok(())
     }
 }

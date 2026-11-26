@@ -23,6 +23,34 @@ const WIDE_ROWS: u32 = 512;
 const WIDE_THREADS: u32 = 512;
 /// Most tokens one `verify` call takes.
 const VERIFY_TOKENS: usize = 64;
+/// Full-attention rows reserved before a conversation starts.
+pub const INITIAL_KV_TOKENS: usize = 8192;
+
+#[derive(Clone, Copy)]
+struct ContextCapacity {
+    limit: usize,
+    allocated: usize,
+}
+
+impl ContextCapacity {
+    fn for_call(self, position: usize, count: usize) -> Result<usize> {
+        let needed = position
+            .checked_add(count)
+            .filter(|&needed| needed <= self.limit)
+            .context("CUDA request context capacity exceeded")?;
+        Ok(if needed > self.allocated {
+            needed.max(self.allocated.saturating_mul(2)).min(self.limit)
+        } else {
+            self.allocated
+        })
+    }
+
+    fn expert_loan(self, bytes_per_token: usize) -> Result<usize> {
+        (self.limit - self.allocated)
+            .checked_mul(bytes_per_token)
+            .context("CUDA K/V loan size overflow")
+    }
+}
 /// Tokens per prefill chunk. Larger chunks fill the tiled kernels and spread per-visit
 /// host work over more tokens, but get fewer cache admissions per token, so more experts
 /// run on the CPU. An 8,451-token prompt on two GTX 1080s prefilled in 96.9 s at 64,
@@ -190,6 +218,40 @@ impl KvBuffer {
         })
     }
 
+    fn grow(&mut self, device: &Device, filled: usize, len: usize) -> Result<()> {
+        fn grow_slice<T: DeviceRepr>(
+            device: &Device,
+            buffer: &mut CudaSlice<T>,
+            filled: usize,
+            len: usize,
+        ) -> Result<()> {
+            // Replace one allocation at a time, so peak VRAM is at most one old
+            // allocation above the final size. A retry can keep completed copies.
+            if buffer.len() < len {
+                let mut larger = device.buffer(len)?;
+                if filled != 0 {
+                    let prefix = buffer.try_slice(..filled).context("filled K/V prefix")?;
+                    device.stream.memcpy_dtod(&prefix, &mut larger)?;
+                }
+                *buffer = larger;
+            }
+            Ok(())
+        }
+        match self {
+            Self::F32(buffer) => grow_slice(device, buffer, filled, len),
+            Self::F16(buffer) => grow_slice(device, buffer, filled, len),
+            Self::Q8 { codes, scales } => {
+                grow_slice(device, codes, filled, len)?;
+                grow_slice(
+                    device,
+                    scales,
+                    filled / KvFormat::Q8_BLOCK,
+                    len / KvFormat::Q8_BLOCK,
+                )
+            }
+        }
+    }
+
     fn checkpoint(&self, device: &Device) -> Result<KvHost> {
         Ok(match self {
             Self::F32(values) => KvHost::F32(device.pinned(values.len())?),
@@ -256,6 +318,8 @@ struct Slot {
     keys: KvBuffer,
     values: KvBuffer,
     capacity: usize,
+    sliding: bool,
+    kv_width: usize,
     conv: [Vector; 4],
 }
 
@@ -561,7 +625,8 @@ pub struct CudaState<'a> {
     output_norm: Vector,
     output_query: Vector,
     position: usize,
-    capacity: usize,
+    context: ContextCapacity,
+    kv_bytes_per_token: usize,
     forced_routes: Option<Routes>,
     tail_skip: Option<usize>,
     recorded_routes: Option<Vec<usize>>,
@@ -591,7 +656,7 @@ struct Checkpoint {
 
 #[derive(Default)]
 struct StageCheckpoint {
-    /// (slot, keys, values) for each slot whose ring is shorter than the context.
+    /// (slot, keys, values) for each ring shorter than the context limit.
     rings: Vec<(usize, KvHost, KvHost)>,
     /// (slot, history index, history).
     conv: Vec<(usize, usize, PinnedHostSlice<f32>)>,
@@ -602,15 +667,15 @@ impl Device {
         &self,
         model: &Model,
         layer: &Layer,
-        capacity: usize,
+        context: ContextCapacity,
         format: KvFormat,
     ) -> Result<Slot> {
         // A chunk appends all K/V before attention, so leave room for its
         // future positions without evicting keys needed by its first token.
         let capacity = if layer.sliding {
-            capacity.min(model.config.window + PREFILL_CHUNK - 1)
+            context.limit.min(model.config.window + PREFILL_CHUNK - 1)
         } else {
-            capacity
+            context.allocated
         };
         let alloc = |len| self.stream.alloc_zeros::<f32>(len);
         let kv = layer.kv_width();
@@ -632,6 +697,8 @@ impl Device {
             keys,
             values,
             capacity,
+            sliding: layer.sliding,
+            kv_width: kv,
             conv: [
                 alloc(kv * past)?,
                 alloc(kv * past)?,
@@ -1409,6 +1476,49 @@ impl<'a> CudaState<'a> {
         format: KvFormat,
         attention: AttentionFormat,
     ) -> Result<Self> {
+        Self::with_context_capacity(
+            model,
+            ContextCapacity {
+                limit: capacity,
+                allocated: capacity,
+            },
+            benchmark,
+            expert_cache_mib,
+            format,
+            attention,
+        )
+    }
+
+    /// Builds a conversation state. The expert budgets are for the full context;
+    /// GPU 0 can also borrow the bytes for full-attention rows not allocated yet.
+    pub fn with_growing_context(
+        model: &'a Model,
+        limit: usize,
+        expert_cache_mib: &[usize],
+        format: KvFormat,
+        attention: AttentionFormat,
+    ) -> Result<Self> {
+        Self::with_context_capacity(
+            model,
+            ContextCapacity {
+                limit,
+                allocated: limit.min(INITIAL_KV_TOKENS),
+            },
+            false,
+            expert_cache_mib,
+            format,
+            attention,
+        )
+    }
+
+    fn with_context_capacity(
+        model: &'a Model,
+        context: ContextCapacity,
+        benchmark: bool,
+        expert_cache_mib: &[usize],
+        format: KvFormat,
+        attention: AttentionFormat,
+    ) -> Result<Self> {
         // `max_past` in the convolution kernels keeps the history ring in registers.
         ensure!(
             model.config.kernel <= 9,
@@ -1421,9 +1531,14 @@ impl<'a> CudaState<'a> {
             "a peer expert cache also needs a cache on the first GPU"
         );
         ensure!(
-            (1..=config.context.min(i32::MAX as usize)).contains(&capacity),
-            "invalid CUDA request context capacity {capacity}"
+            (1..=config.context.min(i32::MAX as usize)).contains(&context.limit)
+                && (1..=context.limit).contains(&context.allocated),
+            "invalid CUDA request context limit {} or initial K/V capacity {}",
+            context.limit,
+            context.allocated
         );
+        let kv_bytes_per_token = Self::context_bytes_per_token(model, format)?;
+        let loan = context.expert_loan(kv_bytes_per_token)?;
         // The current attention kernel owns one output channel per thread.
         ensure!(
             model
@@ -1490,17 +1605,20 @@ impl<'a> CudaState<'a> {
                     .slot(
                         model,
                         model.layers.get(layer).context("invalid slot layer")?,
-                        capacity,
+                        context,
                         format,
                     )
                     .with_context(|| {
-                        format!("could not allocate CUDA cache slot {slot} for context {capacity}")
+                        format!(
+                            "could not allocate CUDA cache slot {slot} for initial K/V capacity {}",
+                            context.allocated
+                        )
                     })
             })
             .collect::<Result<_>>()?;
         device.stream.synchronize()?;
         let expert_cache = (expert_cache_mib.first().copied().unwrap_or(0) != 0)
-            .then(|| ExpertCache::new(&device, model, expert_cache_mib))
+            .then(|| ExpertCache::new(&device, model, expert_cache_mib, loan))
             .transpose()?;
         let decode_hits = expert_cache
             .as_ref()
@@ -1535,7 +1653,8 @@ impl<'a> CudaState<'a> {
             output_norm,
             output_query,
             position: 0,
-            capacity,
+            context,
+            kv_bytes_per_token,
             forced_routes: None,
             tail_skip: None,
             recorded_routes: None,
@@ -1548,6 +1667,48 @@ impl<'a> CudaState<'a> {
             features: None,
             checkpoint: None,
         })
+    }
+
+    fn grow_kv(&mut self, capacity: usize) -> Result<()> {
+        let stage = &mut self.stage;
+        let context = ContextCapacity {
+            allocated: capacity,
+            ..self.context
+        };
+        let loan = context.expert_loan(self.kv_bytes_per_token)?;
+        let returned = if let Some(cache) = &mut stage.expert_cache {
+            cache.return_loan(&stage.device, loan)?
+        } else {
+            0
+        };
+        // Full-attention rows below position are immutable, including the prefix
+        // saved by a checkpoint. Rings and convolution histories never move.
+        let mut grow = || -> Result<()> {
+            for slot in stage.slots.iter_mut().filter(|slot| !slot.sliding) {
+                let len = capacity
+                    .checked_mul(slot.kv_width)
+                    .context("CUDA K/V cache size overflow")?;
+                let filled = self.position * slot.kv_width;
+                slot.keys.grow(&stage.device, filled, len)?;
+                slot.values.grow(&stage.device, filled, len)?;
+                slot.capacity = capacity;
+            }
+            Ok(())
+        };
+        let grown = grow();
+        // Invalidate freed pointers even if an allocation failed. The live
+        // expert-to-slot map is snapshotted as usual at the next decode token.
+        if returned != 0
+            && let (Some(cache), Some(decode)) = (&stage.expert_cache, &mut stage.decode_hits)
+            && let Err(error) = cache.refresh_decode_slots(&stage.device, decode)
+        {
+            decode.poison();
+            return Err(error);
+        }
+        grown.with_context(|| format!("grow CUDA K/V to {capacity} tokens"))?;
+        self.context = context;
+        eprintln!("K/V grown to {capacity} tokens, {returned} expert slots returned on GPU 0");
+        Ok(())
     }
 
     /// Starts a fresh sequence without reloading weights or evicting cached experts.
@@ -1587,7 +1748,7 @@ impl<'a> CudaState<'a> {
             let stage = &self.stage;
             let mut saved = StageCheckpoint::default();
             for (index, slot) in stage.slots.iter().enumerate() {
-                if slot.capacity < self.capacity {
+                if slot.sliding && slot.capacity < self.context.limit {
                     saved.rings.push((
                         index,
                         slot.keys.checkpoint(&stage.device)?,
@@ -1706,7 +1867,7 @@ impl<'a> CudaState<'a> {
             &self.stage.device,
             self.model,
             path,
-            self.capacity + PREFILL_CHUNK,
+            self.context.limit + PREFILL_CHUNK,
         )?);
         Ok(())
     }
@@ -1876,15 +2037,23 @@ impl<'a> CudaState<'a> {
         if let Some(decode) = &self.stage.decode_hits {
             decode.ensure_usable()?;
         }
-        ensure!(
-            ids.len() <= self.capacity - self.position,
-            "CUDA request context capacity exceeded"
-        );
+        let capacity = self.context.for_call(self.position, ids.len())?;
         ensure!(
             ids.iter().all(|&id| id < self.model.config.vocab),
             "token ID outside unpadded vocabulary"
         );
         check_route_coverage(self.forced_routes.as_ref(), self.position + ids.len())?;
+        if capacity > self.context.allocated {
+            // Verify may request growth before it writes any rows. An already
+            // written verification chunk must be committed or rewound first.
+            ensure!(
+                self.pending
+                    .as_ref()
+                    .is_none_or(|(start, rows)| *start == self.position && rows.is_empty()),
+                "grow CUDA K/V with an unresolved verification chunk"
+            );
+            self.grow_kv(capacity)?;
+        }
         let skip = if allow_tail_skip && self.forced_routes.is_none() {
             self.tail_skip
         } else {
@@ -2392,7 +2561,7 @@ impl<'a> CudaState<'a> {
         let window = if layer.sliding {
             config.window as u32
         } else {
-            self.capacity as u32
+            self.context.limit as u32
         };
         let extent = if layer.sliding {
             config.window as u32
@@ -3117,6 +3286,192 @@ mod tests {
         assert!(
             decode()? == decode()?,
             "cache-on decode logits differ between runs"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn context_capacity_grows_to_the_larger_of_double_and_needed() -> Result<()> {
+        let limit = 43_008;
+        let initial = ContextCapacity {
+            limit,
+            allocated: INITIAL_KV_TOKENS,
+        };
+        assert_eq!(initial.for_call(0, 1024)?, 8192);
+        assert_eq!(initial.for_call(8191, 1)?, 8192);
+        assert_eq!(initial.for_call(8192, 1)?, 16_384);
+        assert_eq!(initial.for_call(0, 20_000)?, 20_000);
+        let later = ContextCapacity {
+            allocated: 32_768,
+            ..initial
+        };
+        assert_eq!(later.for_call(32_768, 1)?, limit);
+        assert_eq!(later.for_call(1, 1)?, 32_768);
+        assert!(later.for_call(limit, 1).is_err());
+        assert!(later.for_call(usize::MAX, 1).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn context_capacity_lends_only_unallocated_full_attention_bytes() -> Result<()> {
+        let initial = ContextCapacity {
+            limit: 43_008,
+            allocated: INITIAL_KV_TOKENS,
+        };
+        let mib = 1024 * 1024;
+        let token_bytes = 32 * 1024;
+        assert_eq!(initial.expert_loan(token_bytes)?, 1088 * mib);
+        let grown = ContextCapacity {
+            allocated: initial.for_call(8192, 1)?,
+            ..initial
+        };
+        assert_eq!(grown.expert_loan(token_bytes)?, (1088 - 256) * mib);
+        assert_eq!(
+            ContextCapacity {
+                allocated: initial.limit,
+                ..initial
+            }
+            .expert_loan(token_bytes)?,
+            0
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires the Inkling 2 Mini GGUF and a CUDA device"]
+    fn growing_kv_matches_full_kv_without_expert_cache() -> Result<()> {
+        let path =
+            std::env::var_os("BUCLE_TEST_MODEL").context("set BUCLE_TEST_MODEL to the GGUF")?;
+        let model = Model::load(path)?;
+        for format in [KvFormat::F32, KvFormat::F16, KvFormat::Q8] {
+            let run = |allocated| -> Result<Vec<u32>> {
+                let limit = model.config.window + PREFILL_CHUNK + 1;
+                let mut state = CudaState::with_context_capacity(
+                    &model,
+                    ContextCapacity { limit, allocated },
+                    false,
+                    &[0],
+                    format,
+                    AttentionFormat::Q8,
+                )?;
+                let mut bits = Vec::new();
+                let mut record = |row: Vec<f32>| bits.extend(row.into_iter().map(f32::to_bits));
+                record(state.prefill_last(&[13225, 11])?);
+                state.checkpoint()?;
+                assert!(
+                    !state
+                        .checkpoint
+                        .as_ref()
+                        .context("test checkpoint")?
+                        .stage
+                        .rings
+                        .is_empty()
+                );
+                for replay in [false, true] {
+                    record(state.prefill_last(&[2375, 198])?);
+                    assert_eq!(
+                        state.context.allocated,
+                        if replay {
+                            allocated.max(16)
+                        } else {
+                            allocated.max(4)
+                        }
+                    );
+                    record(state.decode(47)?);
+                    assert_eq!(
+                        state.context.allocated,
+                        if replay {
+                            allocated.max(16)
+                        } else {
+                            allocated.max(8)
+                        }
+                    );
+                    // Verify crosses the third growth point before writing any rows.
+                    for row in state.verify(&[0, 198, 47, 11, 198, 47, 11, 198, 47, 11, 198])? {
+                        record(row);
+                    }
+                    assert_eq!(state.context.allocated, allocated.max(16));
+                    if allocated == 2 {
+                        assert!(
+                            state
+                                .decode(11)
+                                .expect_err("pending verify must block growth")
+                                .to_string()
+                                .contains("unresolved verification")
+                        );
+                    }
+                    state.commit(1)?;
+                    assert_eq!(state.position, 6);
+                    record(state.decode(11)?);
+                    state.rewind()?;
+                    assert_eq!(state.position, 2);
+                }
+                Ok(bits)
+            };
+            let growing = run(2)?;
+            assert!(
+                growing == run(model.config.window + PREFILL_CHUNK + 1)?,
+                "{format:?} K/V growth changed logit bits"
+            );
+            let first_row = model.config.vocab;
+            let replay = growing.get(first_row..).context("missing growth logits")?;
+            let (first, second) = replay.split_at(replay.len() / 2);
+            assert!(
+                first == second,
+                "{format:?} rewind changed logit bits after growth"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires the Inkling 2 Mini GGUF and a CUDA device"]
+    fn cached_decode_repeats_after_kv_growth() -> Result<()> {
+        let path =
+            std::env::var_os("BUCLE_TEST_MODEL").context("set BUCLE_TEST_MODEL to the GGUF")?;
+        let model = Model::load(path)?;
+        let run = || -> Result<Vec<u32>> {
+            let mut state = CudaState::with_context_capacity(
+                &model,
+                ContextCapacity {
+                    limit: 768,
+                    allocated: 256,
+                },
+                false,
+                &[512],
+                KvFormat::F32,
+                AttentionFormat::Q8,
+            )?;
+            let slots = |state: &CudaState<'_>| {
+                state
+                    .expert_pool()
+                    .into_iter()
+                    .find(|device| device.ordinal == 0)
+                    .map(|device| (device.slots, device.staging_slots))
+                    .context("missing GPU 0 expert pool")
+            };
+            let (initial, staged) = slots(&state)?;
+            let mut bits = Vec::new();
+            let mut record = |row: Vec<f32>| bits.extend(row.into_iter().map(f32::to_bits));
+            for prompt in [[13225; 256], [2375; 256]] {
+                record(state.prefill_last(&prompt)?);
+            }
+            assert_eq!(state.context.allocated, 512);
+            let (after_prefill, staged_after_prefill) = slots(&state)?;
+            assert!(after_prefill < initial);
+            assert_eq!(staged_after_prefill, staged);
+            for token in [0, 198, 47] {
+                record(state.decode(token)?);
+            }
+            assert_eq!(state.context.allocated, 768);
+            let (after_decode, staged_after_decode) = slots(&state)?;
+            assert!(after_decode < after_prefill);
+            assert_eq!(staged_after_decode, staged);
+            Ok(bits)
+        };
+        assert!(
+            run()? == run()?,
+            "cache-on K/V growth changed logit bits between runs"
         );
         Ok(())
     }

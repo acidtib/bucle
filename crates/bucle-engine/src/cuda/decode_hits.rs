@@ -381,6 +381,15 @@ struct DecodeDevice {
 }
 
 impl DecodeDevice {
+    fn slot_columns(ordinal: u32, slots: &[(u32, [u64; 2])]) -> (Vec<u64>, Vec<u32>) {
+        let words = slots
+            .iter()
+            .flat_map(|&(target, words)| if target == ordinal { words } else { [0, 0] })
+            .collect();
+        let ordinals = slots.iter().map(|&(target, _)| target).collect();
+        (words, ordinals)
+    }
+
     fn new(
         device: &Device,
         ordinal: usize,
@@ -393,11 +402,7 @@ impl DecodeDevice {
             ordinal != u32::MAX,
             "decode device ordinal reserved for CPU"
         );
-        let words: Vec<u64> = slots
-            .iter()
-            .flat_map(|&(target, words)| if target == ordinal { words } else { [0, 0] })
-            .collect();
-        let ordinals: Vec<u32> = slots.iter().map(|&(target, _)| target).collect();
+        let (words, ordinals) = Self::slot_columns(ordinal, slots);
         Ok(Self {
             device: device.clone(),
             ordinal,
@@ -413,6 +418,20 @@ impl DecodeDevice {
             active: device.buffer(hidden * top)?,
             values: device.stream.alloc_zeros::<f32>(width * top)?,
         })
+    }
+
+    fn refresh_slots(&mut self, slots: &[(u32, [u64; 2])]) -> Result<()> {
+        let (words, ordinals) = Self::slot_columns(self.ordinal, slots);
+        // Freed slots leave holes, so the existing GPU columns and ring can be
+        // reused. A hole has no pointer or owning device.
+        self.device
+            .stream
+            .memcpy_htod(&words, &mut self.slot_words)?;
+        self.device
+            .stream
+            .memcpy_htod(&ordinals, &mut self.slot_device)?;
+        self.has_slots = ordinals.contains(&self.ordinal);
+        Ok(())
     }
 
     fn launch(
@@ -724,6 +743,14 @@ impl DecodeHits {
             !self.poisoned,
             "CUDA state unusable after decode pipeline error"
         );
+        Ok(())
+    }
+
+    pub(super) fn refresh_slots(&mut self, slots: &[(u32, [u64; 2])]) -> Result<()> {
+        self.gpu.primary.refresh_slots(slots)?;
+        for peer in &mut self.gpu.peers {
+            peer.hits.refresh_slots(slots)?;
+        }
         Ok(())
     }
 
