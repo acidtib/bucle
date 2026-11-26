@@ -84,8 +84,8 @@ For opencode, add this to `opencode.json`:
 }
 ```
 
-opencode's system prompt is about 8,500 tokens. The first turn takes about 67 s on one
-GTX 1080 and 43 s on two. Later turns reuse the cache and take a few seconds.
+opencode's system prompt is about 8,500 tokens. The first turn takes about 63 s on one
+GTX 1080 and 44 s on two. Later turns reuse the cache and take a few seconds.
 
 ## Options
 
