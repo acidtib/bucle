@@ -103,6 +103,14 @@ pub(super) struct MirrorPlan {
 /// Room left for the process's other host buffers after the pin and the page cache.
 const HEADROOM: u64 = 2 * GIB;
 
+pub(super) fn pin_budget(memory: HostMemory, mapped_bytes: u64, reserved_kv: u64) -> u64 {
+    memory
+        .available
+        .saturating_sub(mapped_bytes)
+        .saturating_sub(HEADROOM)
+        .saturating_sub(reserved_kv)
+}
+
 /// `mapped_bytes` is the part of the GGUF the CPU keeps reading: the file minus the
 /// experts the GPU caches hold. It must stay in the page cache next to the pin.
 /// Available memory already counts the file's cached pages, so the pin gets what
@@ -111,12 +119,10 @@ const HEADROOM: u64 = 2 * GIB;
 pub(super) fn plan_mirror(
     memory: HostMemory,
     mapped_bytes: u64,
+    reserved_kv: u64,
     layers: impl IntoIterator<Item = (Option<u64>, usize)>,
 ) -> MirrorPlan {
-    let budget = memory
-        .available
-        .saturating_sub(mapped_bytes)
-        .saturating_sub(HEADROOM);
+    let budget = pin_budget(memory, mapped_bytes, reserved_kv);
     let layers: Vec<_> = layers.into_iter().collect();
     let mut selected = vec![false; layers.len()];
     let mut candidates: Vec<_> = layers
@@ -166,11 +172,50 @@ mod tests {
             total: 627 * GIB / 10,
             available: 51 * GIB,
         };
-        let plan = plan_mirror(memory, MODEL_BYTES, reference_layers());
+        let plan = plan_mirror(memory, MODEL_BYTES, 0, reference_layers());
         assert_eq!((plan.mirrored, plan.cached), (20, 20));
         assert!(plan.layers[..20].iter().all(|&selected| selected));
         assert!(plan.layers[20..].iter().all(|&selected| !selected));
         assert_eq!(plan.budget, memory.available - MODEL_BYTES - HEADROOM);
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn host_kv_reaches_model_context_and_has_priority_over_mirror() -> anyhow::Result<()> {
+        use super::super::{KvDevice, KvLocation, plan_kv};
+        const ROW_BYTES: usize = 8 * 2 * 8 * 128 * size_of::<u16>();
+        const CONTEXT: usize = 262_144;
+        let memory = HostMemory {
+            total: 627 * GIB / 10,
+            available: MODEL_BYTES + HEADROOM + 6 * GIB,
+        };
+        let plan = plan_kv(
+            &[KvDevice {
+                available_bytes: 4524 * MIB as usize,
+                bandwidth: 320,
+            }],
+            Some(KvDevice {
+                available_bytes: pin_budget(memory, MODEL_BYTES, 0) as usize,
+                bandwidth: 10,
+            }),
+            ROW_BYTES,
+            CONTEXT,
+            None,
+        )?;
+        assert_eq!(plan.limit, CONTEXT);
+        assert_eq!(
+            plan.page_devices
+                .iter()
+                .filter(|&&loc| loc == KvLocation::Host)
+                .count(),
+            15
+        );
+        let reserved_kv = plan.host_bytes_from_page(1, ROW_BYTES)?;
+        assert_eq!(reserved_kv, 15 * GIB / 4);
+        let mirror = plan_mirror(memory, MODEL_BYTES, reserved_kv, reference_layers());
+        assert_eq!(mirror.budget + reserved_kv, 6 * GIB);
+        assert!(mirror.mirrored < plan_mirror(memory, MODEL_BYTES, 0, reference_layers()).mirrored);
+        Ok(())
     }
 
     #[test]
@@ -181,6 +226,7 @@ mod tests {
                 available: 32 * GIB,
             },
             MODEL_BYTES + 2 * GIB,
+            0,
             reference_layers(),
         );
         assert_eq!(plan.budget, 28 * GIB - MODEL_BYTES);
@@ -196,13 +242,16 @@ mod tests {
             total: 32 * GIB,
             available: MODEL_BYTES + 2 * GIB + 754 * MIB,
         };
-        let plan = plan_mirror(memory, MODEL_BYTES, reference_layers());
+        let plan = plan_mirror(memory, MODEL_BYTES, 0, reference_layers());
         assert_eq!(
             (plan.budget, plan.mirrored, plan.cached),
             (754 * MIB, 0, 20)
         );
         assert!(plan.layers.iter().all(|&selected| !selected));
-        assert_eq!(plan_mirror(memory, 33 * GIB, reference_layers()).budget, 0);
+        assert_eq!(
+            plan_mirror(memory, 33 * GIB, 0, reference_layers()).budget,
+            0
+        );
         assert_eq!(
             plan_mirror(
                 HostMemory {
@@ -210,6 +259,7 @@ mod tests {
                     ..memory
                 },
                 MODEL_BYTES,
+                0,
                 reference_layers()
             )
             .budget,
@@ -225,6 +275,7 @@ mod tests {
                 available: 3 * GIB + 10,
             },
             GIB,
+            0,
             [
                 (Some(11), 5),
                 (Some(6), 3),

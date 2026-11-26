@@ -961,6 +961,7 @@ impl ExpertCache {
         model: &Model,
         budgets: &[usize],
         loans: &[usize],
+        reserved_host_kv: u64,
     ) -> Result<Self> {
         ensure!(
             budgets.len() == loans.len() && budgets.len() == 1 + pool.peers().len(),
@@ -1226,6 +1227,9 @@ impl ExpertCache {
         let plan = plan_mirror(
             memory,
             file_bytes.saturating_sub(base_resident_bytes),
+            // Initial host pages are already pinned and not available.
+            // Reserve the rest here so the mirror cannot claim them.
+            reserved_host_kv,
             classes
                 .iter()
                 .zip(layer_bytes)

@@ -89,14 +89,17 @@ GTX 1080 and 44 s on two. Later turns reuse the cache and take a few seconds.
 
 ## Options
 
-Chat and serve plan the context limit from available VRAM across the visible GPUs,
-up to the model's limit. Full-attention K/V starts with at most 8,192 tokens on
-GPU 0. As the conversation grows, each GPU gives back expert slots to make room
-for its new K/V pages. After the first page, placement balances the rows held by
-each GPU by memory bandwidth. Sliding-window rings stay fixed on GPU 0. Startup
-prints the context limit, planned page counts per GPU, initial K/V capacity, and
-expert pool. One-shot commands such as `bench`, `logits`, and `decode` use the same
-pool planner and preallocate K/V for their run length.
+Chat and serve plan the context limit from available VRAM and host RAM, up to
+the model's limit. Full-attention K/V starts with at most 8,192 tokens on GPU 0.
+As the conversation grows, GPUs give back expert slots for new pages, with
+placement balanced by GPU memory bandwidth. Once no GPU can fit the next page,
+it goes into pinned host RAM. Host pages take priority over the optional pinned
+expert mirror, but leave room for the model mapping and other buffers. The CPU
+computes attention over its pages, which is slower than GPU attention and can
+change logits by rounding. Sliding-window rings stay fixed on GPU 0. Startup
+prints the context limit, planned GPU and host page counts, initial K/V capacity,
+and expert pool. One-shot commands such as `bench`, `logits`, and `decode` use the
+same pool planner.
 
 - `--context N` sets the context limit, including generated tokens.
 - `--expert-cache-mib N` sets GPU 0's expert budget at the context limit. 0 disables

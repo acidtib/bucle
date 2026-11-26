@@ -3,7 +3,10 @@ use std::path::PathBuf;
 use anyhow::{Context, Result, ensure};
 use bucle_engine::{
     Model,
-    cuda::{AttentionFormat, CudaState, INITIAL_KV_TOKENS, KvDevice, KvFormat, KvPlan, plan_kv},
+    cuda::{
+        AttentionFormat, CudaState, INITIAL_KV_TOKENS, KvDevice, KvFormat, KvLocation, KvPlan,
+        plan_kv,
+    },
 };
 use bucle_tokens::{ChatTemplate, Tokenizer};
 use clap::Args;
@@ -147,8 +150,8 @@ fn memory_bandwidth(device: &CudaContext) -> Option<u64> {
             .ok()?,
     )
     .ok()?;
-    // A common multiplier (DDR, units) cancels out in the placement comparison.
-    let bandwidth = clock * width;
+    // CUDA reports kHz and bits; DDR transfers twice per clock.
+    let bandwidth = clock * width * 250;
     (bandwidth > 0).then_some(bandwidth)
 }
 
@@ -178,7 +181,7 @@ fn kv_devices(model: &Model, draft: bool, attention: AttentionFormat) -> Result<
         .collect::<Result<Vec<_>>>()?;
     if readings.iter().any(|device| device.bandwidth == 0) {
         for device in &mut readings {
-            device.bandwidth = 1;
+            device.bandwidth = 100_000_000_000;
         }
     }
     Ok(readings)
@@ -220,6 +223,7 @@ impl MemoryPlan {
 
 fn plan_pool_memory(
     devices: &[KvDevice],
+    host: Option<KvDevice>,
     bytes_per_token: usize,
     model_context: usize,
     context: Option<usize>,
@@ -237,7 +241,7 @@ fn plan_pool_memory(
         .available_bytes
         .checked_sub(override_bytes)
         .context("--expert-cache-mib exceeds the available budget on GPU 0")?;
-    let kv = plan_kv(&available, bytes_per_token, model_context, context)?;
+    let kv = plan_kv(&available, host, bytes_per_token, model_context, context)?;
     // Every command starts with one page and grows, so bench measures what chat
     // and serve run.
     let initial_pages = 1;
@@ -265,15 +269,22 @@ fn plan_pool_memory(
     })
 }
 
-fn page_counts(pages: &[usize], devices: usize) -> Result<String> {
+fn page_counts(pages: &[KvLocation], devices: usize) -> Result<String> {
     let mut counts = vec![0; devices];
-    for &ordinal in pages {
-        *counts.get_mut(ordinal).context("invalid K/V page device")? += 1;
+    let mut host = 0;
+    for &location in pages {
+        match location {
+            KvLocation::Gpu(ordinal) => {
+                *counts.get_mut(ordinal).context("invalid K/V page device")? += 1;
+            }
+            KvLocation::Host => host += 1,
+        }
     }
     Ok(counts
         .iter()
         .enumerate()
         .map(|(ordinal, pages)| format!("GPU {ordinal} {pages}"))
+        .chain(std::iter::once(format!("host {host}")))
         .collect::<Vec<_>>()
         .join(", "))
 }
@@ -292,6 +303,7 @@ pub fn plan_memory(
     let devices = kv_devices(model, draft, attention)?;
     let plan = plan_pool_memory(
         &devices,
+        Some(CudaState::host_kv_device(model)?),
         bytes_per_token,
         model.context_length().min(i32::MAX as usize),
         context,
@@ -370,13 +382,14 @@ mod tests {
         let bytes_per_token = 8 * 2 * KvFormat::Q4.row_bytes(8 * 128);
         let plan = plan_pool_memory(
             &devices([available]),
+            None,
             bytes_per_token,
             MODEL_CONTEXT,
             None,
             None,
         )?;
         assert_eq!(plan.kv.limit, MODEL_CONTEXT);
-        assert_eq!(plan.kv.page_devices, [0; 32]);
+        assert_eq!(plan.kv.page_devices, [KvLocation::Gpu(0); 32]);
         assert_eq!(plan.expert_base_bytes, [2220 * MIB]);
         Ok(())
     }
@@ -387,17 +400,18 @@ mod tests {
         let devices = devices([page, page * 4, 0]);
         let plan = plan_pool_memory(
             &devices,
+            None,
             TOKEN_BYTES,
             MODEL_CONTEXT,
             Some(2 * KV_PAGE),
             None,
         )?;
-        assert_eq!(plan.kv.page_devices, [0, 1]);
+        assert_eq!(plan.kv.page_devices, [0, 1].map(KvLocation::Gpu));
         assert_eq!(plan.expert_base_bytes, [0, page * 3, 0]);
         assert_eq!(plan.expert_loan_bytes, [0, page, 0]);
         assert_eq!(
             page_counts(&plan.kv.page_devices, devices.len())?,
-            "GPU 0 1, GPU 1 1, GPU 2 0"
+            "GPU 0 1, GPU 1 1, GPU 2 0, host 0"
         );
         Ok(())
     }
@@ -406,8 +420,8 @@ mod tests {
     fn explicit_zero_disables_peer_budgets_but_not_kv_pages() -> Result<()> {
         let page = KV_PAGE * TOKEN_BYTES;
         let devices = devices([page * 2, page * 2]);
-        let plan = plan_pool_memory(&devices, TOKEN_BYTES, MODEL_CONTEXT, None, Some(0))?;
-        assert_eq!(plan.kv.page_devices, [0, 1, 0, 1]);
+        let plan = plan_pool_memory(&devices, None, TOKEN_BYTES, MODEL_CONTEXT, None, Some(0))?;
+        assert_eq!(plan.kv.page_devices, [0, 1, 0, 1].map(KvLocation::Gpu));
         assert_eq!(plan.expert_base_bytes, [0, 0]);
         assert_eq!(plan.expert_loan_bytes, [0, 0]);
         Ok(())
@@ -417,8 +431,15 @@ mod tests {
     fn explicit_gpu_zero_budget_does_not_overlap_planned_kv() -> Result<()> {
         let page = KV_PAGE * TOKEN_BYTES;
         let devices = devices([page * 2, page * 3]);
-        let plan = plan_pool_memory(&devices, TOKEN_BYTES, MODEL_CONTEXT, None, Some(page / MIB))?;
-        assert_eq!(plan.kv.page_devices, [0, 1, 1, 1]);
+        let plan = plan_pool_memory(
+            &devices,
+            None,
+            TOKEN_BYTES,
+            MODEL_CONTEXT,
+            None,
+            Some(page / MIB),
+        )?;
+        assert_eq!(plan.kv.page_devices, [0, 1, 1, 1].map(KvLocation::Gpu));
         assert_eq!(plan.expert_base_bytes, [page, 0]);
         assert_eq!(plan.expert_loan_bytes, [0, page * 3]);
         Ok(())
@@ -431,6 +452,7 @@ mod tests {
         let partial_page = 5 * INITIAL_KV_TOKENS + 1;
         let plan = plan_pool_memory(
             &devices,
+            None,
             TOKEN_BYTES,
             MODEL_CONTEXT,
             Some(partial_page),
@@ -440,6 +462,7 @@ mod tests {
         assert_eq!(plan.expert_loan_bytes, [2 * page, 2 * page + TOKEN_BYTES]);
         let small = plan_pool_memory(
             &devices,
+            None,
             TOKEN_BYTES,
             MODEL_CONTEXT,
             Some(INITIAL_KV_TOKENS),

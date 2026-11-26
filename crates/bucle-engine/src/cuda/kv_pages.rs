@@ -3,11 +3,14 @@ use std::{ops::Range, ptr::NonNull};
 use anyhow::{Context, Result, ensure};
 use cudarc::driver::{CudaEvent, DevicePtr, DevicePtrMut, PinnedHostSlice, sys};
 
-use super::{Chunk, ContextCapacity, Device, KvFormat, KvPages, Layer, Model, Vector, pool::Pool};
+use super::{
+    Chunk, ContextCapacity, Device, KvFormat, KvLocation, KvPages, Layer, Model, Vector,
+    host_attention, pool::Pool,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Location {
-    ordinal: usize,
+    owner: KvLocation,
     local: u32,
 }
 
@@ -20,29 +23,34 @@ struct Span {
 pub(super) struct Placement {
     locations: Vec<Location>,
     by_device: Vec<Vec<u32>>,
+    host: Vec<u32>,
 }
 
 impl Placement {
-    pub(super) fn new(ordinals: &[usize], pages: usize, devices: usize) -> Result<Self> {
+    pub(super) fn new(ordinals: &[KvLocation], pages: usize, devices: usize) -> Result<Self> {
         ensure!(
             ordinals.len() == pages,
             "CUDA K/V page plan needs {pages} pages, got {}",
             ordinals.len()
         );
         ensure!(
-            ordinals.first() == Some(&0),
+            ordinals.first() == Some(&KvLocation::Gpu(0)),
             "CUDA K/V page 0 must be on GPU 0"
         );
         let mut by_device = vec![Vec::new(); devices];
+        let mut host = Vec::new();
         let mut locations = Vec::with_capacity(pages);
-        for (page, &ordinal) in ordinals.iter().enumerate() {
-            let assigned = by_device.get_mut(ordinal).with_context(|| {
-                format!(
-                    "CUDA K/V page {page} names GPU {ordinal}, outside the {devices}-device pool"
-                )
-            })?;
+        for (page, &owner) in ordinals.iter().enumerate() {
+            let assigned = match owner {
+                KvLocation::Host => &mut host,
+                KvLocation::Gpu(ordinal) => by_device.get_mut(ordinal).with_context(|| {
+                    format!(
+                        "CUDA K/V page {page} names GPU {ordinal}, outside the {devices}-device pool"
+                    )
+                })?,
+            };
             locations.push(Location {
-                ordinal,
+                owner,
                 local: assigned.len() as u32,
             });
             assigned.push(page as u32);
@@ -50,15 +58,20 @@ impl Placement {
         Ok(Self {
             locations,
             by_device,
+            host,
         })
     }
 
     pub(super) fn distributed(&self) -> bool {
-        self.by_device.iter().skip(1).any(|pages| !pages.is_empty())
+        !self.host.is_empty() || self.by_device.iter().skip(1).any(|pages| !pages.is_empty())
     }
 
     pub(super) fn indices(&self, ordinal: usize) -> &[u32] {
         self.by_device.get(ordinal).map_or(&[], Vec::as_slice)
+    }
+
+    pub(super) fn host_indices(&self) -> &[u32] {
+        &self.host
     }
 
     fn spans(&self, position: u32, batch: u32, page_rows: u32) -> Result<Vec<Span>> {
@@ -93,6 +106,7 @@ struct PeerDevice {
 pub(super) struct PeerAttention {
     primary: Device,
     peers: Vec<PeerDevice>,
+    host: Option<host_attention::Staging>,
     pub(super) failed: bool,
 }
 
@@ -122,6 +136,7 @@ impl PeerAttention {
         Ok(Self {
             primary: pool.primary().clone(),
             peers,
+            host: None,
             failed: false,
         })
     }
@@ -161,13 +176,27 @@ impl PeerAttention {
     }
 
     pub(super) fn prepare(
-        &self,
+        &mut self,
         slots: &mut [PeerSlot],
+        host: Option<&KvPages>,
         layer: &Layer,
         batch: usize,
         end: usize,
         drained: &mut bool,
     ) -> Result<()> {
+        if let Some(host) = host {
+            let active = host.active(end as u32);
+            if active != 0 {
+                host_attention::Staging::reserve(
+                    &mut self.host,
+                    &self.primary,
+                    layer,
+                    batch,
+                    active as usize,
+                    drained,
+                )?;
+            }
+        }
         for slot in slots {
             let active = slot.pages.active(end as u32);
             if active != 0 && !slot.staging.fits(layer, batch, active as usize)? {
@@ -193,9 +222,9 @@ impl PeerAttention {
         &self,
         placement: &Placement,
         physical: usize,
-        (primary, slots): (&KvPages, &[PeerSlot]),
+        (primary, slots, host): (&KvPages, &[PeerSlot], Option<&KvPages>),
         [q, k, v, relative, sinks, table]: [&Vector; 6],
-        shape: [u32; 6],
+        (shape, host_relative): ([u32; 6], &[f32]),
         chunk: Chunk,
     ) -> Result<Vector> {
         let device = &self.primary;
@@ -214,7 +243,7 @@ impl PeerAttention {
             if !indices.is_empty() {
                 let rows = spans
                     .iter()
-                    .filter(|span| span.location.ordinal == peer.ordinal);
+                    .filter(|span| span.location.owner == KvLocation::Gpu(peer.ordinal));
                 slot.staging
                     .download_inputs(device, inputs, rows, primary.width)?;
                 active.push((peer, slot, indices));
@@ -223,7 +252,26 @@ impl PeerAttention {
         let ready = (!active.is_empty())
             .then(|| device.stream.record_event(None))
             .transpose()?;
-        for span in spans.iter().filter(|span| span.location.ordinal == 0) {
+        let host = host.filter(|host| host.active(end) != 0);
+        let host_work = if let Some(host) = host {
+            let staging = self.host.as_ref().context("missing host K/V staging")?;
+            for span in spans
+                .iter()
+                .filter(|span| span.location.owner == KvLocation::Host)
+            {
+                device.append_span(k, v, host, chunk, span.rows.clone(), span.location.local)?;
+            }
+            // The existing append kernels write to mapped pinned pages, so all
+            // formats (including rotated Q4) use the exact GPU quantizer.
+            let ready = staging.download(device, [q, relative, sinks])?;
+            Some((host, staging, ready))
+        } else {
+            None
+        };
+        for span in spans
+            .iter()
+            .filter(|span| span.location.owner == KvLocation::Gpu(0))
+        {
             device.append_span(k, v, primary, chunk, span.rows.clone(), span.location.local)?;
         }
         device.attend_partials(
@@ -238,7 +286,7 @@ impl PeerAttention {
             for (peer, slot, indices) in active {
                 let rows = spans
                     .iter()
-                    .filter(|span| span.location.ordinal == peer.ordinal);
+                    .filter(|span| span.location.owner == KvLocation::Gpu(peer.ordinal));
                 let stream = &peer.device.stream;
                 stream.wait(&ready)?;
                 let [q, k, v, relative, sinks] = slot.staging.upload_inputs(
@@ -276,6 +324,23 @@ impl PeerAttention {
                 completed.push((&slot.staging, indices, done));
             }
         }
+        if let Some((host, staging, ready)) = host_work {
+            // Wait only for the primary's input DMA and mapped appends, not
+            // for attention. There is no kernel waiting on this host work:
+            // enqueue its upload and merge only after the workers return.
+            ready.synchronize()?;
+            // SAFETY: The event made the staging and mapped pages CPU-owned.
+            unsafe {
+                staging.compute(
+                    host,
+                    [q.len(), relative.len(), sinks.len()],
+                    host_relative,
+                    shape,
+                    chunk,
+                )?
+            };
+            staging.upload(device, host.active_indices(end), page_len, &mut partials)?;
+        }
         for (staging, indices, done) in completed {
             device.stream.wait(&done)?;
             staging.upload_partials(device, indices, page_len, &mut partials)?;
@@ -286,7 +351,7 @@ impl PeerAttention {
 
 impl Drop for PeerAttention {
     fn drop(&mut self) {
-        if self.peers.is_empty() {
+        if self.peers.is_empty() && self.host.is_none() {
             return;
         }
         for (ordinal, device) in self
@@ -307,7 +372,7 @@ pub(super) struct PeerSlot {
     staging: Staging,
 }
 
-struct HostBuffer {
+pub(super) struct HostBuffer {
     _memory: PinnedHostSlice<f32>,
     base: NonNull<f32>,
 }
@@ -317,7 +382,7 @@ struct HostBuffer {
 unsafe impl Send for HostBuffer {}
 
 impl HostBuffer {
-    fn new(device: &Device, len: usize) -> Result<Self> {
+    pub(super) fn new(device: &Device, len: usize) -> Result<Self> {
         let mut memory = device.pinned(len)?;
         let base = NonNull::new(memory.as_mut_ptr()?).context("null CUDA staging buffer")?;
         Ok(Self {
@@ -326,11 +391,11 @@ impl HostBuffer {
         })
     }
 
-    fn len(&self) -> usize {
+    pub(super) fn len(&self) -> usize {
         self._memory.len()
     }
 
-    fn ptr(&self, offset: usize, len: usize) -> Result<*mut f32> {
+    pub(super) fn ptr(&self, offset: usize, len: usize) -> Result<*mut f32> {
         ensure!(
             offset <= self.len() && len <= self.len() - offset,
             "CUDA K/V staging range exceeds buffer"
@@ -339,7 +404,7 @@ impl HostBuffer {
     }
 
     // The caller orders reuse of the host range after all reads on other streams.
-    unsafe fn download(
+    pub(super) unsafe fn download(
         &self,
         device: &Device,
         offset: usize,
@@ -361,7 +426,7 @@ impl HostBuffer {
     }
 
     // The caller waits on the event covering the write to the pinned range.
-    unsafe fn upload(
+    pub(super) unsafe fn upload(
         &self,
         device: &Device,
         offset: usize,
@@ -534,7 +599,10 @@ impl Span {
 }
 
 /// Pack contiguous runs into staging, but use global offsets on both GPUs.
-fn transfers(indices: &[u32], page_len: usize) -> impl Iterator<Item = (usize, Range<usize>)> {
+pub(super) fn transfers(
+    indices: &[u32],
+    page_len: usize,
+) -> impl Iterator<Item = (usize, Range<usize>)> {
     indices
         .chunk_by(|left, right| left + 1 == *right)
         .scan(0, move |offset, run| {
@@ -552,7 +620,10 @@ mod tests {
 
     #[test]
     fn page_plan_validation() -> Result<()> {
-        let validate = |ordinals| Placement::new(ordinals, 3, 2);
+        let validate = |ordinals: &[usize]| {
+            let owners: Vec<_> = ordinals.iter().copied().map(KvLocation::Gpu).collect();
+            Placement::new(&owners, 3, 2)
+        };
         assert!(validate(&[0, 1]).is_err());
         assert!(validate(&[1, 0, 1]).is_err());
         assert!(validate(&[0, 1, 2]).is_err());
@@ -566,26 +637,28 @@ mod tests {
 
     #[test]
     fn append_spans_follow_global_page_boundaries_and_local_indices() -> Result<()> {
-        let plan = Placement::new(&[0, 1, 0, 1], 4, 2)?;
+        use KvLocation::{Gpu, Host};
+        let plan = Placement::new(&[Gpu(0), Host, Gpu(0), Host], 4, 2)?;
+        assert!(plan.distributed());
+        assert_eq!(plan.host_indices(), [1, 3]);
         let spans = plan.spans(29, 71, 32)?;
         let actual = spans
             .iter()
-            .map(|span| {
-                (
-                    span.location.ordinal,
-                    span.location.local,
-                    span.rows.clone(),
-                )
-            })
+            .map(|span| (span.location.owner, span.location.local, span.rows.clone()))
             .collect::<Vec<_>>();
         assert_eq!(
             actual,
-            [(0, 0, 0..3), (1, 0, 3..35), (0, 1, 35..67), (1, 1, 67..71)]
+            [
+                (Gpu(0), 0, 0..3),
+                (Host, 0, 3..35),
+                (Gpu(0), 1, 35..67),
+                (Host, 1, 67..71)
+            ]
         );
         assert_eq!(
             plan.spans(64, 1, 32)?[0].location,
             Location {
-                ordinal: 0,
+                owner: Gpu(0),
                 local: 1
             }
         );
