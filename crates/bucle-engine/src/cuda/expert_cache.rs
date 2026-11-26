@@ -477,6 +477,8 @@ struct Slot {
     down: Matrix,
     content: Option<Key>,
     ready: Option<CudaEvent>,
+    /// `ExpertCache::decode_tokens` when `ready` was recorded.
+    uploaded_token: u64,
     released: Option<Arc<CudaEvent>>,
 }
 
@@ -805,6 +807,8 @@ pub(super) struct ExpertCache {
     /// reuses a staged expert that is still held without copying it again.
     staged_keys: Vec<Option<(Key, usize)>>,
     stage_clock: usize,
+    /// Decode tokens snapshotted so far; tags slot uploads for `snapshot_decode`.
+    decode_tokens: u64,
     mirror: Option<ExpertMirror>,
     /// Uploaders indexed by CUDA device ordinal, one per device with cache slots.
     uploaders: Vec<Option<Uploader>>,
@@ -994,6 +998,7 @@ impl ExpertCache {
                         down: matrix(down_bytes)?,
                         content: None,
                         ready: None,
+                        uploaded_token: 0,
                         released: None,
                     });
                 }
@@ -1034,6 +1039,7 @@ impl ExpertCache {
                     down: matrix(largest_down)?,
                     content: None,
                     ready: None,
+                    uploaded_token: 0,
                     released: None,
                 });
             }
@@ -1129,6 +1135,7 @@ impl ExpertCache {
             staged_keys: vec![None; staged.len()],
             staged,
             stage_clock: 0,
+            decode_tokens: 0,
             mirror,
             uploaders,
             peers,
@@ -1193,7 +1200,19 @@ impl ExpertCache {
         )
     }
 
-    pub(super) fn snapshot_decode(&self, table: &mut SlotTable) -> Result<()> {
+    /// A slot is a hit once a whole token has passed since its upload started.
+    /// Deciding by upload progress instead let DMA timing pick GPU or CPU for a
+    /// route, and the two round differently, so cached decode did not repeat from
+    /// run to run. Waiting for every upload instead cost one-card decode 3.5%. An
+    /// upload that is somehow still in flight is ordered before the hit kernels by
+    /// `wait`.
+    pub(super) fn snapshot_decode(
+        &mut self,
+        table: &mut SlotTable,
+        mut wait: impl FnMut(usize, &CudaEvent) -> Result<()>,
+    ) -> Result<()> {
+        self.decode_tokens += 1;
+        let current = self.decode_tokens;
         // Staging slots follow the policy's slots and hold whatever they last
         // received, so their content is their resident key.
         let residents = self
@@ -1214,7 +1233,13 @@ impl ExpertCache {
                 .map(|(key, slot)| -> Result<_> {
                     let ready = if key.is_some() && key == slot.content {
                         match &slot.ready {
-                            Some(ready) => ready.try_is_complete()?,
+                            Some(_) if slot.uploaded_token + 1 >= current => false,
+                            Some(ready) => {
+                                if !ready.try_is_complete()? {
+                                    wait(slot.device, ready)?;
+                                }
+                                true
+                            }
                             None => false,
                         }
                     } else {
@@ -1295,14 +1320,6 @@ impl ExpertCache {
             let bytes = self.copy_expert(model, layer, admission.slot, admission.key)?;
             self.stats.uploads += 1;
             self.stats.upload_bytes += bytes;
-        }
-        Ok(())
-    }
-
-    #[cfg(test)]
-    pub(super) fn synchronize_uploads(&self) -> Result<()> {
-        for uploader in self.uploaders.iter().flatten() {
-            uploader.stream.synchronize()?;
         }
         Ok(())
     }
@@ -1545,6 +1562,7 @@ impl ExpertCache {
         slot_index: usize,
         key: Key,
     ) -> Result<usize> {
+        let token = self.decode_tokens;
         let slot = self
             .slots
             .get_mut(slot_index)
@@ -1647,6 +1665,7 @@ impl ExpertCache {
                 .context("expert larger than its slot")?,
         )?;
         slot.ready = Some(stream.record_event(None)?);
+        slot.uploaded_token = token;
         if let Some(uploaded) = uploaded {
             // Spins instead of sleeping for the reason in `CudaState::visit_dense`.
             *uploaded = Some(stream.record_event(None)?);
@@ -2462,11 +2481,13 @@ mod tests {
                 down: device.matrix(&bytes, down_gpu)?,
                 content: Some((0, cached)),
                 ready: None,
+                uploaded_token: 0,
                 released: None,
             }],
             staged: Vec::new(),
             staged_keys: Vec::new(),
             stage_clock: 0,
+            decode_tokens: 0,
             uploaders: Vec::new(),
             peers: Vec::new(),
             mirror: None,

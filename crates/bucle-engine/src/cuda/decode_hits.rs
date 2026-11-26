@@ -504,6 +504,17 @@ impl DecodeGpu {
         std::iter::once(&self.primary).chain(self.peers.iter().map(|peer| &peer.hits))
     }
 
+    /// Orders `ordinal`'s hit kernels after a slot upload that is still in flight.
+    pub(super) fn wait_upload(&self, ordinal: usize, uploaded: &CudaEvent) -> Result<()> {
+        self.devices()
+            .find(|gpu| gpu.ordinal as usize == ordinal)
+            .context("decode upload device")?
+            .device
+            .stream
+            .wait(uploaded)?;
+        Ok(())
+    }
+
     pub(super) fn upload_table(&mut self, table: &SlotTable) -> Result<()> {
         for gpu in
             std::iter::once(&mut self.primary).chain(self.peers.iter_mut().map(|p| &mut p.hits))

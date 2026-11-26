@@ -1898,7 +1898,9 @@ impl<'a> CudaState<'a> {
         let mut work = std::mem::take(&mut self.stage.expert_work);
         let result = (|| {
             let first = decode.next_sequence()?;
-            cache.snapshot_decode(&mut decode.table)?;
+            cache.snapshot_decode(&mut decode.table, |ordinal, uploaded| {
+                decode.gpu.wait_upload(ordinal, uploaded)
+            })?;
             decode.gpu.upload_table(&decode.table)?;
             let (queued, served) = std::thread::scope(|scope| {
                 let (send, receive) = std::sync::mpsc::channel();
@@ -3018,14 +3020,6 @@ mod tests {
                 .hits;
             let mut bits = Vec::new();
             for token in [0, 198, 47] {
-                // Hold snapshot readiness fixed between runs. Real decode may
-                // choose CPU instead while an earlier admission is still pending.
-                state
-                    .stage
-                    .expert_cache
-                    .as_ref()
-                    .context("missing test cache")?
-                    .synchronize_uploads()?;
                 bits.extend(state.decode(token)?.into_iter().map(f32::to_bits));
             }
             assert!(
