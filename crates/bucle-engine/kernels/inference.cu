@@ -816,6 +816,10 @@ __device__ int nv4_dp4a_codes(uint nibbles) {
     return static_cast<int>((pos & ~sign) | (neg & sign));
 }
 
+// 32-column tiles staged per pair of barriers: with one, each step's global loads and
+// two __syncthreads were exposed for only 64 dp4a per thread.
+constexpr uint dp4a_stages = 4;
+
 template <uint format>
 __device__ void project_tiled_dp4a(const char *weights, const signed char *codes,
                                   const float *scales, float *out, uint width,
@@ -826,9 +830,9 @@ __device__ void project_tiled_dp4a(const char *weights, const signed char *codes
     // Each int holds four consecutive columns of one row/token, so dp4a consumes
     // it directly. Adjacent rows/tokens at the same packed depth are laid out
     // together for the aligned int4 loads into each thread's 4 x 4 dot tile.
-    __shared__ __align__(16) int tile_w[packed_depth][tile_pitch];
-    __shared__ __align__(16) int tile_x[packed_depth][tile_pitch];
-    __shared__ float tile_ws[groups][tile_rows], tile_xs[tile_tokens];
+    __shared__ __align__(16) int tile_w[dp4a_stages * packed_depth][tile_pitch];
+    __shared__ __align__(16) int tile_x[dp4a_stages * packed_depth][tile_pitch];
+    __shared__ float tile_ws[dp4a_stages][groups][tile_rows], tile_xs[dp4a_stages][tile_tokens];
     const uint row_base = blockIdx.x * tile_rows, token_base = blockIdx.y * tile_tokens;
     if (row_base >= rows || token_base >= batch) return;
     const uint t = threadIdx.x;
@@ -836,67 +840,77 @@ __device__ void project_tiled_dp4a(const char *weights, const signed char *codes
     const uint row = row_base + line, token = token_base + line;
     const uint row_group = t / 16, token_group = t % 16;
     float sums[4][4] = {};
-    for (uint depth = 0; depth < width; depth += tile_depth) {
-        const uint column = depth + pair * 8;
-        int2 w = {};
-        if (format == format_nv4) {
-            if (row < rows) {
-                const uint nibbles = __ldg(reinterpret_cast<const uint *>(
-                    weights + size_t(row) * (width / 2) + column / 2));
-                w = make_int2(nv4_dp4a_codes(nibbles), nv4_dp4a_codes(nibbles >> 16));
+    for (uint base = 0; base < width; base += dp4a_stages * tile_depth) {
+        const uint stages = min(dp4a_stages, (width - base) / tile_depth);
+        for (uint stage = 0; stage < stages; ++stage) {
+            const uint depth = base + stage * tile_depth;
+            const uint column = depth + pair * 8;
+            int2 w = {};
+            if (format == format_nv4) {
+                if (row < rows) {
+                    const uint nibbles = __ldg(reinterpret_cast<const uint *>(
+                        weights + size_t(row) * (width / 2) + column / 2));
+                    w = make_int2(nv4_dp4a_codes(nibbles), nv4_dp4a_codes(nibbles >> 16));
+                }
+                if (pair % 2 == 0) {
+                    const auto *ws = reinterpret_cast<const unsigned char *>(weights) +
+                                     size_t(stored) * (width / 2);
+                    // e4m3_over_256 decodes scale / 256. Also fold in the 1/2
+                    // that compensates for doubling E2M1 into integer codes.
+                    tile_ws[stage][pair / 2][line] = row < rows
+                        ? e4m3_over_256(__ldg(ws + size_t(row) * (width / 16) + column / 16)) *
+                              128.0f
+                        : 0.0f;
+                }
+            } else {
+                if (row < rows)
+                    w = __ldg(reinterpret_cast<const int2 *>(weights + size_t(row) * width + column));
+                if (pair == 0) {
+                    const auto *ws =
+                        reinterpret_cast<const __half *>(weights + size_t(stored) * width);
+                    tile_ws[stage][0][line] = row < rows
+                        ? __half2float(__ldg(ws + size_t(row) * (width / 32) + depth / 32))
+                        : 0.0f;
+                }
             }
-            if (pair % 2 == 0) {
-                const auto *ws = reinterpret_cast<const unsigned char *>(weights) +
-                                 size_t(stored) * (width / 2);
-                // e4m3_over_256 decodes scale / 256. Also fold in the 1/2
-                // that compensates for doubling E2M1 into integer codes.
-                tile_ws[pair / 2][line] = row < rows
-                    ? e4m3_over_256(__ldg(ws + size_t(row) * (width / 16) + column / 16)) * 128.0f
-                    : 0.0f;
-            }
-        } else {
-            if (row < rows)
-                w = __ldg(reinterpret_cast<const int2 *>(weights + size_t(row) * width + column));
-            if (pair == 0) {
-                const auto *ws = reinterpret_cast<const __half *>(weights + size_t(stored) * width);
-                tile_ws[0][line] = row < rows
-                    ? __half2float(__ldg(ws + size_t(row) * (width / 32) + depth / 32))
-                    : 0.0f;
-            }
+            int2 x = {};
+            if (token < batch)
+                x = __ldg(reinterpret_cast<const int2 *>(codes + size_t(token) * width + column));
+            if (pair == 0)
+                tile_xs[stage][line] =
+                    token < batch ? __ldg(scales + size_t(token) * (width / 32) + depth / 32) : 0.0f;
+            const uint d = stage * packed_depth + 2 * pair;
+            tile_w[d][line] = w.x;
+            tile_w[d + 1][line] = w.y;
+            tile_x[d][line] = x.x;
+            tile_x[d + 1][line] = x.y;
         }
-        int2 x = {};
-        if (token < batch)
-            x = __ldg(reinterpret_cast<const int2 *>(codes + size_t(token) * width + column));
-        if (pair == 0)
-            tile_xs[line] = token < batch ? __ldg(scales + size_t(token) * (width / 32) + depth / 32) : 0.0f;
-        tile_w[2 * pair][line] = w.x;
-        tile_w[2 * pair + 1][line] = w.y;
-        tile_x[2 * pair][line] = x.x;
-        tile_x[2 * pair + 1][line] = x.y;
         __syncthreads();
-        #pragma unroll
-        for (uint g = 0; g < groups; ++g) {
-            int dots[4][4] = {};
+        for (uint stage = 0; stage < stages; ++stage) {
             #pragma unroll
-            for (uint k = 0; k < group_depth; ++k) {
-                const uint d = g * group_depth + k;
-                const int4 a = reinterpret_cast<const int4 *>(tile_w[d])[row_group];
-                const int4 b = reinterpret_cast<const int4 *>(tile_x[d])[token_group];
-                const int wr[4] = {a.x, a.y, a.z, a.w}, xr[4] = {b.x, b.y, b.z, b.w};
+            for (uint g = 0; g < groups; ++g) {
+                int dots[4][4] = {};
                 #pragma unroll
-                for (uint i = 0; i < 4; ++i)
+                for (uint k = 0; k < group_depth; ++k) {
+                    const uint d = stage * packed_depth + g * group_depth + k;
+                    const int4 a = reinterpret_cast<const int4 *>(tile_w[d])[row_group];
+                    const int4 b = reinterpret_cast<const int4 *>(tile_x[d])[token_group];
+                    const int wr[4] = {a.x, a.y, a.z, a.w}, xr[4] = {b.x, b.y, b.z, b.w};
+                    #pragma unroll
+                    for (uint i = 0; i < 4; ++i)
+                        #pragma unroll
+                        for (uint j = 0; j < 4; ++j)
+                            dots[i][j] = __dp4a(wr[i], xr[j], dots[i][j]);
+                }
+                // Lossy by design: round activations to int8, then scale each exact
+                // integer dot once and add it to the FP32 sum in column order.
+                #pragma unroll
+                for (uint i = 0; i < 4; ++i) {
+                    const float ws = tile_ws[stage][g][row_group * 4 + i];
                     #pragma unroll
                     for (uint j = 0; j < 4; ++j)
-                        dots[i][j] = __dp4a(wr[i], xr[j], dots[i][j]);
-            }
-            // Lossy by design: round activations to int8, then scale each exact
-            // integer dot once and add it to the FP32 sum in column order.
-            #pragma unroll
-            for (uint i = 0; i < 4; ++i) {
-                const float ws = tile_ws[g][row_group * 4 + i];
-                #pragma unroll
-                for (uint j = 0; j < 4; ++j)
-                    sums[i][j] += float(dots[i][j]) * (ws * tile_xs[token_group * 4 + j]);
+                        sums[i][j] += float(dots[i][j]) * (ws * tile_xs[stage][token_group * 4 + j]);
+                }
             }
         }
         __syncthreads();
