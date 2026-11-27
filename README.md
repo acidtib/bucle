@@ -84,12 +84,17 @@ For opencode, add this to `opencode.json`:
       "npm": "@ai-sdk/openai-compatible",
       "name": "Bucle",
       "options": { "baseURL": "http://127.0.0.1:8080/v1", "apiKey": "local" },
-      "models": { "inkling-2-mini": { "name": "Inkling 2 Mini", "limit": { "context": 16384, "output": 2048 } } }
+      "models": { "inkling-2-mini": { "name": "Inkling 2 Mini", "limit": { "context": 131072, "output": 32768 } } }
     }
   },
   "model": "bucle/inkling-2-mini"
 }
 ```
+
+`limit.context` is when opencode compacts the conversation. Keep it at or below the context limit
+`bucle serve` prints at startup. Longer conversations work, but attention and expert cache room
+cost more per token as they grow. `limit.output` caps each reply, reasoning included; a low cap
+can cut a tool call short.
 
 opencode's system prompt is about 8,500 tokens. The first turn takes about 47 s on one
 GTX 1080 and 31 s on two. Later turns reuse the cache and take a few seconds.
