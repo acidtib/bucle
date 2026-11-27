@@ -3723,8 +3723,12 @@ impl<'a> CudaState<'a> {
         }
         if let Some(hit_buffers) = &mut buffers.hits {
             let (local, foreign) = work.primary_split();
-            // A merge on GPU 0 uploads the CPU and peer rows. The host merge downloads
-            // GPU 0's rows and uploads one merged row per token. Both give the same bits.
+            // A merge on GPU 0 uploads the CPU and peer rows after the last of them
+            // arrives; the host merge downloads GPU 0's rows while peers still work and
+            // uploads one merged row per token. Merge here when the foreign rows are few:
+            // on one card about 1% of prefill routes. When a peer holds most routes the
+            // late upload costs more (merging here anyway lost 2% on two cards). Both
+            // give the same bits.
             hit_buffers.merge_on_device = foreign < local + run.chunk.batch as usize;
         }
         if let (Some(cache), Some(hit_buffers)) = (&mut stage.expert_cache, &mut buffers.hits) {
