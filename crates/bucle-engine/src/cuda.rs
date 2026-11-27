@@ -4180,6 +4180,66 @@ mod tests {
     use cudarc::driver::CudaContext;
     use half::{bf16, f16};
 
+    /// CPU-only throughput of the decode miss path: one token, `misses` experts on the
+    /// CPU per visit, cycling through every expert of every layer so weights come from
+    /// RAM rather than the last-level cache. Prints ms per visit and weight GB/s.
+    #[test]
+    #[ignore = "benchmark; requires BUCLE_TEST_MODEL"]
+    fn cpu_decode_miss_throughput() -> Result<()> {
+        let path =
+            std::env::var_os("BUCLE_TEST_MODEL").context("set BUCLE_TEST_MODEL to the GGUF")?;
+        let model = Model::load(path)?;
+        let width = model.config.width;
+        let input = vec![0.01f32; width];
+        let row_bytes = |tensor: &Tensor| {
+            let (kind, width, _) = tensor.shape();
+            let (block, size) = match kind {
+                Kind::Q8 => (32, 34),
+                Kind::Iq4Nl => (32, 18),
+                Kind::GgmlNv4 => (64, 36),
+                Kind::Mx8 => (32, 33),
+                _ => (1, 4),
+            };
+            width / block * size
+        };
+        for misses in [1, 2, 4, 8] {
+            let mut work = ExpertWork::default();
+            let (mut visits, mut bytes) = (0usize, 0usize);
+            let start = Instant::now();
+            for round in 0..4 {
+                for layer in &model.layers {
+                    let top = layer.experts_used;
+                    let experts = layer.router.rows();
+                    let expert_bytes = 2 * layer.expert_width * row_bytes(&layer.gate_up)
+                        + width * row_bytes(&layer.down);
+                    for visit in 0..experts / misses {
+                        let chosen = (0..top)
+                            .map(|rank| ((visit * misses + rank + round) % experts) as u32)
+                            .collect::<Vec<_>>();
+                        work.group(&chosen, top);
+                        for group in &mut work.groups {
+                            let rank = chosen
+                                .iter()
+                                .position(|&id| id as usize == group.expert)
+                                .context("chosen expert")?;
+                            group.cache_slot = (rank >= misses).then_some(0);
+                        }
+                        compute_experts(&model, layer, &mut work, None, Vec::new(), &input, None)?;
+                        visits += 1;
+                        bytes += misses * expert_bytes;
+                    }
+                }
+            }
+            let seconds = start.elapsed().as_secs_f64();
+            eprintln!(
+                "{misses} CPU experts per visit: {:.3} ms per visit, {:.1} GB/s of weights",
+                1000.0 * seconds / visits as f64,
+                bytes as f64 / seconds / 1e9
+            );
+        }
+        Ok(())
+    }
+
     pub(super) fn device() -> Result<Option<Device>> {
         // SAFETY: This only probes for a loadable system CUDA driver.
         let count = if unsafe { cudarc::driver::sys::is_culib_present() } {
