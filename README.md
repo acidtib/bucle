@@ -115,7 +115,9 @@ same pool planner.
 - `--kv-format q8_0` stores K/V in 8 bits for about 1.9 times the context. Opt-in `--kv-format q4_0` uses rotated 4-bit K/V for full attention (9 KiB per token, 2.25 GiB at 262,144 tokens for Inkling 2 Mini) and keeps sliding windows in F16.
 - `--attn-format q5_0` stores attention weights in 5 bits. It frees 230 MiB for experts and
   decodes 4% faster on one card, but it changes the output and is slower on two cards.
-- `--prefill-activations q8_0` opts into lossy 8-bit activations for eligible CUDA prefill projections (default `f32`); quality measurements are tracked in the [#29 report](https://github.com/acidtib/bucle/issues/29).
+- `--prefill-activations` sets the activation precision for prompt processing. The default
+  `q8_0` uses 8-bit activations: 30% faster on one card and 22% on two, at 98.8% top-1
+  agreement with full precision. `f32` keeps full precision.
 - `--tail-skip N` skips some low-ranked experts for faster decode. It changes the output
   slightly.
 

@@ -69,6 +69,9 @@ def main():
                         help="K/V cache format for CUDA runs. The 1e-4 and 2e-4 gates need "
                              "the exact F32 path; F16 and Q8_0 are diagnostic and judged "
                              "with compare_logits_quality.py.")
+    parser.add_argument("--prefill-activations", choices=("f32", "q8_0"), default="f32",
+                        help="Prefill activation precision for CUDA runs. The gates need f32; "
+                             "Bucle's default q8_0 is judged with compare_logits_quality.py.")
     parser.add_argument("--skip-unpinned", action="store_true")
     parser.add_argument("--reuse-cpu", action="store_true",
                         help="Reuse CPU dumps in --out only if model, prompts and oracle are unchanged.")
@@ -76,7 +79,7 @@ def main():
     # F16 and Q8_0 store K/V at reduced precision, so the exact F32 oracle gates cannot
     # pass; keep the same tables as diagnostics and judge quality with
     # compare_logits_quality.py.
-    gate = args.kv_format == "f32"
+    gate = args.kv_format == "f32" and args.prefill_activations == "f32"
     args.out.mkdir(parents=True, exist_ok=True)
     cpu_dir = args.cpu_dir or args.out
     cpu_dir.mkdir(parents=True, exist_ok=True)
@@ -93,6 +96,7 @@ def main():
         if device == "cuda":
             prefix.extend(("--expert-cache-mib", str(args.expert_cache_mib)))
             prefix.extend(("--kv-format", args.kv_format))
+            prefix.extend(("--prefill-activations", args.prefill_activations))
         if pin is not None:
             prefix.extend(("--routes", pin))
         if dump:

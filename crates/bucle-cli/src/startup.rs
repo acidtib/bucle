@@ -62,8 +62,9 @@ pub(crate) struct ModelArgs {
     /// Attention weight storage. q8_0 keeps checkpoint precision; q5_0 is lossy and opt-in.
     #[arg(long, value_name = "q8_0|q5_0", default_value = "q8_0")]
     attn_format: AttentionFormat,
-    /// Activation precision for tiled CUDA prefill. q8_0 is lossy and opt-in.
-    #[arg(long, value_name = "f32|q8_0", default_value = "f32")]
+    /// Activation precision for tiled CUDA prefill. q8_0 (the default) is lossy and faster;
+    /// f32 keeps full precision.
+    #[arg(long, value_name = "f32|q8_0", default_value = "q8_0")]
     prefill_activations: PrefillActivations,
     /// Lossy, opt-in: in decode and verification, skip a routed expert that is resident on
     /// no GPU and that every token ranks below place N. Prefill and --routes runs use exact routing.

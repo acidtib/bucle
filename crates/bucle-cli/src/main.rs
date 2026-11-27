@@ -135,7 +135,8 @@ struct Input {
     #[cfg(feature = "cuda")]
     #[arg(long, value_name = "q8_0|q5_0")]
     attn_format: Option<bucle_engine::cuda::AttentionFormat>,
-    /// Activation precision for tiled CUDA prefill (default: f32). q8_0 is lossy and opt-in.
+    /// Activation precision for tiled CUDA prefill (default: q8_0, lossy and faster). f32 keeps
+    /// full precision for reference comparisons.
     #[cfg(feature = "cuda")]
     #[arg(long, value_name = "f32|q8_0")]
     prefill_activations: Option<bucle_engine::cuda::PrefillActivations>,

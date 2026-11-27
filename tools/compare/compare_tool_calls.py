@@ -116,7 +116,9 @@ def main():
     parser.add_argument("--effort", default="low")
     parser.add_argument("--max-tokens", type=int, default=768)
     args = parser.parse_args()
-    bucle = run([args.bucle, "serve", args.model, "--port", "18081", "--context", "4096"],
+    # Full-precision prefill: this compares greedy text against llama.cpp.
+    bucle = run([args.bucle, "serve", args.model, "--port", "18081", "--context", "4096",
+                 "--prefill-activations", "f32"],
                 18081, args.effort, args.max_tokens)
     llama = run([args.llama_server, "-m", args.model, "--jinja", "--port", "18082",
                  "-c", "4096", "-np", "1", "-ngl", "99", "-ot", "exps=CPU",

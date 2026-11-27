@@ -219,11 +219,15 @@ impl AttentionFormat {
 }
 
 /// Activation precision for eligible CUDA tiled prefill projections.
+///
+/// Q8 is the default although it is lossy: on opencode's 8,451-token prompt it is 30%
+/// faster on one GTX 1080 and 22% on two, at mean KL 0.0033 and 98.8% top-1 agreement
+/// against F32 (docs/milestone-8-report.md). Reference comparisons pass F32.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum PrefillActivations {
-    #[default]
     F32,
     /// Lossy int8 activations with FP32 scales, used only with Q8 and NVFP4 weights.
+    #[default]
     Q8,
 }
 
