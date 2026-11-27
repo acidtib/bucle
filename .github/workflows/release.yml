@@ -58,7 +58,7 @@ jobs:
           [ "${GITHUB_REF_TYPE}" = tag ] || version="${GITHUB_SHA:0:7}"
           dir="bucle-${version}-${{ matrix.name }}"
           mkdir "$dir"
-          cp target/release/bucle README.md "$dir/"
+          cp target/release/bucle README.md LICENSE "$dir/"
           tar czf "$dir.tar.gz" "$dir"
           sha256sum "$dir.tar.gz" > "$dir.tar.gz.sha256"
           echo "PACKAGE=$dir" >> "$GITHUB_ENV"

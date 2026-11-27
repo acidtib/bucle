@@ -2,6 +2,7 @@
 name = "bucle-engine"
 version = "0.1.0"
 edition = "2024"
+license = "MIT"
 
 [features]
 cuda = ["dep:cudarc"]

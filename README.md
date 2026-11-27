@@ -135,3 +135,7 @@ Generation is greedy by default.
 - `docs/milestone-*-report.md` records what each milestone changed and measured.
 - `tools/compare/README.md` has the correctness checks and benchmarks.
 - Open work is in GitHub issues on `acidtib/bucle`.
+
+## License
+
+MIT. See `LICENSE`.
