@@ -1452,7 +1452,7 @@ impl ExpertCache {
                     input: device.buffer(PREFILL_CHUNK_MAX * model.config.width)?,
                     prefill_source: None,
                     decode: DecodeHitPacket::new(device, model.config.width, top)?,
-                    buffers: HitBuffers::new(device, model.config.width, routes)?,
+                    buffers: HitBuffers::new(device, model.config.width, routes, 0)?,
                     device: device.clone(),
                     hits: false,
                 })
@@ -3090,10 +3090,15 @@ pub(super) struct HitBuffers {
     sources: PinnedHostSlice<u32>,
     device_sources: CudaSlice<u32>,
     device_scales: Vector,
+    /// The packed CPU and peer rows `merge` uploads, up to `merge_rows` of them.
+    foreign: Vector,
+    merge_rows: usize,
 }
 
 impl HitBuffers {
-    pub fn new(device: &Device, width: usize, routes: usize) -> Result<Self> {
+    /// `merge_rows` sizes the GPU merge's buffer of CPU and peer rows: a chunk's token count
+    /// on the primary GPU, zero where `merge` never runs (peers).
+    pub fn new(device: &Device, width: usize, routes: usize, merge_rows: usize) -> Result<Self> {
         Ok(Self {
             ranks: device.pinned(routes)?,
             device_ranks: device.buffer(routes)?,
@@ -3107,6 +3112,8 @@ impl HitBuffers {
             sources: device.pinned(routes)?,
             device_sources: device.buffer(routes)?,
             device_scales: device.buffer(routes)?,
+            foreign: device.buffer(width * merge_rows.max(1))?,
+            merge_rows,
         })
     }
 
@@ -3134,15 +3141,20 @@ impl HitBuffers {
             .stream
             .memcpy_htod(&*sources, &mut self.device_sources)?;
         device.stream.memcpy_htod(scales, &mut self.device_scales)?;
-        let foreign = if packed == 0 {
-            None
-        } else {
-            let mut foreign = device.buffer(packed * width)?;
+        ensure!(
+            packed <= self.merge_rows,
+            "{packed} foreign expert rows exceed the merge buffer ({})",
+            self.merge_rows
+        );
+        if packed > 0 {
             let rows = rows.get(..packed * width).context("foreign expert rows")?;
+            let mut foreign = self
+                .foreign
+                .try_slice_mut(..packed * width)
+                .context("foreign expert buffer")?;
             device.stream.memcpy_htod(rows, &mut foreign)?;
-            Some(foreign)
-        };
-        let foreign = foreign.as_ref().unwrap_or(&self.device_output);
+        }
+        let foreign = &self.foreign;
         let tokens = (routes / top) as u32;
         let (width, top) = (width as u32, top as u32);
         launch!(
@@ -3163,6 +3175,11 @@ impl HitBuffers {
     /// The hit outputs, once their download has finished. The pinned buffer's own
     /// event is not recorded while event tracking is off.
     pub fn output(&self) -> Result<GpuRows<'_>> {
+        // A visit merged on the GPU downloads nothing; its rows here are another visit's.
+        ensure!(
+            !self.merge_on_device,
+            "GPU expert rows were merged on the device, not downloaded"
+        );
         if let Some(downloaded) = &self.downloaded {
             downloaded.synchronize()?;
         }
@@ -3983,7 +4000,7 @@ mod tests {
             key: (0, cached),
         })?;
         let input = ExpertInput::Local(device.stream.clone_htod(&inputs)?);
-        let mut hits = HitBuffers::new(&device, width, chosen.len())?;
+        let mut hits = HitBuffers::new(&device, width, chosen.len(), chosen.len())?;
         cache.plan_hits(&mut work, None, None, (0, 0, top, false, None))?;
         let mixed = cache.launch_hits(
             &device,

@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::{ffi::OsString, path::PathBuf};
 
 use anyhow::{Context, Result, ensure};
 use bucle_engine::{
@@ -43,14 +43,14 @@ impl From<KvFormatArg> for KvFormat {
 pub(crate) struct ModelArgs {
     /// A GGUF path, or a Hugging Face model (owner/repo, owner/repo:QUANT or
     /// owner/repo/file.gguf) downloaded into the cache first.
-    model: String,
+    model: OsString,
     /// Optional native expert sidecar.
     #[arg(long)]
     experts: Option<PathBuf>,
     /// Optional DSpark drafter for greedy generation: a GGUF path, or a Hugging Face
     /// repository (its dspark Q8_0 file), repository:QUANT or file.
     #[arg(long)]
-    pub(crate) draft: Option<String>,
+    pub(crate) draft: Option<OsString>,
     /// Total context capacity in tokens, including generated tokens. By default, sized
     /// from available VRAM across the visible GPUs.
     #[arg(long)]

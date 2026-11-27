@@ -9,6 +9,7 @@
 
 use std::{
     env,
+    ffi::OsStr,
     fs::{self, File, OpenOptions, TryLockError},
     io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
@@ -95,18 +96,22 @@ struct Revision {
 }
 
 /// A local path when it exists, otherwise a Hugging Face reference fetched into the cache.
-pub fn local_or_pull(model: &str, role: Role) -> Result<PathBuf> {
+pub fn local_or_pull(model: &OsStr, role: Role) -> Result<PathBuf> {
     let path = Path::new(model);
     if path.exists() {
         return Ok(path.to_path_buf());
     }
     let missing = || {
         anyhow!(
-            "no such file: {model} (a Hugging Face model is owner/repo, owner/repo:QUANT or \
-             owner/repo/file.gguf)"
+            "no such file: {} (a Hugging Face model is owner/repo, owner/repo:QUANT or \
+             owner/repo/file.gguf)",
+            path.display()
         )
     };
-    let reference = ModelRef::parse(model, role).ok_or_else(missing)?;
+    let reference = model
+        .to_str()
+        .and_then(|model| ModelRef::parse(model, role))
+        .ok_or_else(missing)?;
     // `dir/sub/file.gguf` under a local directory is a mistyped path, not a repository.
     let local_dir = path
         .parent()
@@ -132,12 +137,17 @@ fn pull_ref(reference: &ModelRef) -> Result<PathBuf> {
         Ok(revision) => revision,
         Err(error) => {
             // Offline or unreachable: a file already cached for this reference still serves.
-            if let Some(cached) = cache.cached(reference)? {
+            // An answer from the server (401, 404, a bad listing) is reported as it is.
+            let unreachable = error.downcast_ref::<ureq::Error>().is_some();
+            if unreachable && let Some(cached) = cache.cached(reference)? {
                 eprintln!(
                     "warning: could not reach Hugging Face ({error:#}); using {}",
                     cached.display()
                 );
                 return Ok(cached);
+            }
+            if !unreachable {
+                return Err(error);
             }
             return Err(error.context(format!(
                 "could not reach Hugging Face for {}, and the cache holds no matching file",
@@ -154,7 +164,10 @@ fn pull_ref(reference: &ModelRef) -> Result<PathBuf> {
         if !file_has_size(&blob, remote.size) {
             let url = format!(
                 "{}/{}/resolve/{}/{}",
-                client.endpoint, reference.repo, revision.commit, remote.path
+                client.endpoint,
+                reference.repo,
+                revision.commit,
+                encode_path(&remote.path)
             );
             download(&client, &url, remote, &blob)?;
         }
@@ -289,6 +302,20 @@ fn is_hash(text: &str, len: usize) -> bool {
     text.len() == len && text.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+/// Percent-encodes a repository path for a URL, keeping its `/` separators, as
+/// huggingface_hub does.
+fn encode_path(path: &str) -> String {
+    let mut url = String::with_capacity(path.len());
+    for byte in path.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~' | b'/') {
+            url.push(char::from(byte));
+        } else {
+            url.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    url
+}
+
 /// A repository path that stays inside a snapshot directory on every platform.
 fn is_safe_path(path: &str) -> bool {
     !path.contains('\\')
@@ -300,7 +327,8 @@ fn is_safe_path(path: &str) -> bool {
 
 /// `GET /api/models/{repo}/revision/main?blobs=true`: the commit and every file with its size
 /// and, for LFS files, SHA-256. The listing comes from the network (or an `HF_ENDPOINT`
-/// mirror), so names and hashes are validated here, before any becomes a cache path.
+/// mirror), so names and hashes are validated here, before any becomes a cache path. An
+/// entry that fails is left out, so it can never be picked, and the rest stay usable.
 fn parse_revision(text: &str) -> Result<Revision> {
     let revision: Value =
         serde_json::from_str(text).context("Hugging Face revision is not JSON")?;
@@ -316,18 +344,16 @@ fn parse_revision(text: &str) -> Result<Revision> {
         .context("Hugging Face revision without a file list")?;
     let mut files = Vec::new();
     for sibling in siblings {
-        let path = sibling
+        let Some(path) = sibling
             .get("rfilename")
             .and_then(Value::as_str)
-            .context("file entry without a name")?;
-        ensure!(
-            is_safe_path(path),
-            "unsafe file name in the listing: {path}"
-        );
-        let size = sibling
-            .get("size")
-            .and_then(Value::as_u64)
-            .with_context(|| format!("file entry {path} without a size"))?;
+            .filter(|path| is_safe_path(path))
+        else {
+            continue;
+        };
+        let Some(size) = sibling.get("size").and_then(Value::as_u64) else {
+            continue;
+        };
         let sha256 = sibling
             .get("lfs")
             .and_then(|lfs| lfs.get("sha256"))
@@ -336,12 +362,14 @@ fn parse_revision(text: &str) -> Result<Revision> {
             .map(str::to_ascii_lowercase);
         let etag = match &sha256 {
             Some(sha256) => sha256.clone(),
-            None => sibling
+            None => match sibling
                 .get("blobId")
                 .and_then(Value::as_str)
                 .filter(|id| is_hash(id, 40))
-                .with_context(|| format!("file entry {path} without a blob ID"))?
-                .to_ascii_lowercase(),
+            {
+                Some(id) => id.to_ascii_lowercase(),
+                None => continue,
+            },
         };
         files.push(RemoteFile {
             path: path.to_string(),
@@ -489,12 +517,12 @@ fn symlink(target: &Path, link: &Path) -> std::io::Result<()> {
 
 #[cfg(not(unix))]
 fn symlink(target: &Path, link: &Path) -> std::io::Result<()> {
-    // Without symlinks the hub cache keeps a copy in the snapshot, as huggingface_hub does.
-    // `pull_ref` finds the copy by size, so it is made once.
+    // Without symlinks the snapshot gets a hard link to the blob (a copy only where hard links
+    // fail too), so the file is stored once. `pull_ref` finds it by size, so it is made once.
     let blob = link
         .parent()
         .map_or_else(|| target.to_path_buf(), |parent| parent.join(target));
-    fs::copy(blob, link).map(|_| ())
+    fs::hard_link(&blob, link).or_else(|_| fs::copy(&blob, link).map(|_| ()))
 }
 
 fn incomplete_path(blob: &Path) -> PathBuf {
@@ -542,7 +570,13 @@ fn download(client: &Client, url: &str, remote: &RemoteFile, blob: &Path) -> Res
     let mut progress = Progress::new(name, have, remote.size);
     let mut failures = 0;
     while have < remote.size {
-        let stopped = match receive(client, url, remote, &mut file, &mut hasher, &mut have) {
+        let before = have;
+        let result = receive(client, url, remote, &mut file, &mut hasher, &mut have);
+        if have > before {
+            // RETRIES counts consecutive failures; a connection that made progress resets it.
+            failures = 0;
+        }
+        let stopped = match result {
             Ok(()) if have < remote.size => Stopped::Network(anyhow!("connection closed early")),
             Ok(()) => break,
             Err(stopped) => stopped,
@@ -590,7 +624,13 @@ fn receive(
     have: &mut u64,
 ) -> Result<(), Stopped> {
     let name = remote.path.as_str();
-    let (resumed, mut body) = client.get_from(url, *have).map_err(Stopped::Network)?;
+    let (resumed, mut body) =
+        client
+            .get_from(url, *have)
+            .map_err(|error| match error.downcast_ref::<HttpStatus>() {
+                Some(status) if !status.retryable() => Stopped::Fatal(error),
+                _ => Stopped::Network(error),
+            })?;
     if !resumed && *have > 0 {
         // The server sent the whole file; start over.
         file.set_len(0)
@@ -701,10 +741,11 @@ struct Client {
 
 impl Client {
     fn new() -> Self {
-        // ureq never forwards Authorization across a redirect, so the token stays off the
-        // signed CDN URLs that downloads redirect to. Only idle time is bounded: a slow
-        // link still finishes, a dead one fails within IDLE_TIMEOUT and is retried.
+        // The token follows same-host redirects (a renamed repository) but stays off the
+        // signed CDN URLs that downloads redirect to. Only idle time is bounded: a slow link
+        // still finishes, a dead one fails within IDLE_TIMEOUT and is retried.
         let agent = ureq::Agent::config_builder()
+            .redirect_auth_headers(ureq::config::RedirectAuthHeaders::SameHost)
             .timeout_connect(Some(Duration::from_secs(30)))
             .timeout_recv_response(Some(IDLE_TIMEOUT))
             .timeout_per_read(Some(IDLE_TIMEOUT))
@@ -746,7 +787,8 @@ impl Client {
             .with_context(|| format!("could not read {repo}'s file list"))
     }
 
-    /// The body from byte `start` on, and whether the server honored the range.
+    /// The body from byte `start` on, and whether the server honored the range. A partial
+    /// answer that starts anywhere else is dropped for the whole file.
     fn get_from(&self, url: &str, start: u64) -> Result<(bool, ureq::BodyReader<'static>)> {
         let mut request = self.request(url);
         if start > 0 {
@@ -755,21 +797,66 @@ impl Client {
         let response = request.call()?;
         let status = response.status().as_u16();
         check_status(status, url)?;
-        Ok((status == 206, response.into_body().into_reader()))
+        if status != 206 {
+            return Ok((false, response.into_body().into_reader()));
+        }
+        let range_start = response
+            .headers()
+            .get("content-range")
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.strip_prefix("bytes "))
+            .and_then(|value| value.split_once('-'))
+            .and_then(|(first, _)| first.trim().parse::<u64>().ok());
+        if range_start == Some(start) {
+            return Ok((true, response.into_body().into_reader()));
+        }
+        // Close the misplaced answer before asking for the whole file.
+        drop(response);
+        let response = self.request(url).call()?;
+        let status = response.status().as_u16();
+        check_status(status, url)?;
+        ensure!(
+            status == 200,
+            "Hugging Face answered {status} for the whole of {url}"
+        );
+        Ok((false, response.into_body().into_reader()))
     }
 }
 
+/// A non-success answer, typed so callers can tell it from a connection error.
+#[derive(Debug)]
+struct HttpStatus {
+    status: u16,
+    message: String,
+}
+
+impl HttpStatus {
+    /// Server errors, timeouts and rate limits may pass; other client errors will not.
+    fn retryable(&self) -> bool {
+        self.status >= 500 || matches!(self.status, 408 | 429)
+    }
+}
+
+impl std::fmt::Display for HttpStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for HttpStatus {}
+
 fn check_status(status: u16, url: &str) -> Result<()> {
-    match status {
-        200..=299 => Ok(()),
-        401 | 403 => bail!(
+    let message = match status {
+        200..=299 => return Ok(()),
+        401 | 403 => format!(
             "Hugging Face refused {url} ({status}): the repository does not exist, or it is \
              gated or private (accept its terms on huggingface.co, then set HF_TOKEN or run \
              `hf auth login`)"
         ),
-        404 => bail!("Hugging Face has no {url} (404)"),
-        _ => bail!("Hugging Face returned {status} for {url}"),
-    }
+        404 => format!("Hugging Face has no {url} (404)"),
+        _ => format!("Hugging Face returned {status} for {url}"),
+    };
+    Err(HttpStatus { status, message }.into())
 }
 
 #[cfg(test)]
@@ -904,7 +991,12 @@ mod tests {
     }
 
     #[test]
-    fn refuses_file_names_that_leave_the_snapshot() {
+    fn leaves_out_file_names_that_leave_the_snapshot() -> Result<()> {
+        let mut siblings = vec![serde_json::json!({
+            "rfilename": "m-UD-Q4_K_XL.gguf",
+            "blobId": "9756459c569a4eba5725034f97b0ad1663a072ad",
+            "size": 1
+        })];
         for name in [
             "../evil-UD-Q4_K_XL.gguf",
             "a/../../evil.gguf",
@@ -914,13 +1006,39 @@ mod tests {
             "a//b.gguf",
             "./a.gguf",
         ] {
-            let listing = format!(
-                r#"{{"sha":"8078d149286eec7193795413b9e0643da6d11fa1","siblings":[
-                {{"rfilename":{},"blobId":"9756459c569a4eba5725034f97b0ad1663a072ad","size":1}}]}}"#,
-                serde_json::to_string(name).unwrap()
-            );
-            assert!(parse_revision(&listing).is_err(), "{name}");
+            siblings.push(serde_json::json!({
+                "rfilename": name,
+                "blobId": "9756459c569a4eba5725034f97b0ad1663a072ad",
+                "size": 1
+            }));
         }
+        // Entries without a size or blob ID are left out too.
+        siblings.push(serde_json::json!({"rfilename": "no-size.gguf", "blobId": "x"}));
+        let listing = serde_json::json!({
+            "sha": "8078d149286eec7193795413b9e0643da6d11fa1",
+            "siblings": siblings
+        });
+        let revision = parse_revision(&listing.to_string())?;
+        let names: Vec<&str> = revision
+            .files
+            .iter()
+            .map(|file| file.path.as_str())
+            .collect();
+        assert_eq!(names, ["m-UD-Q4_K_XL.gguf"]);
+        Ok(())
+    }
+
+    #[test]
+    fn encodes_file_names_for_urls() {
+        assert_eq!(
+            encode_path("Mainline_Support/Inkling-2-Mini-UD-Q4_K_XL.gguf"),
+            "Mainline_Support/Inkling-2-Mini-UD-Q4_K_XL.gguf"
+        );
+        assert_eq!(
+            encode_path("My Model#1?-Q4.gguf"),
+            "My%20Model%231%3F-Q4.gguf"
+        );
+        assert_eq!(encode_path("modèle.gguf"), "mod%C3%A8le.gguf");
     }
 
     #[test]
@@ -984,19 +1102,30 @@ mod tests {
         Ok(())
     }
 
-    /// Answers GETs with `body`, honoring `Range: bytes=N-` unless `ranges` is off. With
-    /// `cut`, the first answer stops after that many bytes, as a dropped connection does,
-    /// and a second request is served.
-    fn serve(
-        body: Vec<u8>,
-        ranges: bool,
-        cut: Option<usize>,
-    ) -> (String, std::thread::JoinHandle<()>) {
+    #[derive(Clone, Copy)]
+    enum Mode {
+        Ranges,
+        IgnoreRanges,
+        /// The first answer stops after this many bytes, as a dropped connection does.
+        Cut(usize),
+        /// Answers a range request with 206 from byte 0, as a broken mirror might.
+        WrongRange,
+        Status(u16),
+    }
+
+    /// Answers GETs with `body` as `mode` says; returns the URL, and the server thread with
+    /// the number of requests it answered.
+    fn serve(body: Vec<u8>, mode: Mode) -> (String, std::thread::JoinHandle<usize>) {
         use std::io::{BufRead, BufReader};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(false).unwrap();
         let url = format!("http://{}/file.gguf", listener.local_addr().unwrap());
+        let requests = match mode {
+            Mode::Cut(_) | Mode::WrongRange => 2,
+            _ => 1,
+        };
         let handle = std::thread::spawn(move || {
-            for request in 0..if cut.is_some() { 2 } else { 1 } {
+            for request in 0..requests {
                 let (stream, _) = listener.accept().unwrap();
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
                 let mut start = None;
@@ -1010,24 +1139,35 @@ mod tests {
                         start = range.trim().trim_end_matches('-').parse::<usize>().ok();
                     }
                 }
-                let (status, bytes) = match start.filter(|_| ranges) {
-                    Some(start) => ("206 Partial Content", &body[start..]),
-                    None => ("200 OK", &body[..]),
+                let (status, range, bytes) = match (mode, start) {
+                    (Mode::Status(status), _) => (format!("{status} Refused"), None, &body[..0]),
+                    (Mode::WrongRange, Some(_)) => {
+                        ("206 Partial Content".into(), Some(0), &body[..])
+                    }
+                    (Mode::IgnoreRanges, _) | (_, None) => ("200 OK".into(), None, &body[..]),
+                    (_, Some(start)) => ("206 Partial Content".into(), Some(start), &body[start..]),
                 };
                 let mut stream = stream;
-                write!(
+                let range = range.map_or(String::new(), |start| {
+                    format!(
+                        "Content-Range: bytes {start}-{}/{}\r\n",
+                        body.len() - 1,
+                        body.len()
+                    )
+                });
+                // The client may hang up early (a dropped range, a refusal); that is the point.
+                let _ = write!(
                     stream,
-                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    "HTTP/1.1 {status}\r\n{range}Content-Length: {}\r\nConnection: close\r\n\r\n",
                     bytes.len()
-                )
-                .unwrap();
-                let sent = match cut {
-                    Some(cut) if request == 0 => &bytes[..cut],
+                );
+                let sent = match mode {
+                    Mode::Cut(cut) if request == 0 => &bytes[..cut],
                     _ => bytes,
                 };
-                // The client may give up on a cut answer first; that is the point.
                 let _ = stream.write_all(sent);
             }
+            requests
         });
         (url, handle)
     }
@@ -1047,15 +1187,16 @@ mod tests {
         let dir = scratch("download");
         let body: Vec<u8> = (0..3_000_000u32).map(|i| (i * 7 % 251) as u8).collect();
         let client = Client::new();
-        for (case, prefix, ranges, cut) in [
-            ("fresh", 0, true, None),
-            ("resume", 1_234_567, true, None),
-            ("ignored", 1_234_567, false, None),
-            ("dropped", 0, true, Some(2_000_000)),
+        for (case, prefix, mode) in [
+            ("fresh", 0, Mode::Ranges),
+            ("resume", 1_234_567, Mode::Ranges),
+            ("ignored", 1_234_567, Mode::IgnoreRanges),
+            ("dropped", 0, Mode::Cut(2_000_000)),
+            ("misplaced", 1_234_567, Mode::WrongRange),
         ] {
             let blob = dir.join(case);
             fs::write(incomplete_path(&blob), &body[..prefix])?;
-            let (url, server) = serve(body.clone(), ranges, cut);
+            let (url, server) = serve(body.clone(), mode);
             download(&client, &url, &remote(&body), &blob)?;
             server.join().unwrap();
             assert_eq!(fs::read(&blob)?, body, "{case}");
@@ -1065,10 +1206,17 @@ mod tests {
         let blob = dir.join("bad");
         let mut wrong = remote(&body);
         wrong.sha256 = Some("0".repeat(64));
-        let (url, server) = serve(body.clone(), true, None);
+        let (url, server) = serve(body.clone(), Mode::Ranges);
         assert!(download(&client, &url, &wrong, &blob).is_err());
         server.join().unwrap();
         assert!(!blob.exists() && !incomplete_path(&blob).exists());
+        // A refusal fails at once: one request, no reconnection backoff.
+        let started = Instant::now();
+        let (url, server) = serve(body.clone(), Mode::Status(403));
+        let error = download(&client, &url, &remote(&body), &dir.join("refused")).unwrap_err();
+        assert_eq!(server.join().unwrap(), 1);
+        assert!(format!("{error:#}").contains("refused"), "{error:#}");
+        assert!(started.elapsed() < Duration::from_secs(1));
         fs::remove_dir_all(&dir)?;
         Ok(())
     }

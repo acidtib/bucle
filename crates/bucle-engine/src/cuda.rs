@@ -23,9 +23,12 @@ const WIDE_ROWS: u32 = 512;
 /// Threads per block for those rows.
 const WIDE_THREADS: u32 = 512;
 /// Tokens per block of `matbatch_columns` and rows per block of `matbatch_wide_tiles`
-/// (`columns_tile` and `wide_rows` in `kernels/inference.cu`).
+/// (`columns_tile` and `wide_rows` in `kernels/inference.cu`; both kernels trap on a grid
+/// that does not cover their rows, and `matbatch_wide_tiles` on more than `wide_warps`
+/// warps).
 const COLUMNS_TILE: u32 = 8;
 const WIDE_ROW_TILE: u32 = 4;
+const _: () = assert!(WIDE_THREADS == 16 * 32);
 /// Most tokens one `verify` call takes.
 const VERIFY_TOKENS: usize = 64;
 /// Maximum rows per full-attention page, also the stride between page starts.
@@ -742,7 +745,7 @@ impl ExpertBuffers {
             output: device.pinned(width * batch)?,
             device_output: device.buffer(width * batch)?,
             hits: cache
-                .then(|| HitBuffers::new(device, width, top * batch))
+                .then(|| HitBuffers::new(device, width, top * batch, batch))
                 .transpose()?,
         })
     }
@@ -3746,12 +3749,13 @@ impl<'a> CudaState<'a> {
             // arrives; the host merge downloads GPU 0's rows while peers still work and
             // uploads one merged row per token. Merge here when the foreign rows are few:
             // on one card about 1% of prefill routes. When a peer holds most routes the
-            // late upload costs more (merging here anyway lost 2% on two cards). A
-            // verification pass has only a few rows to merge, and the extra uploads and
-            // launch cost more than the host merge (prompt lookup on one card lost 7%).
-            // Both give the same bits.
+            // late upload costs more (merging here anyway lost 2% on two cards), and the
+            // foreign rows must fit the merge buffer (one row per token). A verification pass
+            // has only a few rows to merge, and the extra uploads and launch cost more than
+            // the host merge (prompt lookup on one card lost 7%). Both give the same bits.
+            let batch = run.chunk.batch as usize;
             hit_buffers.merge_on_device =
-                run.prefill.is_some() && foreign < local + run.chunk.batch as usize;
+                batch > VERIFY_TOKENS && foreign <= batch && foreign < local + batch;
         }
         if let (Some(cache), Some(hit_buffers)) = (&mut stage.expert_cache, &mut buffers.hits) {
             let host_input = if stream_visit.is_some() {
@@ -4256,17 +4260,6 @@ mod tests {
         let model = Model::load(path)?;
         let width = model.config.width;
         let input = vec![0.01f32; width];
-        let row_bytes = |tensor: &Tensor| {
-            let (kind, width, _) = tensor.shape();
-            let (block, size) = match kind {
-                Kind::Q8 => (32, 34),
-                Kind::Iq4Nl => (32, 18),
-                Kind::GgmlNv4 => (64, 36),
-                Kind::Mx8 => (32, 33),
-                _ => (1, 4),
-            };
-            width / block * size
-        };
         for misses in [1, 2, 4, 8] {
             let mut work = ExpertWork::default();
             let (mut visits, mut bytes) = (0usize, 0usize);
@@ -4275,8 +4268,9 @@ mod tests {
                 for layer in &model.layers {
                     let top = layer.experts_used;
                     let experts = layer.router.rows();
-                    let expert_bytes = 2 * layer.expert_width * row_bytes(&layer.gate_up)
-                        + width * row_bytes(&layer.down);
+                    // Each format's bytes per expert, from the tensors themselves.
+                    let expert_bytes =
+                        (layer.gate_up.range().len() + layer.down.range().len()) / experts;
                     for visit in 0..experts / misses {
                         let chosen = (0..top)
                             .map(|rank| ((visit * misses + rank + round) % experts) as u32)

@@ -141,6 +141,8 @@ constexpr uint columns_step = 64;
 extern "C" __global__ void matbatch_columns(const float *weights, const float *input,
                                             float *out, uint width, uint rows, uint batch) {
     __shared__ float x[columns_tile][columns_step];
+    // The host's COLUMNS_TILE must match: a smaller grid would leave tokens unwritten.
+    if (gridDim.y * columns_tile < batch) __trap();
     const uint row = blockIdx.x * blockDim.x + threadIdx.x;
     const uint token = blockIdx.y * columns_tile;
     float sums[columns_tile] = {};
@@ -179,6 +181,9 @@ extern "C" __global__ void matbatch_wide_tiles(const char *weights, const float 
                                                uint batch, float cap) {
     constexpr uint tile = 4;
     __shared__ float partial[wide_warps][wide_rows * tile];
+    // The host's WIDE_THREADS and WIDE_ROW_TILE must match: more warps would write past
+    // `partial`, a smaller grid would leave rows unwritten.
+    if (blockDim.x > wide_warps * warp || gridDim.x * wide_rows < rows) __trap();
     const uint row0 = blockIdx.x * wide_rows;
     const uint token = blockIdx.y * tile;
     float sums[wide_rows][tile] = {};
