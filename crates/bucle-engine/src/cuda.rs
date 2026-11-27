@@ -123,7 +123,7 @@ const _: () = assert!(KV_PAGE.is_multiple_of(ATTEND_SPLIT as usize));
 /// handles. `split_group` in the kernel holds one softmax warp per head.
 const ATTEND_GROUP: u32 = 4;
 const ATTEND_RELATIVE: u32 = 32;
-/// `tiled_queries` in the kernel: queries per prefill attention block.
+/// Queries per 128-thread prefill attention block (`warp_queries` times four warps).
 const TILED_QUERIES: u32 = 24;
 /// `tiled_relative` in the kernel: the relative-bias width the tiled kernel stages.
 const TILED_RELATIVE: u32 = 16;
@@ -1873,10 +1873,15 @@ impl Device {
             && group <= TILED_QUERIES
         {
             // A prefill chunk: tile queries so each key and value row is read once per
-            // block instead of once per (token, head).
-            let tokens = TILED_QUERIES / group;
+            // block instead of once per (token, head). Full-attention visits use twice
+            // the warps and rows per block: their tiles start at page boundaries, so
+            // every query sees the same tiles in the same order. A ring's tiles start
+            // at the block's lowest key, so sliding visits keep the 128-thread shape.
+            let scale = if sliding { 1 } else { 2 };
+            let tokens = scale * TILED_QUERIES / group;
             let mut grid = grid(kv_heads, batch.div_ceil(tokens), 0);
             grid.grid_dim.2 = pages;
+            grid.block_dim.0 = scale * THREADS;
             let sliding = u32::from(sliding);
             launch_kv!(
                 self,

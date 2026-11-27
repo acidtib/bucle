@@ -1789,9 +1789,11 @@ extern "C" __global__ void attend_split_q4(const float *q, const float *relative
                              window, position, split, first_block);
 }
 
-// Prefill attention, flash style: one 128-thread block per (KV head, `tokens`
-// consecutive tokens) takes those tokens' query heads of that KV head (GQA), up to
-// `tiled_queries` rows, and walks the keys in 32-key tiles held in shared memory. Each
+// Prefill attention, flash style: one block per (KV head, `tokens` consecutive tokens)
+// takes those tokens' query heads of that KV head (GQA), up to `warp_queries` rows per
+// warp, and walks the keys in 32-key tiles held in shared memory. Sliding visits use
+// 128 threads; full-attention visits use 256 (48 rows), which halves the key and value
+// traffic per row at long context. Each
 // warp owns `warp_queries` query rows and gives each lane one key of the tile, so one
 // swizzled load of a key serves six queries and the queries are shared-memory
 // broadcasts. The previous kernel took 12 rows (4 tokens) per block, reloaded the whole
@@ -1800,12 +1802,12 @@ extern "C" __global__ void attend_split_q4(const float *q, const float *relative
 // a tile pair needs are staged in shared memory too.
 // Each query keeps its own online softmax for this page, with no sink. Tile boundaries
 // for a full slot start at the page boundary, and for a ring at the block's lowest key.
-// Requires width == blockDim.x == 128, rel_width == tiled_relative and
-// heads / kv_heads * tokens <= tiled_queries.
-constexpr uint tiled_queries = 24;
+// Requires width == 128, blockDim.x of 128 or 256, rel_width == tiled_relative and
+// heads / kv_heads * tokens <= blockDim.x / warp * warp_queries.
+constexpr uint warp_queries = 6;
+constexpr uint tiled_queries = 8 * warp_queries;
 constexpr uint tiled_keys = 32;
 constexpr uint tiled_relative = 16;
-constexpr uint warp_queries = tiled_queries / 4;
 // Distances one (query block, key tile) pair spans: tokens - 1 + tiled_keys.
 constexpr uint tiled_distances = tiled_queries + tiled_keys - 1;
 // One key per lane, and a 128-wide head is one float4 per lane. The host requires
