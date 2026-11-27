@@ -3746,9 +3746,12 @@ impl<'a> CudaState<'a> {
             // arrives; the host merge downloads GPU 0's rows while peers still work and
             // uploads one merged row per token. Merge here when the foreign rows are few:
             // on one card about 1% of prefill routes. When a peer holds most routes the
-            // late upload costs more (merging here anyway lost 2% on two cards). Both
-            // give the same bits.
-            hit_buffers.merge_on_device = foreign < local + run.chunk.batch as usize;
+            // late upload costs more (merging here anyway lost 2% on two cards). A
+            // verification pass has only a few rows to merge, and the extra uploads and
+            // launch cost more than the host merge (prompt lookup on one card lost 7%).
+            // Both give the same bits.
+            hit_buffers.merge_on_device =
+                run.prefill.is_some() && foreign < local + run.chunk.batch as usize;
         }
         if let (Some(cache), Some(hit_buffers)) = (&mut stage.expert_cache, &mut buffers.hits) {
             let host_input = if stream_visit.is_some() {
