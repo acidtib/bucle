@@ -12,7 +12,7 @@ use bucle_tokens::{ChatTemplate, Tokenizer};
 use clap::Args;
 use cudarc::driver::{CudaContext, sys::CUdevice_attribute};
 
-use crate::session::Session;
+use crate::{hub, session::Session};
 
 /// K/V cache storage format selected by `--kv-format`.
 #[derive(Clone, Copy, Debug, clap::ValueEnum)]
@@ -38,13 +38,15 @@ impl From<KvFormatArg> for KvFormat {
 
 #[derive(Args)]
 pub(crate) struct ModelArgs {
-    model: PathBuf,
+    /// A GGUF path, or a Hugging Face model (owner/repo, owner/repo:QUANT or
+    /// owner/repo/file.gguf) downloaded into the cache first.
+    model: String,
     /// Optional native expert sidecar.
     #[arg(long)]
     experts: Option<PathBuf>,
-    /// Optional DSpark drafter for greedy generation.
+    /// Optional DSpark drafter for greedy generation: a GGUF path or a Hugging Face file.
     #[arg(long)]
-    pub(crate) draft: Option<PathBuf>,
+    pub(crate) draft: Option<String>,
     /// Total context capacity in tokens, including generated tokens. By default, sized
     /// from available VRAM across the visible GPUs.
     #[arg(long)]
@@ -76,19 +78,21 @@ pub(crate) fn with_session(
     args: &ModelArgs,
     run: impl FnOnce(&mut Session<'_>, &[usize]) -> Result<()>,
 ) -> Result<()> {
-    let mut model = Model::load(&args.model)?;
+    let model_path = hub::local_or_pull(&args.model)?;
+    let draft = args.draft.as_deref().map(hub::local_or_pull).transpose()?;
+    let mut model = Model::load(&model_path)?;
     if let Some(experts) = &args.experts {
         model.attach_experts(experts)?;
     }
-    if let Some(draft) = &args.draft {
+    if let Some(draft) = &draft {
         ensure!(draft.is_file(), "missing DSpark GGUF: {}", draft.display());
     }
-    let tokenizer = Tokenizer::load(&args.model)?;
+    let tokenizer = Tokenizer::load(&model_path)?;
     let template = ChatTemplate::new(tokenizer.chat_template())?;
     let format = args.kv_format.into();
     let plan = plan_memory(
         &model,
-        args.draft.is_some(),
+        draft.is_some(),
         args.context,
         args.expert_cache_mib,
         format,
@@ -108,14 +112,14 @@ pub(crate) fn with_session(
         args.prefill_activations,
     )?;
     state.set_tail_skip(args.tail_skip)?;
-    if let Some(draft) = &args.draft {
+    if let Some(draft) = &draft {
         state
             .attach_drafter(draft)
             .context("load DSpark drafter; reduce the first GPU cache if VRAM is low")?;
     }
     print_expert_pool(&state, &model, args.attn_format, args.prefill_activations)?;
     run(
-        &mut Session::new(state, tokenizer, template, context, args.draft.is_some()),
+        &mut Session::new(state, tokenizer, template, context, draft.is_some()),
         &budgets,
     )
 }

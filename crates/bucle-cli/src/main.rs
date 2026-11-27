@@ -58,6 +58,10 @@ enum Command {
         #[arg(long)]
         profile: bool,
     },
+    /// Download a Hugging Face model into Bucle's cache and print its path. MODEL is
+    /// owner/repo (the UD-Q4_K_XL file), owner/repo:QUANT or owner/repo/file.gguf. Set
+    /// HF_TOKEN for gated repositories and BUCLE_CACHE to move the cache.
+    Pull { model: String },
     /// Convert the native checkpoint's NVFP4/MXFP8 experts into a sidecar for --experts.
     ConvertExperts {
         model: PathBuf,
@@ -289,6 +293,10 @@ fn main() -> Result<()> {
         | Command::Bench { input, .. } => input,
         #[cfg(feature = "cuda")]
         Command::Serve(args) => return bucle_cli::serve(args),
+        Command::Pull { model } => {
+            println!("{}", bucle_cli::hub::pull(model)?.display());
+            return Ok(());
+        }
         Command::ConvertExperts {
             model,
             checkpoint,

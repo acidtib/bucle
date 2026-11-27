@@ -19,11 +19,11 @@ The CPU computes the rest straight from RAM.
 
 ## Supported files
 
-- Unsloth's UD-Q4_K_XL GGUF (17.6 GB), from `unsloth/Inkling-2-Mini-GGUF` under
-  `Mainline_Support/`. This is the one to use.
-- ggml-org's IQ4_NL GGUF (17.6 GB), from `ggml-org/Inkling-2-Mini-GGUF`. It runs at the same
+- Unsloth's UD-Q4_K_XL GGUF (17.6 GB): `unsloth/Inkling-2-Mini-GGUF`. This is the one to use.
+  The root `Inkling-2-Mini-UD-Q4_K_XL.gguf` is the same file as the one under `Mainline_Support/`.
+- ggml-org's IQ4_NL GGUF (17.6 GB): `ggml-org/Inkling-2-Mini-GGUF:IQ4_NL`. It runs at the same
   speed as UD-Q4_K_XL.
-- ggml-org's Q8_0 GGUF (27.8 GB).
+- ggml-org's Q8_0 GGUF (27.8 GB): `ggml-org/Inkling-2-Mini-GGUF:Q8_0`.
 
 ## Speed
 
@@ -49,8 +49,19 @@ newer), and target Pascal (GTX 10-series) and newer GPUs.
 
 ```sh
 tar xzf bucle-v0.1.2-x86_64-linux-avx2.tar.gz
-./bucle-v0.1.2-x86_64-linux-avx2/bucle serve Inkling-2-Mini-UD-Q4_K_XL.gguf
+./bucle-v0.1.2-x86_64-linux-avx2/bucle serve unsloth/Inkling-2-Mini-GGUF
 ```
+
+`serve` takes a GGUF path or a Hugging Face model, and downloads the model on first use:
+`owner/repo` (the UD-Q4_K_XL file), `owner/repo:QUANT` (the root GGUF ending in that
+quantization) or `owner/repo/path/file.gguf`. `--draft` takes the same forms.
+`bucle pull MODEL` only downloads and prints the path.
+
+Models go into the standard Hugging Face cache (`~/.cache/huggingface/hub`; `HF_HUB_CACHE` or
+`HF_HOME` move it), the one the `hf` CLI and llama.cpp's `-hf` use, so a model either of them
+already fetched is not downloaded again. A download resumes where it stopped and is checked
+against Hugging Face's SHA-256. With no connection, a cached model still starts. For a gated or
+private repository, set `HF_TOKEN` or run `hf auth login`; `HF_ENDPOINT` points at a mirror.
 
 A pushed `v*` tag builds and publishes a release (`.github/workflows/release.yml`).
 
