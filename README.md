@@ -48,8 +48,8 @@ x86-64 CPU. Both need Linux with glibc 2.31 or newer and an NVIDIA driver for CU
 newer), and target Pascal (GTX 10-series) and newer GPUs.
 
 ```sh
-tar xzf bucle-v0.1.1-x86_64-linux-avx2.tar.gz
-./bucle-v0.1.1-x86_64-linux-avx2/bucle serve Inkling-2-Mini-UD-Q4_K_XL.gguf
+tar xzf bucle-v0.1.2-x86_64-linux-avx2.tar.gz
+./bucle-v0.1.2-x86_64-linux-avx2/bucle serve Inkling-2-Mini-UD-Q4_K_XL.gguf
 ```
 
 A pushed `v*` tag builds and publishes a release (`.github/workflows/release.yml`).
@@ -96,8 +96,8 @@ For opencode, add this to `opencode.json`:
 cost more per token as they grow. `limit.output` caps each reply, reasoning included; a low cap
 can cut a tool call short.
 
-opencode's system prompt is about 8,500 tokens. The first turn takes about 47 s on one
-GTX 1080 and 31 s on two. Later turns reuse the cache and take a few seconds.
+opencode's system prompt is about 8,500 tokens. Bucle processes it in about 28 s on one
+GTX 1080 and 21 s on two. Later turns reuse the cache and take a few seconds.
 
 ## Options
 
