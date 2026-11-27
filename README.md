@@ -48,8 +48,8 @@ x86-64 CPU. Both need Linux with glibc 2.31 or newer and an NVIDIA driver for CU
 newer), and target Pascal (GTX 10-series) and newer GPUs.
 
 ```sh
-tar xzf bucle-v0.1.0-x86_64-linux-avx2.tar.gz
-./bucle-v0.1.0-x86_64-linux-avx2/bucle serve Inkling-2-Mini-UD-Q4_K_XL.gguf
+tar xzf bucle-v0.1.1-x86_64-linux-avx2.tar.gz
+./bucle-v0.1.1-x86_64-linux-avx2/bucle serve Inkling-2-Mini-UD-Q4_K_XL.gguf
 ```
 
 A pushed `v*` tag builds and publishes a release (`.github/workflows/release.yml`).
