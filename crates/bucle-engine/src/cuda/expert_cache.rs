@@ -20,7 +20,7 @@ use super::{
     ExpertInput, PREFILL_CHUNK, PREFILL_CHUNK_MAX, Vector,
     decode_hits::{DecodeHits, SlotTable},
     device::{Device, THREADS, grid, launch},
-    experts::{ExpertWork, Group},
+    experts::{ExpertWork, GpuRows, Group},
     host_memory::{GIB, HostMemory, plan_mirror},
     kv_pages::Placement,
     pool::Pool,
@@ -2201,7 +2201,7 @@ impl ExpertCache {
     }
 
     /// One peer's hit outputs for this visit, once downloaded, if it had hits.
-    pub fn peer_output(&self, ordinal: usize) -> Result<Option<&[f32]>> {
+    pub fn peer_output(&self, ordinal: usize) -> Result<Option<GpuRows<'_>>> {
         match self.peers.iter().find(|peer| peer.ordinal == ordinal) {
             Some(peer) if peer.hits => Ok(Some(peer.buffers.output()?)),
             _ => Ok(None),
@@ -2998,15 +2998,44 @@ fn launch_device_hits(
     // Download only this visit's rows: peer buffers are sized for the
     // largest prefill chunk, and copying all of them each decode visit cost about
     // 100 us over PCIe x8.
-    let rows = work
+    let rows_by_route = work
         .groups
         .iter()
         .map(|group| group.routes.len())
         .sum::<usize>()
         * width as usize;
+    buffers.packed = decode.is_none();
     if buffers.merge_on_device {
         buffers.downloaded = None;
+    } else if buffers.packed {
+        // Only this device's rows, in packed order: on two cards each device holds a
+        // share of the routes, and the full layout cost GPU 1 a 144 MiB download per
+        // 2,048-token visit on the merge's critical path.
+        let rows = packed as usize * width as usize;
+        let source = values.try_slice(..rows).context("GPU expert output size")?;
+        let destination = buffers
+            .output
+            .as_mut_slice()?
+            .get_mut(..rows)
+            .context("GPU expert output size")?;
+        device.stream.memcpy_dtoh(&source, destination)?;
+        buffers.downloaded = Some(device.stream.record_event(None)?);
+        let routes = rows_by_route / width as usize;
+        let ranks = buffers
+            .ranks
+            .as_slice()?
+            .get(..packed as usize)
+            .context("GPU expert ranks")?;
+        buffers.packed_rows.clear();
+        buffers.packed_rows.resize(routes, u32::MAX);
+        for (row, &rank) in ranks.iter().enumerate() {
+            *buffers
+                .packed_rows
+                .get_mut(rank as usize)
+                .context("GPU expert rank")? = row as u32;
+        }
     } else {
+        let rows = rows_by_route;
         let source = buffers
             .device_output
             .try_slice(..rows)
@@ -3055,6 +3084,9 @@ pub(super) struct HitBuffers {
     /// Set before a primary GPU's launch when `merge` will finish the visit, so the
     /// hit rows stay on the device.
     pub merge_on_device: bool,
+    /// `output` holds only this device's rows, at `packed_rows[route]`.
+    packed: bool,
+    packed_rows: Vec<u32>,
     sources: PinnedHostSlice<u32>,
     device_sources: CudaSlice<u32>,
     device_scales: Vector,
@@ -3070,6 +3102,8 @@ impl HitBuffers {
             output: device.pinned(width * routes)?,
             downloaded: None,
             merge_on_device: false,
+            packed: false,
+            packed_rows: Vec::new(),
             sources: device.pinned(routes)?,
             device_sources: device.buffer(routes)?,
             device_scales: device.buffer(routes)?,
@@ -3084,7 +3118,7 @@ impl HitBuffers {
         device: &Device,
         work: &ExpertWork,
         scales: &[f32],
-        peer_outputs: &[Option<&[f32]>],
+        peer_outputs: &[Option<GpuRows<'_>>],
         (width, top): (usize, usize),
         out: &mut Vector,
     ) -> Result<()> {
@@ -3128,11 +3162,16 @@ impl HitBuffers {
 
     /// The hit outputs, once their download has finished. The pinned buffer's own
     /// event is not recorded while event tracking is off.
-    pub fn output(&self) -> Result<&[f32]> {
+    pub fn output(&self) -> Result<GpuRows<'_>> {
         if let Some(downloaded) = &self.downloaded {
             downloaded.synchronize()?;
         }
-        Ok(self.output.as_slice()?)
+        let values = self.output.as_slice()?;
+        Ok(if self.packed {
+            GpuRows::packed(values, &self.packed_rows)
+        } else {
+            GpuRows::by_route(values)
+        })
     }
 }
 

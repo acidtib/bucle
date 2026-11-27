@@ -39,6 +39,39 @@ pub(super) struct ExpertWork {
     cpu_output: Vec<f32>,
 }
 
+/// One device's expert output rows for a visit: indexed by route, or packed in the
+/// device's own order with `packed[route]` naming the row.
+#[derive(Clone, Copy)]
+pub(super) struct GpuRows<'a> {
+    values: &'a [f32],
+    packed: Option<&'a [u32]>,
+}
+
+impl<'a> GpuRows<'a> {
+    pub fn by_route(values: &'a [f32]) -> Self {
+        Self {
+            values,
+            packed: None,
+        }
+    }
+
+    pub fn packed(values: &'a [f32], rows: &'a [u32]) -> Self {
+        Self {
+            values,
+            packed: Some(rows),
+        }
+    }
+
+    fn row(self, route: usize, width: usize) -> Option<&'a [f32]> {
+        let index = match self.packed {
+            None => route,
+            Some(rows) => *rows.get(route)? as usize,
+        };
+        let start = index.checked_mul(width)?;
+        self.values.get(start..start.checked_add(width)?)
+    }
+}
+
 #[derive(Clone, Copy)]
 enum RouteOutput {
     Cpu(usize, usize),
@@ -302,7 +335,7 @@ impl ExpertWork {
         width: usize,
         top: usize,
         scales: &[f32],
-        gpu_outputs: &[Option<&[f32]>],
+        gpu_outputs: &[Option<GpuRows<'_>>],
         output: &mut [f32],
     ) -> Result<()> {
         // `output` has room for every route row, but only `top` routes per token
@@ -339,7 +372,7 @@ impl ExpertWork {
         top: usize,
         ranks: &[RouteOutput],
         scales: &[f32],
-        gpu_outputs: &[Option<&[f32]>],
+        gpu_outputs: &[Option<GpuRows<'_>>],
         dest: &mut [f32],
     ) -> Result<()> {
         let width = dest.len();
@@ -353,12 +386,11 @@ impl ExpertWork {
                     }
                 }
                 RouteOutput::Gpu(device) => {
-                    let start = (token * top + rank) * width;
                     let values = gpu_outputs
                         .get(device)
                         .copied()
                         .flatten()
-                        .and_then(|values| values.get(start..start + width))
+                        .and_then(|rows| rows.row(token * top + rank, width))
                         .context("GPU expert output")?;
                     for (dest, value) in dest.iter_mut().zip(values) {
                         *dest += value * scale;
@@ -408,7 +440,7 @@ impl ExpertWork {
     pub(super) fn write_foreign_rows(
         &self,
         width: usize,
-        peer_outputs: &[Option<&[f32]>],
+        peer_outputs: &[Option<GpuRows<'_>>],
         sources: &mut [u32],
         rows: &mut [f32],
     ) -> Result<usize> {
@@ -438,12 +470,11 @@ impl ExpertWork {
                         }
                     }
                     RouteOutput::Gpu(device) => {
-                        let start = route * width;
                         let values = peer_outputs
                             .get(device)
                             .copied()
                             .flatten()
-                            .and_then(|values| values.get(start..start + width))
+                            .and_then(|rows| rows.row(route, width))
                             .context("peer expert output")?;
                         dest.copy_from_slice(values);
                     }
@@ -746,6 +777,7 @@ mod tests {
             Some(second_device.as_slice()),
         ];
         let expected = serial_reference(&work, width, top, &scales, &gpu_outputs, batch);
+        let gpu_outputs = gpu_outputs.map(|rows| rows.map(GpuRows::by_route));
         for tokens in [
             1,
             MERGE_PARALLEL_MIN_TOKENS - 1,
@@ -794,13 +826,25 @@ mod tests {
             .map(|i| ((i * 5) % 19) as f32 * -0.21 + 1.5)
             .collect();
         let scales = [0.375, -0.125, 1.333, 0.7, 0.21, -0.9];
-        let outputs = [Some(local.as_slice()), Some(peer.as_slice())];
+        let outputs = [
+            Some(GpuRows::by_route(&local)),
+            Some(GpuRows::by_route(&peer)),
+        ];
         let mut expected = vec![0.0; tokens * width];
         work.merge(width, top, &scales, &outputs, &mut expected)?;
+        // The peer's only route (2) downloaded packed gives the same merge.
+        let peer_packed = peer[2 * width..3 * width].to_vec();
+        let peer_rows = [u32::MAX, u32::MAX, 0, u32::MAX, u32::MAX, u32::MAX];
+        let packed_outputs = [
+            Some(GpuRows::by_route(&local)),
+            Some(GpuRows::packed(&peer_packed, &peer_rows)),
+        ];
+        let mut from_packed = vec![0.0; tokens * width];
+        work.merge(width, top, &scales, &packed_outputs, &mut from_packed)?;
 
         let mut sources = vec![0; top * tokens];
         let mut rows = vec![f32::NAN; top * tokens * width];
-        let packed = work.write_foreign_rows(width, &outputs, &mut sources, &mut rows)?;
+        let packed = work.write_foreign_rows(width, &packed_outputs, &mut sources, &mut rows)?;
         assert_eq!(packed, 3);
         assert_eq!(sources, [MERGE_LOCAL, 0, 1, MERGE_SKIPPED, 2, MERGE_LOCAL]);
         // `chunk_merge`, column by column.
@@ -819,6 +863,7 @@ mod tests {
         }
         let bits = |values: &[f32]| values.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
         assert_eq!(bits(&actual), bits(&expected));
+        assert_eq!(bits(&from_packed), bits(&expected));
         Ok(())
     }
 
@@ -846,7 +891,13 @@ mod tests {
         assert!(rows[width..2 * width].iter().all(|value| value.is_nan()));
         let scales = [0.375, -0.125, 1.333, 0.7];
         let mut expected = vec![0.0; width];
-        work.merge(width, top, &scales, &[Some(&gpu)], &mut expected)?;
+        work.merge(
+            width,
+            top,
+            &scales,
+            &[Some(GpuRows::by_route(&gpu))],
+            &mut expected,
+        )?;
         let mut actual = vec![0.0f32; width];
         for (rank, (row, scale)) in rows.chunks_exact(width).zip(scales).enumerate() {
             let row = if rank == 1 {
