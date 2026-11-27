@@ -3721,6 +3721,12 @@ impl<'a> CudaState<'a> {
                 buffers.download_cpu_rows(device, handoff.mlp.as_ref(), &indices, config.width)?;
             handoff.events.hit_begin = timing.event(device)?;
         }
+        if let Some(hit_buffers) = &mut buffers.hits {
+            let (local, foreign) = work.primary_split();
+            // A merge on GPU 0 uploads the CPU and peer rows. The host merge downloads
+            // GPU 0's rows and uploads one merged row per token. Both give the same bits.
+            hit_buffers.merge_on_device = foreign < local + run.chunk.batch as usize;
+        }
         if let (Some(cache), Some(hit_buffers)) = (&mut stage.expert_cache, &mut buffers.hits) {
             let host_input = if stream_visit.is_some() {
                 None
@@ -3834,6 +3840,16 @@ impl<'a> CudaState<'a> {
         let mut handoff = run.handoff.take().context("visit without dense phase")?;
         let buffers = &mut run.buffers;
         let hit_wait = Instant::now();
+        let device_merge = buffers
+            .hits
+            .as_ref()
+            .is_some_and(|hits| hits.merge_on_device);
+        // Lent out of `buffers` so the host-merge borrow below never overlaps it.
+        let mut device_hits = if device_merge {
+            buffers.hits.take()
+        } else {
+            None
+        };
         let gpu_output = buffers
             .hits
             .as_ref()
@@ -3868,10 +3884,23 @@ impl<'a> CudaState<'a> {
             .as_slice()?
             .get(..routes)
             .context("expert weight buffer")?;
-        let destination = buffers.output.as_mut_slice()?;
-        stage
-            .expert_work
-            .merge(config.width, top, scales, &gpu_outputs, destination)?;
+        if let Some(hits) = &mut device_hits {
+            handoff.events.upload_begin = timing.event(device)?;
+            hits.merge(
+                device,
+                &stage.expert_work,
+                scales,
+                &gpu_outputs,
+                (config.width, top),
+                &mut buffers.device_output,
+            )?;
+            handoff.events.upload_end = timing.event(device)?;
+        } else {
+            let destination = buffers.output.as_mut_slice()?;
+            stage
+                .expert_work
+                .merge(config.width, top, scales, &gpu_outputs, destination)?;
+        }
         let merge_end = Instant::now();
         if timing.enabled {
             timing.expert_phases.merge_workers +=
@@ -3889,6 +3918,9 @@ impl<'a> CudaState<'a> {
                 }
             }
             timing.expert += merge_end.duration_since(handoff.expert_begin).as_secs_f64();
+        }
+        if device_hits.is_some() {
+            buffers.hits = device_hits;
         }
         // All peer downloads have completed, so their input copies have too.
         // The handoff still owns the primary input.
@@ -3908,11 +3940,13 @@ impl<'a> CudaState<'a> {
             }
         }
 
-        handoff.events.upload_begin = timing.event(device)?;
-        device
-            .stream
-            .memcpy_htod(&buffers.output, &mut buffers.device_output)?;
-        handoff.events.upload_end = timing.event(device)?;
+        if !device_merge {
+            handoff.events.upload_begin = timing.event(device)?;
+            device
+                .stream
+                .memcpy_htod(&buffers.output, &mut buffers.device_output)?;
+            handoff.events.upload_end = timing.event(device)?;
+        }
         self.visit_finish(run, visit_index, handoff.events)
     }
 

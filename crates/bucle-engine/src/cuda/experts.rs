@@ -11,6 +11,9 @@ const ROW_BLOCK: usize = 32;
 /// Decode and other tiny visits merge serially: rayon's dispatch costs more than
 /// the merge when the visit holds only a row or two.
 const MERGE_PARALLEL_MIN_TOKENS: usize = 4;
+/// `chunk_merge` route sources besides a packed row index (`kernels/inference.cu`).
+pub(super) const MERGE_LOCAL: u32 = 0xffff_fffe;
+pub(super) const MERGE_SKIPPED: u32 = u32::MAX;
 
 pub(super) struct ExpertWeights<'a> {
     pub gate_up: ExpertRows<'a>,
@@ -385,6 +388,72 @@ impl ExpertWork {
         Ok(values.iter().skip(lane).step_by(lanes))
     }
 
+    /// Routes whose rows are on the primary GPU, and the CPU and peer routes, skips
+    /// excluded. Counts the plan, so it is ready before `compute` assigns ranks.
+    pub fn primary_split(&self) -> (usize, usize) {
+        self.groups
+            .iter()
+            .filter(|group| !group.skipped)
+            .fold((0, 0), |(local, foreign), group| {
+                if group.cache_slot.is_some() && group.cache_device == 0 {
+                    (local + group.routes.len(), foreign)
+                } else {
+                    (local, foreign + group.routes.len())
+                }
+            })
+    }
+
+    /// For a merge on the primary GPU (`chunk_merge`): each route's source, and the CPU
+    /// and peer rows packed in route order. Returns the number of packed rows.
+    pub(super) fn write_foreign_rows(
+        &self,
+        width: usize,
+        peer_outputs: &[Option<&[f32]>],
+        sources: &mut [u32],
+        rows: &mut [f32],
+    ) -> Result<usize> {
+        ensure!(sources.len() == self.ranks.len(), "merge source shape");
+        let mut foreign = Vec::new();
+        for (route, (source, &rank)) in sources.iter_mut().zip(&self.ranks).enumerate() {
+            *source = match rank {
+                RouteOutput::Gpu(0) => MERGE_LOCAL,
+                RouteOutput::Skipped => MERGE_SKIPPED,
+                RouteOutput::Cpu(..) | RouteOutput::Gpu(_) => {
+                    foreign.push((route, rank));
+                    (foreign.len() - 1) as u32
+                }
+            };
+        }
+        let rows = rows
+            .get_mut(..foreign.len() * width)
+            .context("foreign expert rows")?;
+        rows.par_chunks_mut(width)
+            .zip(&foreign)
+            .try_for_each(|(dest, &(route, rank))| {
+                match rank {
+                    RouteOutput::Cpu(group, lane) => {
+                        for (dest, value) in dest.iter_mut().zip(self.cpu_row(width, group, lane)?)
+                        {
+                            *dest = *value;
+                        }
+                    }
+                    RouteOutput::Gpu(device) => {
+                        let start = route * width;
+                        let values = peer_outputs
+                            .get(device)
+                            .copied()
+                            .flatten()
+                            .and_then(|values| values.get(start..start + width))
+                            .context("peer expert output")?;
+                        dest.copy_from_slice(values);
+                    }
+                    RouteOutput::Skipped => {}
+                }
+                Ok::<_, anyhow::Error>(())
+            })?;
+        Ok(foreign.len())
+    }
+
     /// Writes unscaled CPU rows at their original route ranks for device merge.
     pub(super) fn write_cpu_rows(&self, width: usize, output: &mut [f32]) -> Result<()> {
         ensure!(
@@ -697,6 +766,59 @@ mod tests {
             assert_eq!(actual.to_bits(), expected.to_bits());
         }
         assert!(padded[batch * width..].iter().all(|value| value.is_nan()));
+        Ok(())
+    }
+
+    #[test]
+    fn device_merge_sources_match_merge_bits() -> Result<()> {
+        let (width, lanes, top, tokens): (usize, usize, usize, usize) = (37, 2, 3, 2);
+        let work = ExpertWork {
+            ranks: vec![
+                RouteOutput::Gpu(0),
+                RouteOutput::Cpu(1, 1),
+                RouteOutput::Gpu(1),
+                RouteOutput::Skipped,
+                RouteOutput::Cpu(0, 0),
+                RouteOutput::Gpu(0),
+            ],
+            lanes,
+            cpu_output: (0..2 * width.next_multiple_of(ROW_BLOCK) * lanes)
+                .map(|i| (i as f32 - 117.0) / 17.0)
+                .collect(),
+            ..Default::default()
+        };
+        let local: Vec<f32> = (0..top * tokens * width)
+            .map(|i| (i % 13) as f32 * 0.37 - 2.0)
+            .collect();
+        let peer: Vec<f32> = (0..top * tokens * width)
+            .map(|i| ((i * 5) % 19) as f32 * -0.21 + 1.5)
+            .collect();
+        let scales = [0.375, -0.125, 1.333, 0.7, 0.21, -0.9];
+        let outputs = [Some(local.as_slice()), Some(peer.as_slice())];
+        let mut expected = vec![0.0; tokens * width];
+        work.merge(width, top, &scales, &outputs, &mut expected)?;
+
+        let mut sources = vec![0; top * tokens];
+        let mut rows = vec![f32::NAN; top * tokens * width];
+        let packed = work.write_foreign_rows(width, &outputs, &mut sources, &mut rows)?;
+        assert_eq!(packed, 3);
+        assert_eq!(sources, [MERGE_LOCAL, 0, 1, MERGE_SKIPPED, 2, MERGE_LOCAL]);
+        // `chunk_merge`, column by column.
+        let mut actual = vec![0.0f32; tokens * width];
+        for (token, dest) in actual.chunks_exact_mut(width).enumerate() {
+            for (col, dest) in dest.iter_mut().enumerate() {
+                for route in token * top..(token + 1) * top {
+                    let value = match sources[route] {
+                        MERGE_SKIPPED => continue,
+                        MERGE_LOCAL => local[route * width + col],
+                        row => rows[row as usize * width + col],
+                    };
+                    *dest += value * scales[route];
+                }
+            }
+        }
+        let bits = |values: &[f32]| values.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        assert_eq!(bits(&actual), bits(&expected));
         Ok(())
     }
 

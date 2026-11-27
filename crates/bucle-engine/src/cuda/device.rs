@@ -155,6 +155,7 @@ kernels!(
     decode_plan,
     decode_merge,
     decode_signal,
+    chunk_merge,
 );
 
 impl Device {

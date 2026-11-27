@@ -3004,18 +3004,22 @@ fn launch_device_hits(
         .map(|group| group.routes.len())
         .sum::<usize>()
         * width as usize;
-    let source = buffers
-        .device_output
-        .try_slice(..rows)
-        .context("GPU expert output size")?;
-    let destination = buffers
-        .output
-        .as_mut_slice()?
-        .get_mut(..rows)
-        .context("GPU expert output size")?;
-    device.stream.memcpy_dtoh(&source, destination)?;
-    // Spins instead of sleeping for the reason in `CudaState::visit_dense`.
-    buffers.downloaded = Some(device.stream.record_event(None)?);
+    if buffers.merge_on_device {
+        buffers.downloaded = None;
+    } else {
+        let source = buffers
+            .device_output
+            .try_slice(..rows)
+            .context("GPU expert output size")?;
+        let destination = buffers
+            .output
+            .as_mut_slice()?
+            .get_mut(..rows)
+            .context("GPU expert output size")?;
+        device.stream.memcpy_dtoh(&source, destination)?;
+        // Spins instead of sleeping for the reason in `CudaState::visit_dense`.
+        buffers.downloaded = Some(device.stream.record_event(None)?);
+    }
     if let Some((_, packet)) = decode {
         packet.upload_without_download = false;
     }
@@ -3048,6 +3052,12 @@ pub(super) struct HitBuffers {
     device_output: Vector,
     output: PinnedHostSlice<f32>,
     downloaded: Option<CudaEvent>,
+    /// Set before a primary GPU's launch when `merge` will finish the visit, so the
+    /// hit rows stay on the device.
+    pub merge_on_device: bool,
+    sources: PinnedHostSlice<u32>,
+    device_sources: CudaSlice<u32>,
+    device_scales: Vector,
 }
 
 impl HitBuffers {
@@ -3059,7 +3069,61 @@ impl HitBuffers {
             device_output: device.stream.alloc_zeros::<f32>(width * routes)?,
             output: device.pinned(width * routes)?,
             downloaded: None,
+            merge_on_device: false,
+            sources: device.pinned(routes)?,
+            device_sources: device.buffer(routes)?,
+            device_scales: device.buffer(routes)?,
         })
+    }
+
+    /// Merges a chunk visit on this primary GPU into `out`, uploading only the CPU and
+    /// peer rows (packed in `output`, which the hits no longer download into). Matches
+    /// `ExpertWork::merge` bit for bit.
+    pub fn merge(
+        &mut self,
+        device: &Device,
+        work: &ExpertWork,
+        scales: &[f32],
+        peer_outputs: &[Option<&[f32]>],
+        (width, top): (usize, usize),
+        out: &mut Vector,
+    ) -> Result<()> {
+        let routes = scales.len();
+        let sources = self
+            .sources
+            .as_mut_slice()?
+            .get_mut(..routes)
+            .context("merge source buffer")?;
+        let rows = self.output.as_mut_slice()?;
+        let packed = work.write_foreign_rows(width, peer_outputs, sources, rows)?;
+        device
+            .stream
+            .memcpy_htod(&*sources, &mut self.device_sources)?;
+        device.stream.memcpy_htod(scales, &mut self.device_scales)?;
+        let foreign = if packed == 0 {
+            None
+        } else {
+            let mut foreign = device.buffer(packed * width)?;
+            let rows = rows.get(..packed * width).context("foreign expert rows")?;
+            device.stream.memcpy_htod(rows, &mut foreign)?;
+            Some(foreign)
+        };
+        let foreign = foreign.as_ref().unwrap_or(&self.device_output);
+        let tokens = (routes / top) as u32;
+        let (width, top) = (width as u32, top as u32);
+        launch!(
+            device,
+            chunk_merge,
+            grid(width.div_ceil(THREADS), tokens, 0),
+            &self.device_sources,
+            &self.device_scales,
+            &self.device_output,
+            foreign,
+            out,
+            &width,
+            &top
+        );
+        Ok(())
     }
 
     /// The hit outputs, once their download has finished. The pinned buffer's own
@@ -3914,6 +3978,18 @@ mod tests {
             .sum::<f32>()
             .sqrt();
         assert!(error / norm < 1e-4, "relative L2 {}", error / norm);
+        // The same visit merged on the GPU, from the rows still in `device_output`.
+        let mut merged = device.buffer(batch * width)?;
+        hits.merge(
+            &device,
+            &work,
+            &scales,
+            &[None, None],
+            (width, top),
+            &mut merged,
+        )?;
+        let bits = |values: &[f32]| values.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        assert_eq!(bits(&device.stream.clone_dtoh(&merged)?), bits(&actual));
         Ok(())
     }
 }

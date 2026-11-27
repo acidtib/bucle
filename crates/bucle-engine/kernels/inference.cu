@@ -954,6 +954,32 @@ extern "C" __global__ void decode_merge(
     out[col] = sum;
 }
 
+// A chunk visit's expert merge on its primary GPU. `sources[route]` is merge_local (the
+// route's row is in `local`, indexed by route), merge_skipped, or a row of `foreign` (CPU
+// and peer routes, uploaded compactly). Same rank order and two roundings as
+// ExpertWork::merge_token, so it matches the host merge bit for bit.
+constexpr uint merge_local = 0xfffffffeu;
+constexpr uint merge_skipped = 0xffffffffu;
+
+extern "C" __global__ void chunk_merge(
+    const uint *sources, const float *scales, const float *local, const float *foreign,
+    float *out, uint width, uint top
+) {
+    const uint col = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint token = blockIdx.y;
+    if (col >= width) return;
+    float sum = 0.0f;
+    for (uint r = 0; r < top; ++r) {
+        const size_t route = size_t(token) * top + r;
+        const uint source = sources[route];
+        if (source == merge_skipped) continue;
+        const float value = source == merge_local ? local[route * width + col] :
+            foreign[size_t(source) * width + col];
+        sum = __fadd_rn(sum, __fmul_rn(value, scales[route]));
+    }
+    out[size_t(token) * width + col] = sum;
+}
+
 // All cached experts of a visit in one launch, blockIdx.z selecting the expert. Each
 // expert runs the same projection body as a single-matrix launch (with its rows as
 // `stored`), so outputs are bit-identical; only the launch count changes.
