@@ -2469,9 +2469,6 @@ impl<'a> CudaState<'a> {
         }
         grown.with_context(|| format!("grow CUDA K/V to {capacity} tokens"))?;
         self.context = context;
-        eprintln!(
-            "K/V grown to {capacity} tokens, new page devices: {new_devices:?}, {returned} expert slots returned"
-        );
         Ok(())
     }
 
