@@ -12,7 +12,10 @@ use bucle_tokens::{ChatTemplate, Tokenizer};
 use clap::Args;
 use cudarc::driver::{CudaContext, sys::CUdevice_attribute};
 
-use crate::{hub, session::Session};
+use crate::{
+    hub::{self, Role},
+    session::Session,
+};
 
 /// K/V cache storage format selected by `--kv-format`.
 #[derive(Clone, Copy, Debug, clap::ValueEnum)]
@@ -44,7 +47,8 @@ pub(crate) struct ModelArgs {
     /// Optional native expert sidecar.
     #[arg(long)]
     experts: Option<PathBuf>,
-    /// Optional DSpark drafter for greedy generation: a GGUF path or a Hugging Face file.
+    /// Optional DSpark drafter for greedy generation: a GGUF path, or a Hugging Face
+    /// repository (its dspark Q8_0 file), repository:QUANT or file.
     #[arg(long)]
     pub(crate) draft: Option<String>,
     /// Total context capacity in tokens, including generated tokens. By default, sized
@@ -78,8 +82,12 @@ pub(crate) fn with_session(
     args: &ModelArgs,
     run: impl FnOnce(&mut Session<'_>, &[usize]) -> Result<()>,
 ) -> Result<()> {
-    let model_path = hub::local_or_pull(&args.model)?;
-    let draft = args.draft.as_deref().map(hub::local_or_pull).transpose()?;
+    let model_path = hub::local_or_pull(&args.model, Role::Model)?;
+    let draft = args
+        .draft
+        .as_deref()
+        .map(|draft| hub::local_or_pull(draft, Role::Drafter))
+        .transpose()?;
     let mut model = Model::load(&model_path)?;
     if let Some(experts) = &args.experts {
         model.attach_experts(experts)?;

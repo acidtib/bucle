@@ -4,24 +4,60 @@
 //! llama.cpp's `-hf` use, so a model fetched by any of them is reused here and the reverse:
 //! `models--{owner}--{name}/blobs/{etag}` holds the content (an LFS file's etag is its
 //! SHA-256), `snapshots/{commit}/{path}` links to it, and `refs/main` names the commit.
-//! Downloads resume after an interruption and are checked against the published SHA-256.
+//! Downloads take the same `.locks/` file lock as `huggingface_hub`, resume after an
+//! interruption, and are checked against the published SHA-256.
 
 use std::{
     env,
-    fs::{self, File, OpenOptions},
-    io::{BufWriter, Read, Seek, SeekFrom, Write},
+    fs::{self, File, OpenOptions, TryLockError},
+    io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
+    thread,
     time::{Duration, Instant},
 };
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 const HUB: &str = "https://huggingface.co";
 const REVISION: &str = "main";
-/// The quantization Bucle is tested on, picked when a reference names no file.
-const DEFAULT_QUANT: &str = "UD-Q4_K_XL";
+/// Reconnections per download after a stall or a dropped connection.
+const RETRIES: u32 = 5;
+/// No byte for this long fails the read, so a dead connection is retried instead of hanging.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// What a reference is fetched for, which decides the files it may pick.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Role {
+    Model,
+    /// A DSpark drafter for `--draft`.
+    Drafter,
+}
+
+impl Role {
+    /// The quantization picked when a reference names none: the one Bucle is tested on.
+    fn default_quant(self) -> &'static str {
+        match self {
+            Self::Model => "UD-Q4_K_XL",
+            Self::Drafter => "Q8_0",
+        }
+    }
+
+    /// Root GGUFs this role may pick by quantization.
+    fn holds(self, path: &str) -> bool {
+        let name = path.to_ascii_lowercase();
+        let drafter = name.starts_with("dspark");
+        !path.contains('/')
+            && name.ends_with(".gguf")
+            && match self {
+                Self::Model => {
+                    !drafter && !name.starts_with("mmproj") && !name.starts_with("imatrix")
+                }
+                Self::Drafter => drafter,
+            }
+    }
+}
 
 /// Which file of a repository a reference names.
 #[derive(Debug, PartialEq, Eq)]
@@ -38,6 +74,7 @@ enum Selector {
 struct ModelRef {
     repo: String,
     selector: Selector,
+    role: Role,
 }
 
 /// One file of a repository revision.
@@ -58,23 +95,31 @@ struct Revision {
 }
 
 /// A local path when it exists, otherwise a Hugging Face reference fetched into the cache.
-pub fn local_or_pull(model: &str) -> Result<PathBuf> {
+pub fn local_or_pull(model: &str, role: Role) -> Result<PathBuf> {
     let path = Path::new(model);
     if path.exists() {
         return Ok(path.to_path_buf());
     }
-    let Some(reference) = ModelRef::parse(model) else {
-        bail!(
-            "no such file: {model} (a Hugging Face model is owner/repo, owner/repo:QUANT \
-             or owner/repo/file.gguf)"
-        );
+    let missing = || {
+        anyhow!(
+            "no such file: {model} (a Hugging Face model is owner/repo, owner/repo:QUANT or \
+             owner/repo/file.gguf)"
+        )
     };
+    let reference = ModelRef::parse(model, role).ok_or_else(missing)?;
+    // `dir/sub/file.gguf` under a local directory is a mistyped path, not a repository.
+    let local_dir = path
+        .parent()
+        .is_some_and(|dir| !dir.as_os_str().is_empty() && dir.is_dir());
+    if matches!(reference.selector, Selector::File(_)) && local_dir {
+        return Err(missing());
+    }
     pull_ref(&reference)
 }
 
 /// Downloads a Hugging Face reference into the cache (if needed) and returns its path.
-pub fn pull(model: &str) -> Result<PathBuf> {
-    let reference = ModelRef::parse(model).with_context(|| {
+pub fn pull(model: &str, role: Role) -> Result<PathBuf> {
+    let reference = ModelRef::parse(model, role).with_context(|| {
         format!("{model} is not owner/repo, owner/repo:QUANT or owner/repo/file.gguf")
     })?;
     pull_ref(&reference)
@@ -94,26 +139,37 @@ fn pull_ref(reference: &ModelRef) -> Result<PathBuf> {
                 );
                 return Ok(cached);
             }
-            return Err(error);
+            return Err(error.context(format!(
+                "could not reach Hugging Face for {}, and the cache holds no matching file",
+                reference.repo
+            )));
         }
     };
-    let remote = reference.select(&revision.files)?;
-    let blob = cache.blob(&remote.etag);
-    let complete = fs::metadata(&blob).is_ok_and(|metadata| metadata.len() == remote.size);
-    if !complete {
-        let url = format!(
-            "{}/{}/resolve/{}/{}",
-            client.endpoint, reference.repo, revision.commit, remote.path
-        );
-        download(&client, &url, remote, &blob)?;
+    let remote = reference.select(&revision.files, true)?;
+    let snapshot = cache.snapshot(&revision.commit).join(&remote.path);
+    // A snapshot file (a link, or a copy where symlinks are unavailable) already holds it.
+    if !file_has_size(&snapshot, remote.size) {
+        let _lock = cache.lock(&remote.etag)?;
+        let blob = cache.blob(&remote.etag);
+        if !file_has_size(&blob, remote.size) {
+            let url = format!(
+                "{}/{}/resolve/{}/{}",
+                client.endpoint, reference.repo, revision.commit, remote.path
+            );
+            download(&client, &url, remote, &blob)?;
+        }
+        cache.link(&revision.commit, remote)?;
     }
-    let path = cache.link(&revision.commit, &remote.path, &remote.etag)?;
     cache.write_ref(&revision.commit)?;
-    Ok(path)
+    Ok(snapshot)
+}
+
+fn file_has_size(path: &Path, size: u64) -> bool {
+    fs::metadata(path).is_ok_and(|metadata| metadata.is_file() && metadata.len() == size)
 }
 
 impl ModelRef {
-    fn parse(text: &str) -> Option<Self> {
+    fn parse(text: &str, role: Role) -> Option<Self> {
         let valid = |part: &str| {
             !part.is_empty()
                 && !part.starts_with('.')
@@ -138,61 +194,69 @@ impl ModelRef {
             (None, false) if base.ends_with(".gguf") => Selector::File(rest.join("/")),
             _ => return None,
         };
-        Some(Self { repo, selector })
+        Some(Self {
+            repo,
+            selector,
+            role,
+        })
     }
 
-    fn quant(&self) -> &str {
-        match &self.selector {
-            Selector::Quant(quant) => quant,
-            _ => DEFAULT_QUANT,
-        }
-    }
-
-    /// Picks this reference's file from a revision's paths.
-    fn select<'a, F: AsRef<str>>(&self, files: &'a [F]) -> Result<&'a F> {
-        if let Selector::File(path) = &self.selector {
-            return files
+    /// Picks this reference's file from a revision's paths. With `lone_default`, a
+    /// reference without a quantization also takes a repository's only candidate; the
+    /// offline lookup passes false, since a cache holds only the files fetched so far.
+    fn select<'a, F: AsRef<str>>(&self, files: &'a [F], lone_default: bool) -> Result<&'a F> {
+        let file = match &self.selector {
+            Selector::File(path) => files
                 .iter()
                 .find(|file| file.as_ref() == path)
-                .with_context(|| format!("{} has no file {path}", self.repo));
-        }
-        let models: Vec<&F> = files
-            .iter()
-            .filter(|file| is_model(file.as_ref()))
-            .collect();
-        let quant = self.quant();
-        let matches: Vec<&F> = models
-            .iter()
-            .copied()
-            .filter(|file| has_quant(file.as_ref(), quant))
-            .collect();
-        let pick = match (matches.as_slice(), &self.selector, models.as_slice()) {
-            ([file], _, _) => Some(*file),
-            // Without a quantization, a repository with a single model file is unambiguous.
-            ([], Selector::Default, [file]) => Some(*file),
-            _ => None,
-        };
-        if let Some(file) = pick {
-            ensure!(
-                !is_split(file.as_ref()),
-                "{} is a split GGUF, which Bucle does not load",
-                file.as_ref()
-            );
-            return Ok(file);
-        }
-        let names: Vec<&str> = models.iter().map(|file| file.as_ref()).collect();
-        bail!(
-            "{} has {} GGUF files matching {quant}; name one as {}:QUANT or {}/FILE. Files: {}",
-            self.repo,
-            matches.len(),
-            self.repo,
-            self.repo,
-            if names.is_empty() {
-                "none".to_string()
-            } else {
-                names.join(", ")
+                .with_context(|| format!("{} has no file {path}", self.repo))?,
+            selector => {
+                let candidates: Vec<&F> = files
+                    .iter()
+                    .filter(|file| self.role.holds(file.as_ref()))
+                    .collect();
+                let quant = match selector {
+                    Selector::Quant(quant) => quant.as_str(),
+                    _ => self.role.default_quant(),
+                };
+                let matches: Vec<&F> = candidates
+                    .iter()
+                    .copied()
+                    .filter(|file| has_quant(file.as_ref(), quant))
+                    .collect();
+                match (matches.as_slice(), selector, candidates.as_slice()) {
+                    ([file], _, _) => *file,
+                    ([], Selector::Default, [file]) if lone_default => *file,
+                    _ => {
+                        let names: Vec<&str> =
+                            candidates.iter().map(|file| file.as_ref()).collect();
+                        bail!(
+                            "{} has {} {} GGUF files matching {quant}; name one as {}:QUANT \
+                             or {}/FILE. Files: {}",
+                            self.repo,
+                            matches.len(),
+                            match self.role {
+                                Role::Model => "model",
+                                Role::Drafter => "DSpark",
+                            },
+                            self.repo,
+                            self.repo,
+                            if names.is_empty() {
+                                "none".to_string()
+                            } else {
+                                names.join(", ")
+                            }
+                        )
+                    }
+                }
             }
-        )
+        };
+        ensure!(
+            !is_split(file.as_ref()),
+            "{} is part of a split GGUF, which Bucle does not load",
+            file.as_ref()
+        );
+        Ok(file)
     }
 }
 
@@ -200,15 +264,6 @@ impl AsRef<str> for RemoteFile {
     fn as_ref(&self) -> &str {
         &self.path
     }
-}
-
-/// Model GGUFs at the repository root, leaving out vision projectors and the DSpark drafter.
-fn is_model(path: &str) -> bool {
-    let name = path.to_ascii_lowercase();
-    !path.contains('/')
-        && name.ends_with(".gguf")
-        && !name.starts_with("mmproj")
-        && !name.starts_with("dspark")
 }
 
 fn has_quant(path: &str, quant: &str) -> bool {
@@ -234,8 +289,18 @@ fn is_hash(text: &str, len: usize) -> bool {
     text.len() == len && text.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+/// A repository path that stays inside a snapshot directory on every platform.
+fn is_safe_path(path: &str) -> bool {
+    !path.contains('\\')
+        && !path.contains(':')
+        && path
+            .split('/')
+            .all(|part| !part.is_empty() && part != "." && part != "..")
+}
+
 /// `GET /api/models/{repo}/revision/main?blobs=true`: the commit and every file with its size
-/// and, for LFS files, SHA-256.
+/// and, for LFS files, SHA-256. The listing comes from the network (or an `HF_ENDPOINT`
+/// mirror), so names and hashes are validated here, before any becomes a cache path.
 fn parse_revision(text: &str) -> Result<Revision> {
     let revision: Value =
         serde_json::from_str(text).context("Hugging Face revision is not JSON")?;
@@ -255,6 +320,10 @@ fn parse_revision(text: &str) -> Result<Revision> {
             .get("rfilename")
             .and_then(Value::as_str)
             .context("file entry without a name")?;
+        ensure!(
+            is_safe_path(path),
+            "unsafe file name in the listing: {path}"
+        );
         let size = sibling
             .get("size")
             .and_then(Value::as_u64)
@@ -320,15 +389,18 @@ fn token() -> Option<String> {
         .filter(|token| !token.is_empty())
 }
 
-/// One repository's folder in the hub cache.
+/// One repository's folder in the hub cache, and its lock folder.
 struct RepoCache {
     dir: PathBuf,
+    locks: PathBuf,
 }
 
 impl RepoCache {
     fn new(cache: &Path, repo: &str) -> Self {
+        let name = format!("models--{}", repo.replace('/', "--"));
         Self {
-            dir: cache.join(format!("models--{}", repo.replace('/', "--"))),
+            dir: cache.join(&name),
+            locks: cache.join(".locks").join(name),
         }
     }
 
@@ -347,17 +419,38 @@ impl RepoCache {
         Ok(())
     }
 
-    /// Points `snapshots/{commit}/{path}` at the blob with a relative link, as the hub
-    /// cache does, and returns it.
-    fn link(&self, commit: &str, path: &str, etag: &str) -> Result<PathBuf> {
-        let link = self.snapshot(commit).join(path);
+    /// Holds `huggingface_hub`'s lock for one blob, so concurrent downloads of it (by Bucle
+    /// or the `hf` CLI) wait for each other instead of writing one `.incomplete` file.
+    fn lock(&self, etag: &str) -> Result<File> {
+        fs::create_dir_all(&self.locks)?;
+        let path = self.locks.join(format!("{etag}.lock"));
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)
+            .with_context(|| format!("could not open {}", path.display()))?;
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => {
+                eprintln!("waiting for another download of this file to finish");
+                file.lock()?;
+            }
+            Err(TryLockError::Error(error)) => return Err(error.into()),
+        }
+        Ok(file)
+    }
+
+    /// Points `snapshots/{commit}/{path}` at the blob with a relative link, as the hub cache
+    /// does, and returns it.
+    fn link(&self, commit: &str, remote: &RemoteFile) -> Result<PathBuf> {
+        let link = self.snapshot(commit).join(&remote.path);
         let parent = link.parent().context("snapshot path without a directory")?;
         fs::create_dir_all(parent)?;
-        let depth = path.matches('/').count() + 2;
-        let target = PathBuf::from("../".repeat(depth)).join("blobs").join(etag);
-        if fs::read_link(&link).is_ok_and(|current| current == target) {
-            return Ok(link);
-        }
+        let depth = remote.path.matches('/').count() + 2;
+        let target = PathBuf::from("../".repeat(depth))
+            .join("blobs")
+            .join(&remote.etag);
         if fs::symlink_metadata(&link).is_ok() {
             fs::remove_file(&link)?;
         }
@@ -380,7 +473,7 @@ impl RepoCache {
                 Err(_) => return Ok(None),
             },
         };
-        let Ok(name) = reference.select(&names) else {
+        let Ok(name) = reference.select(&names, false) else {
             return Ok(None);
         };
         let path = snapshot.join(name);
@@ -396,7 +489,8 @@ fn symlink(target: &Path, link: &Path) -> std::io::Result<()> {
 
 #[cfg(not(unix))]
 fn symlink(target: &Path, link: &Path) -> std::io::Result<()> {
-    // Without symlinks the hub cache stores a copy in the snapshot, as huggingface_hub does.
+    // Without symlinks the hub cache keeps a copy in the snapshot, as huggingface_hub does.
+    // `pull_ref` finds the copy by size, so it is made once.
     let blob = link
         .parent()
         .map_or_else(|| target.to_path_buf(), |parent| parent.join(target));
@@ -409,17 +503,34 @@ fn incomplete_path(blob: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
-/// Downloads `url` into `blob` through `{blob}.incomplete`, resuming a partial file.
+/// Why one request of a download ended early.
+enum Stopped {
+    /// The connection: retried from the last byte written.
+    Network(anyhow::Error),
+    /// The disk or the data: not worth retrying.
+    Fatal(anyhow::Error),
+}
+
+/// Downloads `url` into `blob` through `{blob}.incomplete`, resuming a partial file and
+/// reconnecting after a stall or a dropped connection. The caller holds the blob's lock.
 fn download(client: &Client, url: &str, remote: &RemoteFile, blob: &Path) -> Result<()> {
     let dir = blob.parent().context("blob path without a directory")?;
     fs::create_dir_all(dir).with_context(|| format!("could not create {}", dir.display()))?;
     let part = incomplete_path(blob);
-    let mut hasher = Sha256::new();
-    let mut have = match fs::metadata(&part) {
-        Ok(metadata) if metadata.len() <= remote.size => metadata.len(),
-        _ => 0,
-    };
     let name = remote.path.rsplit('/').next().unwrap_or(&remote.path);
+    let mut file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&part)
+        .with_context(|| format!("could not open {}", part.display()))?;
+    let mut have = file.metadata()?.len();
+    if have > remote.size {
+        file.set_len(0)?;
+        have = 0;
+    }
+    let mut hasher = Sha256::new();
     if have > 0 {
         // Resume: the bytes already on disk count toward the checksum.
         eprintln!(
@@ -428,50 +539,33 @@ fn download(client: &Client, url: &str, remote: &RemoteFile, blob: &Path) -> Res
         );
         hash_prefix(&part, have, &mut hasher)?;
     }
-    let mut file = OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(have == 0)
-        .open(&part)
-        .with_context(|| format!("could not open {}", part.display()))?;
-    if have < remote.size {
-        let (resumed, mut body) = client.get_from(url, have)?;
-        if !resumed && have > 0 {
-            // The server sent the whole file; start over.
-            file.set_len(0)?;
-            hasher = Sha256::new();
-            have = 0;
-        }
-        file.seek(SeekFrom::Start(have))?;
-        let mut file = BufWriter::with_capacity(1 << 20, &mut file);
-        let mut progress = Progress::new(name, have, remote.size);
-        let mut buffer = vec![0u8; 1 << 20];
-        loop {
-            let read = body
-                .read(&mut buffer)
-                .context("download interrupted; run again to resume")?;
-            if read == 0 {
-                break;
+    let mut progress = Progress::new(name, have, remote.size);
+    let mut failures = 0;
+    while have < remote.size {
+        let stopped = match receive(client, url, remote, &mut file, &mut hasher, &mut have) {
+            Ok(()) if have < remote.size => Stopped::Network(anyhow!("connection closed early")),
+            Ok(()) => break,
+            Err(stopped) => stopped,
+        };
+        match stopped {
+            Stopped::Network(error) if failures < RETRIES => {
+                failures += 1;
+                eprintln!("\n{name}: {error:#}; reconnecting ({failures} of {RETRIES})");
+                thread::sleep(Duration::from_secs(1 << failures));
             }
-            let chunk = buffer.get(..read).context("read past the buffer")?;
-            file.write_all(chunk)?;
-            hasher.update(chunk);
-            have += read as u64;
-            ensure!(
-                have <= remote.size,
-                "{name} is larger than Hugging Face lists"
-            );
-            progress.update(have);
+            Stopped::Network(error) | Stopped::Fatal(error) => {
+                progress.finish();
+                return Err(error.context(format!(
+                    "{name}: download stopped at {:.1} of {:.1} GB; run again to resume",
+                    have as f64 / 1e9,
+                    remote.size as f64 / 1e9
+                )));
+            }
         }
-        file.flush()?;
-        progress.finish();
+        progress.update(have);
     }
+    progress.finish();
     drop(file);
-    ensure!(
-        have == remote.size,
-        "{name}: got {have} of {} bytes; run again to resume",
-        remote.size
-    );
     if let Some(expected) = &remote.sha256 {
         let actual = hex(&hasher.finalize());
         if &actual != expected {
@@ -483,6 +577,52 @@ fn download(client: &Client, url: &str, remote: &RemoteFile, blob: &Path) -> Res
         .with_context(|| format!("could not move the download to {}", blob.display()))?;
     eprintln!("{name}: downloaded");
     Ok(())
+}
+
+/// One request: appends the body from byte `have` to `file`. `have` and `hasher` always
+/// match what is on disk, so a retry continues where this one stopped.
+fn receive(
+    client: &Client,
+    url: &str,
+    remote: &RemoteFile,
+    file: &mut File,
+    hasher: &mut Sha256,
+    have: &mut u64,
+) -> Result<(), Stopped> {
+    let name = remote.path.as_str();
+    let (resumed, mut body) = client.get_from(url, *have).map_err(Stopped::Network)?;
+    if !resumed && *have > 0 {
+        // The server sent the whole file; start over.
+        file.set_len(0)
+            .map_err(|error| Stopped::Fatal(error.into()))?;
+        *hasher = Sha256::new();
+        *have = 0;
+    }
+    file.seek(SeekFrom::Start(*have))
+        .map_err(|error| Stopped::Fatal(error.into()))?;
+    let mut progress = Progress::quiet(name, *have, remote.size);
+    let mut buffer = vec![0u8; 1 << 20];
+    loop {
+        let read = match body.read(&mut buffer) {
+            Ok(0) => return Ok(()),
+            Ok(read) => read,
+            Err(error) => return Err(Stopped::Network(error.into())),
+        };
+        let chunk = buffer
+            .get(..read)
+            .ok_or_else(|| Stopped::Fatal(anyhow!("read past the buffer")))?;
+        if *have + read as u64 > remote.size {
+            return Err(Stopped::Fatal(anyhow!(
+                "{name} is larger than Hugging Face lists"
+            )));
+        }
+        // Unbuffered, so the file never lags `have` when the connection drops.
+        file.write_all(chunk)
+            .map_err(|error| Stopped::Fatal(error.into()))?;
+        hasher.update(chunk);
+        *have += read as u64;
+        progress.update(*have);
+    }
 }
 
 fn hash_prefix(path: &Path, len: u64, hasher: &mut Sha256) -> Result<()> {
@@ -511,10 +651,14 @@ struct Progress<'a> {
 
 impl<'a> Progress<'a> {
     fn new(name: &'a str, have: u64, total: u64) -> Self {
-        let now = Instant::now();
-        if have > 0 {
+        if have > 0 && have < total {
             eprintln!("{name}: resuming at {:.1} GB", have as f64 / 1e9);
         }
+        Self::quiet(name, have, total)
+    }
+
+    fn quiet(name: &'a str, have: u64, total: u64) -> Self {
+        let now = Instant::now();
         Self {
             name,
             total,
@@ -530,10 +674,10 @@ impl<'a> Progress<'a> {
         }
         self.shown = Instant::now();
         let seconds = self.start.elapsed().as_secs_f64().max(1e-3);
-        let rate = (have - self.start_bytes) as f64 / seconds;
+        let rate = have.saturating_sub(self.start_bytes) as f64 / seconds;
+        let name = self.name.rsplit('/').next().unwrap_or(self.name);
         eprint!(
-            "\r{}: {:.1} / {:.1} GB ({:.0}%), {:.0} MB/s   ",
-            self.name,
+            "\r{name}: {:.1} / {:.1} GB ({:.0}%), {:.0} MB/s   ",
             have as f64 / 1e9,
             self.total as f64 / 1e9,
             100.0 * have as f64 / self.total.max(1) as f64,
@@ -542,7 +686,9 @@ impl<'a> Progress<'a> {
     }
 
     fn finish(&self) {
-        eprintln!();
+        if self.start_bytes < self.total {
+            eprintln!();
+        }
     }
 }
 
@@ -556,9 +702,12 @@ struct Client {
 impl Client {
     fn new() -> Self {
         // ureq never forwards Authorization across a redirect, so the token stays off the
-        // signed CDN URLs that downloads redirect to.
+        // signed CDN URLs that downloads redirect to. Only idle time is bounded: a slow
+        // link still finishes, a dead one fails within IDLE_TIMEOUT and is retried.
         let agent = ureq::Agent::config_builder()
             .timeout_connect(Some(Duration::from_secs(30)))
+            .timeout_recv_response(Some(IDLE_TIMEOUT))
+            .timeout_per_read(Some(IDLE_TIMEOUT))
             .user_agent(concat!("bucle/", env!("CARGO_PKG_VERSION")))
             .http_status_as_error(false)
             .build()
@@ -628,7 +777,11 @@ mod tests {
     use super::*;
 
     fn reference(text: &str) -> ModelRef {
-        ModelRef::parse(text).unwrap()
+        ModelRef::parse(text, Role::Model).unwrap()
+    }
+
+    fn drafter(text: &str) -> ModelRef {
+        ModelRef::parse(text, Role::Drafter).unwrap()
     }
 
     fn scratch(name: &str) -> PathBuf {
@@ -638,13 +791,25 @@ mod tests {
         dir
     }
 
+    const UNSLOTH: [&str; 8] = [
+        "Inkling-2-Mini-UD-Q4_K_XL.gguf",
+        "Inkling-2-Mini-UD-Q4_K_M.gguf",
+        "dspark-Inkling-2-Mini-Q8_0.gguf",
+        "dspark-Inkling-2-Mini-Q8_0_Old.gguf",
+        "mmproj-F16.gguf",
+        "imatrix.gguf",
+        "Mainline_Support/Inkling-2-Mini-UD-Q4_K_XL.gguf",
+        "README.md",
+    ];
+
     #[test]
     fn parses_repo_quant_and_file_references() {
         assert_eq!(
             reference("unsloth/Inkling-2-Mini-GGUF"),
             ModelRef {
                 repo: "unsloth/Inkling-2-Mini-GGUF".into(),
-                selector: Selector::Default
+                selector: Selector::Default,
+                role: Role::Model,
             }
         );
         assert_eq!(
@@ -665,25 +830,17 @@ mod tests {
             "owner//x.gguf",
             "owner/repo/../x.gguf",
         ] {
-            assert_eq!(ModelRef::parse(local), None, "{local}");
+            assert_eq!(ModelRef::parse(local, Role::Model), None, "{local}");
         }
     }
 
     #[test]
     fn selects_the_quant_and_skips_projectors_and_drafters() -> Result<()> {
-        let files = [
-            "Inkling-2-Mini-UD-Q4_K_XL.gguf",
-            "Inkling-2-Mini-UD-Q4_K_M.gguf",
-            "dspark-Inkling-2-Mini-Q8_0.gguf",
-            "mmproj-F16.gguf",
-            "Mainline_Support/Inkling-2-Mini-UD-Q4_K_XL.gguf",
-            "README.md",
-        ];
-        let pick = |text: &str| reference(text).select(&files).copied();
+        let pick = |text: &str| reference(text).select(&UNSLOTH, true).copied();
         assert_eq!(pick("u/r:ud-q4_k_xl")?, "Inkling-2-Mini-UD-Q4_K_XL.gguf");
         assert_eq!(pick("u/r")?, "Inkling-2-Mini-UD-Q4_K_XL.gguf");
         assert_eq!(pick("u/r:Q4_K_M")?, "Inkling-2-Mini-UD-Q4_K_M.gguf");
-        // Q8_0 only matches the drafter, which is never a model pick.
+        // Q8_0 only matches drafters, which are never a model pick.
         assert!(pick("u/r:Q8_0").is_err());
         assert!(pick("u/r:K_XL").is_err());
         assert_eq!(
@@ -694,14 +851,29 @@ mod tests {
     }
 
     #[test]
-    fn a_lone_model_file_is_the_default_and_splits_are_refused() -> Result<()> {
-        assert_eq!(
-            *reference("u/r").select(&["Other-Q5_K_M.gguf"])?,
-            "Other-Q5_K_M.gguf"
-        );
+    fn drafter_references_pick_only_dspark_files() -> Result<()> {
+        let pick = |text: &str| drafter(text).select(&UNSLOTH, true).copied();
+        assert_eq!(pick("u/r")?, "dspark-Inkling-2-Mini-Q8_0.gguf");
+        assert_eq!(pick("u/r:Q8_0_Old")?, "dspark-Inkling-2-Mini-Q8_0_Old.gguf");
+        assert!(pick("u/r:UD-Q4_K_XL").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_lone_model_is_the_default_only_online_and_splits_are_refused() -> Result<()> {
+        let lone = ["Other-Q5_K_M.gguf"];
+        assert_eq!(*reference("u/r").select(&lone, true)?, "Other-Q5_K_M.gguf");
+        // Offline, the cache may hold just one of the repository's files.
+        assert!(reference("u/r").select(&lone, false).is_err());
         let split = ["Big-Q4_K_M-00001-of-00002.gguf"];
         assert!(is_split(split[0]));
-        assert!(reference("u/r").select(&split).is_err());
+        assert!(reference("u/r").select(&split, true).is_err());
+        assert!(reference("u/r:Q4_K_M").select(&split, true).is_err());
+        assert!(
+            reference("u/r/Big-Q4_K_M-00001-of-00002.gguf")
+                .select(&split, true)
+                .is_err()
+        );
         assert!(!is_split("Inkling-2-Mini-UD-Q4_K_XL.gguf"));
         Ok(())
     }
@@ -732,6 +904,26 @@ mod tests {
     }
 
     #[test]
+    fn refuses_file_names_that_leave_the_snapshot() {
+        for name in [
+            "../evil-UD-Q4_K_XL.gguf",
+            "a/../../evil.gguf",
+            "..\\..\\evil-UD-Q4_K_XL.gguf",
+            "/etc/evil.gguf",
+            "C:evil.gguf",
+            "a//b.gguf",
+            "./a.gguf",
+        ] {
+            let listing = format!(
+                r#"{{"sha":"8078d149286eec7193795413b9e0643da6d11fa1","siblings":[
+                {{"rfilename":{},"blobId":"9756459c569a4eba5725034f97b0ad1663a072ad","size":1}}]}}"#,
+                serde_json::to_string(name).unwrap()
+            );
+            assert!(parse_revision(&listing).is_err(), "{name}");
+        }
+    }
+
+    #[test]
     fn links_snapshots_to_blobs_like_the_hub_cache() -> Result<()> {
         let root = scratch("layout");
         let cache = RepoCache::new(&root, "unsloth/Inkling-2-Mini-GGUF");
@@ -739,10 +931,16 @@ mod tests {
         let blob = cache.blob("abc123");
         fs::create_dir_all(blob.parent().unwrap())?;
         fs::write(&blob, b"gguf")?;
+        let file = |path: &str| RemoteFile {
+            path: path.into(),
+            size: 4,
+            etag: "abc123".into(),
+            sha256: None,
+        };
         // Nothing is cached until refs/main names a commit.
         assert_eq!(cache.cached(&reference("u/r:Q4_K_M"))?, None);
-        let model = cache.link(commit, "m-Q4_K_M.gguf", "abc123")?;
-        let nested = cache.link(commit, "dspark/d-Q8_0.gguf", "abc123")?;
+        let model = cache.link(commit, &file("m-Q4_K_M.gguf"))?;
+        let nested = cache.link(commit, &file("dspark/d-Q8_0.gguf"))?;
         cache.write_ref(commit)?;
         let repo = root.join("models--unsloth--Inkling-2-Mini-GGUF");
         assert_eq!(
@@ -757,49 +955,79 @@ mod tests {
         assert_eq!(fs::read(&model)?, b"gguf");
         assert_eq!(fs::read(&nested)?, b"gguf");
         assert_eq!(fs::read_to_string(repo.join("refs/main"))?, commit);
-        // Linking again is a no-op; the offline lookup finds both references.
-        assert_eq!(cache.link(commit, "m-Q4_K_M.gguf", "abc123")?, model);
+        assert!(file_has_size(&model, 4) && !file_has_size(&model, 5));
+        // Relinking replaces the link; the offline lookup finds both references.
+        assert_eq!(cache.link(commit, &file("m-Q4_K_M.gguf"))?, model);
         assert_eq!(cache.cached(&reference("u/r:Q4_K_M"))?, Some(model));
         assert_eq!(
             cache.cached(&reference("u/r/dspark/d-Q8_0.gguf"))?,
             Some(nested)
         );
         assert_eq!(cache.cached(&reference("u/r:Q8_0"))?, None);
+        // Offline, `u/r` means UD-Q4_K_XL, never the one model that happens to be cached.
+        assert_eq!(cache.cached(&reference("u/r"))?, None);
         fs::remove_dir_all(&root)?;
         Ok(())
     }
 
-    /// Answers one GET with `body`, honoring `Range: bytes=N-` unless `ranges` is off.
-    fn serve(body: Vec<u8>, ranges: bool) -> (String, std::thread::JoinHandle<()>) {
+    #[test]
+    fn a_second_lock_on_a_blob_waits_for_the_first() -> Result<()> {
+        let root = scratch("lock");
+        let cache = RepoCache::new(&root, "u/r");
+        let first = cache.lock("abc123")?;
+        let path = root.join(".locks/models--u--r/abc123.lock");
+        let second = File::open(&path)?;
+        assert!(matches!(second.try_lock(), Err(TryLockError::WouldBlock)));
+        drop(first);
+        assert!(second.try_lock().is_ok());
+        fs::remove_dir_all(&root)?;
+        Ok(())
+    }
+
+    /// Answers GETs with `body`, honoring `Range: bytes=N-` unless `ranges` is off. With
+    /// `cut`, the first answer stops after that many bytes, as a dropped connection does,
+    /// and a second request is served.
+    fn serve(
+        body: Vec<u8>,
+        ranges: bool,
+        cut: Option<usize>,
+    ) -> (String, std::thread::JoinHandle<()>) {
         use std::io::{BufRead, BufReader};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/file.gguf", listener.local_addr().unwrap());
         let handle = std::thread::spawn(move || {
-            let (stream, _) = listener.accept().unwrap();
-            let mut reader = BufReader::new(stream.try_clone().unwrap());
-            let mut start = None;
-            loop {
-                let mut line = String::new();
-                reader.read_line(&mut line).unwrap();
-                if line.trim().is_empty() {
-                    break;
+            for request in 0..if cut.is_some() { 2 } else { 1 } {
+                let (stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut start = None;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                    if let Some(range) = line.to_ascii_lowercase().strip_prefix("range: bytes=") {
+                        start = range.trim().trim_end_matches('-').parse::<usize>().ok();
+                    }
                 }
-                if let Some(range) = line.to_ascii_lowercase().strip_prefix("range: bytes=") {
-                    start = range.trim().trim_end_matches('-').parse::<usize>().ok();
-                }
+                let (status, bytes) = match start.filter(|_| ranges) {
+                    Some(start) => ("206 Partial Content", &body[start..]),
+                    None => ("200 OK", &body[..]),
+                };
+                let mut stream = stream;
+                write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    bytes.len()
+                )
+                .unwrap();
+                let sent = match cut {
+                    Some(cut) if request == 0 => &bytes[..cut],
+                    _ => bytes,
+                };
+                // The client may give up on a cut answer first; that is the point.
+                let _ = stream.write_all(sent);
             }
-            let (status, bytes) = match start.filter(|_| ranges) {
-                Some(start) => ("206 Partial Content", &body[start..]),
-                None => ("200 OK", &body[..]),
-            };
-            let mut stream = stream;
-            write!(
-                stream,
-                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                bytes.len()
-            )
-            .unwrap();
-            stream.write_all(bytes).unwrap();
         });
         (url, handle)
     }
@@ -815,18 +1043,19 @@ mod tests {
     }
 
     #[test]
-    fn downloads_resume_and_verify() -> Result<()> {
+    fn downloads_resume_reconnect_and_verify() -> Result<()> {
         let dir = scratch("download");
         let body: Vec<u8> = (0..3_000_000u32).map(|i| (i * 7 % 251) as u8).collect();
         let client = Client::new();
-        for (case, prefix, ranges) in [
-            ("fresh", 0, true),
-            ("resume", 1_234_567, true),
-            ("ignored", 1_234_567, false),
+        for (case, prefix, ranges, cut) in [
+            ("fresh", 0, true, None),
+            ("resume", 1_234_567, true, None),
+            ("ignored", 1_234_567, false, None),
+            ("dropped", 0, true, Some(2_000_000)),
         ] {
             let blob = dir.join(case);
             fs::write(incomplete_path(&blob), &body[..prefix])?;
-            let (url, server) = serve(body.clone(), ranges);
+            let (url, server) = serve(body.clone(), ranges, cut);
             download(&client, &url, &remote(&body), &blob)?;
             server.join().unwrap();
             assert_eq!(fs::read(&blob)?, body, "{case}");
@@ -836,7 +1065,7 @@ mod tests {
         let blob = dir.join("bad");
         let mut wrong = remote(&body);
         wrong.sha256 = Some("0".repeat(64));
-        let (url, server) = serve(body.clone(), true);
+        let (url, server) = serve(body.clone(), true, None);
         assert!(download(&client, &url, &wrong, &blob).is_err());
         server.join().unwrap();
         assert!(!blob.exists() && !incomplete_path(&blob).exists());

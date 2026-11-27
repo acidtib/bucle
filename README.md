@@ -54,8 +54,9 @@ tar xzf bucle-v0.1.2-x86_64-linux-avx2.tar.gz
 
 `serve` takes a GGUF path or a Hugging Face model, and downloads the model on first use:
 `owner/repo` (the UD-Q4_K_XL file), `owner/repo:QUANT` (the root GGUF ending in that
-quantization) or `owner/repo/path/file.gguf`. `--draft` takes the same forms.
-`bucle pull MODEL` only downloads and prints the path.
+quantization) or `owner/repo/path/file.gguf`. `--draft` takes the same forms and picks only
+DSpark files (`--draft unsloth/Inkling-2-Mini-GGUF` is its Q8_0 drafter). `bucle pull MODEL`
+(`bucle pull --draft MODEL` for a drafter) only downloads and prints the path.
 
 Models go into the standard Hugging Face cache (`~/.cache/huggingface/hub`; `HF_HUB_CACHE` or
 `HF_HOME` move it), the one the `hf` CLI and llama.cpp's `-hf` use, so a model either of them

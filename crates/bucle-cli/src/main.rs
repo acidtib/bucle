@@ -58,10 +58,16 @@ enum Command {
         #[arg(long)]
         profile: bool,
     },
-    /// Download a Hugging Face model into Bucle's cache and print its path. MODEL is
-    /// owner/repo (the UD-Q4_K_XL file), owner/repo:QUANT or owner/repo/file.gguf. Set
-    /// HF_TOKEN for gated repositories and BUCLE_CACHE to move the cache.
-    Pull { model: String },
+    /// Download a Hugging Face model into the Hugging Face cache and print its path. MODEL
+    /// is owner/repo (the UD-Q4_K_XL file), owner/repo:QUANT or owner/repo/file.gguf. Set
+    /// HF_TOKEN (or run `hf auth login`) for gated repositories; HF_HUB_CACHE or HF_HOME
+    /// move the cache.
+    Pull {
+        model: String,
+        /// Pick a DSpark drafter (dspark files, Q8_0 by default) instead of a model.
+        #[arg(long)]
+        draft: bool,
+    },
     /// Convert the native checkpoint's NVFP4/MXFP8 experts into a sidecar for --experts.
     ConvertExperts {
         model: PathBuf,
@@ -293,8 +299,13 @@ fn main() -> Result<()> {
         | Command::Bench { input, .. } => input,
         #[cfg(feature = "cuda")]
         Command::Serve(args) => return bucle_cli::serve(args),
-        Command::Pull { model } => {
-            println!("{}", bucle_cli::hub::pull(model)?.display());
+        Command::Pull { model, draft } => {
+            let role = if *draft {
+                bucle_cli::hub::Role::Drafter
+            } else {
+                bucle_cli::hub::Role::Model
+            };
+            println!("{}", bucle_cli::hub::pull(model, role)?.display());
             return Ok(());
         }
         Command::ConvertExperts {
