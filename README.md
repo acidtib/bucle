@@ -27,18 +27,26 @@ The CPU computes the rest straight from RAM.
 
 ## Speed
 
-UD-Q4_K_XL on an i7-9700K with 64 GB of RAM, opencode's first 4,096 prompt tokens, then
-128 decode steps, in tokens per second:
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/bench-v0.1.3-dark.png">
+  <img alt="Bucle against llama.cpp on one and two GTX 1080s: prompt processing 237 against 45.2 and 316 against 50.8 tokens/s, generation 21.9 against 10.4 and 29.0 against 6.0 tokens/s" src="docs/images/bench-v0.1.3.png">
+</picture>
 
-| GPUs | Prefill | Decode |
-|---:|---:|---:|
-| One GTX 1080 | 142 | 22.0 |
-| Two GTX 1080s | 199 | 31.8 |
+An i7-9700K with 64 GB of RAM, opencode's first 4,096 prompt tokens, then 128 greedy tokens,
+mean of three runs, in tokens per second:
 
-Current llama.cpp (November 2026) on ggml-org's IQ4_NL file, same workload, best placement
-found: 45 prefill and 10.5 decode on one GTX 1080. Bucle does 145 and 23.4 on that file.
-llama.cpp got no faster with the second card. Details are in `docs/milestone-5-report.md` and
-`docs/milestone-8-report.md`.
+| GGUF | GPUs | Bucle prefill | Bucle decode | llama.cpp prefill | llama.cpp decode |
+|---|---:|---:|---:|---:|---:|
+| UD-Q4_K_XL | One GTX 1080 | 341 | 20.8 | | |
+| UD-Q4_K_XL | Two GTX 1080s | 437 | 28.4 | | |
+| IQ4_NL | One GTX 1080 | 237 | 21.9 | 45.2 | 10.4 |
+| IQ4_NL | Two GTX 1080s | 316 | 29.0 | 50.8 | 6.0 |
+
+llama.cpp is 07ba74b built for sm_61, driven through `llama-server` with the same token IDs, F16
+K/V and flash attention, in each card count's fastest placement found (`--n-cpu-moe 20` on one
+card; on two, the experts of layers 0-4 on GPU 0 and of 6 and 18-23 on GPU 1). It gets slower with
+the second card. The chart comes from `tools/compare/bench_chart.py`; details are in
+`docs/milestone-5-report.md` and `docs/milestone-8-report.md`.
 
 ## Install
 
@@ -48,8 +56,8 @@ x86-64 CPU. Both need Linux with glibc 2.31 or newer and an NVIDIA driver for CU
 newer), and target Pascal (GTX 10-series) and newer GPUs.
 
 ```sh
-tar xzf bucle-v0.1.2-x86_64-linux-avx2.tar.gz
-./bucle-v0.1.2-x86_64-linux-avx2/bucle serve unsloth/Inkling-2-Mini-GGUF
+tar xzf bucle-v0.1.3-x86_64-linux-avx2.tar.gz
+./bucle-v0.1.3-x86_64-linux-avx2/bucle serve unsloth/Inkling-2-Mini-GGUF
 ```
 
 `serve` takes a GGUF path or a Hugging Face model, and downloads the model on first use:
