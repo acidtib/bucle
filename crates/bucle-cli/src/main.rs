@@ -8,6 +8,7 @@ use bucle_cli::DraftDepth;
 #[cfg(feature = "cuda")]
 use bucle_cli::ServeArgs;
 use bucle_engine::{Model, State};
+use bucle_tokens::Sampler;
 use clap::{Args, Parser, Subcommand};
 
 #[derive(Parser)]
@@ -235,22 +236,6 @@ inference!(
         }
     }
 );
-
-/// Greedy choice; ties go to the lowest token ID.
-fn argmax(logits: &[f32]) -> Result<usize> {
-    ensure!(
-        logits.iter().all(|value| value.is_finite()),
-        "non-finite logits"
-    );
-    Ok(logits
-        .iter()
-        .enumerate()
-        .max_by(|(left_id, left), (right_id, right)| {
-            left.total_cmp(right).then(right_id.cmp(left_id))
-        })
-        .context("empty logits")?
-        .0)
-}
 
 /// Prompt-lookup drafts: the tokens that followed the latest earlier occurrence of the
 /// context's last 3 (else 2, else 1) tokens, at most `count` of them.
@@ -502,7 +487,7 @@ fn run(command: &Command, input: &Input, state: &mut impl Inference) -> Result<(
             );
             if speculate > 0 && *steps > 0 {
                 let mut context = input.tokens.clone();
-                let mut next = argmax(&logits)?;
+                let mut next = Sampler::argmax(&logits)?;
                 let (mut passes, mut drafted, mut accepted_drafts) = (0, 0, 0);
                 let mut depth = DraftDepth::new(speculate);
                 while decoded_ids.len() < *steps {
@@ -523,14 +508,15 @@ fn run(command: &Command, input: &Input, state: &mut impl Inference) -> Result<(
                     let rows = state.verify(&ids)?;
                     let mut accepted = 1;
                     while accepted < ids.len()
-                        && argmax(rows.get(accepted - 1).context("verify rows")?)? == ids[accepted]
+                        && Sampler::argmax(rows.get(accepted - 1).context("verify rows")?)?
+                            == ids[accepted]
                     {
                         accepted += 1;
                     }
                     state.commit(accepted)?;
                     decoded_ids.extend(&ids[..accepted]);
                     context.extend(&ids[..accepted]);
-                    next = argmax(rows.get(accepted - 1).context("verify rows")?)?;
+                    next = Sampler::argmax(rows.get(accepted - 1).context("verify rows")?)?;
                     passes += 1;
                     drafted += drafts.len();
                     accepted_drafts += accepted - 1;

@@ -410,10 +410,6 @@ impl Output<'_> {
             self.rejected
                 .push(String::from_utf8_lossy(bytes).into_owned());
         }
-        self.raw_text(bytes, emit)
-    }
-
-    fn raw_text(&mut self, bytes: &[u8], emit: &mut Emit<'_>) -> Result<()> {
         let text = self.answer.push(bytes);
         self.emit(Channel::Answer, &text, emit)
     }

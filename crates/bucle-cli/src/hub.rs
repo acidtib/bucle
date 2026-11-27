@@ -539,6 +539,77 @@ enum Stopped {
     Fatal(anyhow::Error),
 }
 
+impl Stopped {
+    fn fatal(error: impl Into<anyhow::Error>) -> Self {
+        Self::Fatal(error.into())
+    }
+}
+
+/// A `.incomplete` file with the SHA-256 and length of what it holds, kept in step so a
+/// retry continues where the last request stopped.
+struct Partial {
+    file: File,
+    hasher: Sha256,
+    len: u64,
+}
+
+impl Partial {
+    /// Opens `path`, hashing what an earlier run left in it (anything longer than `size`
+    /// is dropped).
+    fn open(path: &Path, size: u64, name: &str) -> Result<Self> {
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(path)
+            .with_context(|| format!("could not open {}", path.display()))?;
+        let mut partial = Self {
+            file,
+            hasher: Sha256::new(),
+            len: 0,
+        };
+        let len = partial.file.metadata()?.len();
+        if len > size {
+            partial.restart()?;
+        } else if len > 0 {
+            eprintln!(
+                "{name}: checking the {:.1} GB already downloaded",
+                len as f64 / 1e9
+            );
+            let mut prefix = (&partial.file).take(len);
+            let mut buffer = vec![0u8; 1 << 20];
+            loop {
+                let read = prefix.read(&mut buffer)?;
+                if read == 0 {
+                    break;
+                }
+                partial
+                    .hasher
+                    .update(buffer.get(..read).context("read past the buffer")?);
+            }
+            partial.len = len;
+        }
+        Ok(partial)
+    }
+
+    fn restart(&mut self) -> std::io::Result<()> {
+        self.file.set_len(0)?;
+        self.hasher = Sha256::new();
+        self.len = 0;
+        Ok(())
+    }
+
+    /// Unbuffered, so the file never lags `len` when the connection drops.
+    fn append(&mut self, chunk: &[u8]) -> std::io::Result<()> {
+        self.file.seek(SeekFrom::Start(self.len))?;
+        self.file.write_all(chunk)?;
+        self.hasher.update(chunk);
+        self.len += chunk.len() as u64;
+        Ok(())
+    }
+}
+
 /// Downloads `url` into `blob` through `{blob}.incomplete`, resuming a partial file and
 /// reconnecting after a stall or a dropped connection. The caller holds the blob's lock.
 fn download(client: &Client, url: &str, remote: &RemoteFile, blob: &Path) -> Result<()> {
@@ -546,38 +617,20 @@ fn download(client: &Client, url: &str, remote: &RemoteFile, blob: &Path) -> Res
     fs::create_dir_all(dir).with_context(|| format!("could not create {}", dir.display()))?;
     let part = incomplete_path(blob);
     let name = remote.path.rsplit('/').next().unwrap_or(&remote.path);
-    let mut file = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(&part)
-        .with_context(|| format!("could not open {}", part.display()))?;
-    let mut have = file.metadata()?.len();
-    if have > remote.size {
-        file.set_len(0)?;
-        have = 0;
-    }
-    let mut hasher = Sha256::new();
-    if have > 0 {
-        // Resume: the bytes already on disk count toward the checksum.
-        eprintln!(
-            "{name}: checking the {:.1} GB already downloaded",
-            have as f64 / 1e9
-        );
-        hash_prefix(&part, have, &mut hasher)?;
-    }
-    let mut progress = Progress::new(name, have, remote.size);
+    let mut partial = Partial::open(&part, remote.size, name)?;
+    let mut progress = Progress::new(name, partial.len, remote.size);
     let mut failures = 0;
-    while have < remote.size {
-        let before = have;
-        let result = receive(client, url, remote, &mut file, &mut hasher, &mut have);
-        if have > before {
+    while partial.len < remote.size {
+        let before = partial.len;
+        let result = receive(client, url, remote.size, &mut partial, &mut progress);
+        if partial.len > before {
             // RETRIES counts consecutive failures; a connection that made progress resets it.
             failures = 0;
         }
         let stopped = match result {
-            Ok(()) if have < remote.size => Stopped::Network(anyhow!("connection closed early")),
+            Ok(()) if partial.len < remote.size => {
+                Stopped::Network(anyhow!("connection closed early"))
+            }
             Ok(()) => break,
             Err(stopped) => stopped,
         };
@@ -591,14 +644,14 @@ fn download(client: &Client, url: &str, remote: &RemoteFile, blob: &Path) -> Res
                 progress.finish();
                 return Err(error.context(format!(
                     "{name}: download stopped at {:.1} of {:.1} GB; run again to resume",
-                    have as f64 / 1e9,
+                    partial.len as f64 / 1e9,
                     remote.size as f64 / 1e9
                 )));
             }
         }
-        progress.update(have);
     }
     progress.finish();
+    let Partial { file, hasher, .. } = partial;
     drop(file);
     if let Some(expected) = &remote.sha256 {
         let actual = hex(&hasher.finalize());
@@ -613,34 +666,24 @@ fn download(client: &Client, url: &str, remote: &RemoteFile, blob: &Path) -> Res
     Ok(())
 }
 
-/// One request: appends the body from byte `have` to `file`. `have` and `hasher` always
-/// match what is on disk, so a retry continues where this one stopped.
+/// One request: appends the body from byte `partial.len` on.
 fn receive(
     client: &Client,
     url: &str,
-    remote: &RemoteFile,
-    file: &mut File,
-    hasher: &mut Sha256,
-    have: &mut u64,
+    size: u64,
+    partial: &mut Partial,
+    progress: &mut Progress<'_>,
 ) -> Result<(), Stopped> {
-    let name = remote.path.as_str();
-    let (resumed, mut body) =
-        client
-            .get_from(url, *have)
-            .map_err(|error| match error.downcast_ref::<HttpStatus>() {
-                Some(status) if !status.retryable() => Stopped::Fatal(error),
-                _ => Stopped::Network(error),
-            })?;
-    if !resumed && *have > 0 {
+    let (resumed, mut body) = client
+        .get_from(url, partial.len)
+        .map_err(|error| match error.downcast_ref::<HttpStatus>() {
+            Some(status) if !status.retryable() => Stopped::Fatal(error),
+            _ => Stopped::Network(error),
+        })?;
+    if !resumed && partial.len > 0 {
         // The server sent the whole file; start over.
-        file.set_len(0)
-            .map_err(|error| Stopped::Fatal(error.into()))?;
-        *hasher = Sha256::new();
-        *have = 0;
+        partial.restart().map_err(Stopped::fatal)?;
     }
-    file.seek(SeekFrom::Start(*have))
-        .map_err(|error| Stopped::Fatal(error.into()))?;
-    let mut progress = Progress::quiet(name, *have, remote.size);
     let mut buffer = vec![0u8; 1 << 20];
     loop {
         let read = match body.read(&mut buffer) {
@@ -650,30 +693,15 @@ fn receive(
         };
         let chunk = buffer
             .get(..read)
-            .ok_or_else(|| Stopped::Fatal(anyhow!("read past the buffer")))?;
-        if *have + read as u64 > remote.size {
-            return Err(Stopped::Fatal(anyhow!(
-                "{name} is larger than Hugging Face lists"
+            .ok_or_else(|| Stopped::fatal(anyhow!("read past the buffer")))?;
+        if partial.len + read as u64 > size {
+            return Err(Stopped::fatal(anyhow!(
+                "{} is larger than Hugging Face lists",
+                progress.name
             )));
         }
-        // Unbuffered, so the file never lags `have` when the connection drops.
-        file.write_all(chunk)
-            .map_err(|error| Stopped::Fatal(error.into()))?;
-        hasher.update(chunk);
-        *have += read as u64;
-        progress.update(*have);
-    }
-}
-
-fn hash_prefix(path: &Path, len: u64, hasher: &mut Sha256) -> Result<()> {
-    let mut file = File::open(path)?.take(len);
-    let mut buffer = vec![0u8; 1 << 20];
-    loop {
-        let read = file.read(&mut buffer)?;
-        if read == 0 {
-            return Ok(());
-        }
-        hasher.update(buffer.get(..read).context("read past the buffer")?);
+        partial.append(chunk).map_err(Stopped::fatal)?;
+        progress.update(partial.len);
     }
 }
 
@@ -681,6 +709,7 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
+/// One `\r` status line on stderr, redrawn at most twice a second.
 struct Progress<'a> {
     name: &'a str,
     total: u64,
@@ -694,10 +723,6 @@ impl<'a> Progress<'a> {
         if have > 0 && have < total {
             eprintln!("{name}: resuming at {:.1} GB", have as f64 / 1e9);
         }
-        Self::quiet(name, have, total)
-    }
-
-    fn quiet(name: &'a str, have: u64, total: u64) -> Self {
         let now = Instant::now();
         Self {
             name,
@@ -715,9 +740,9 @@ impl<'a> Progress<'a> {
         self.shown = Instant::now();
         let seconds = self.start.elapsed().as_secs_f64().max(1e-3);
         let rate = have.saturating_sub(self.start_bytes) as f64 / seconds;
-        let name = self.name.rsplit('/').next().unwrap_or(self.name);
         eprint!(
-            "\r{name}: {:.1} / {:.1} GB ({:.0}%), {:.0} MB/s   ",
+            "\r{}: {:.1} / {:.1} GB ({:.0}%), {:.0} MB/s   ",
+            self.name,
             have as f64 / 1e9,
             self.total as f64 / 1e9,
             100.0 * have as f64 / self.total.max(1) as f64,
