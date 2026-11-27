@@ -1036,26 +1036,6 @@ struct Stage {
     pool: Pool,
 }
 
-/// Cumulative expert routes since the state was built, for the chat sidebar.
-#[derive(Clone, Default)]
-pub struct RouteCounts {
-    /// Routes computed on each CUDA ordinal's expert slots.
-    pub gpu: Vec<usize>,
-    /// Every expert route, including prefill and verified draft tokens.
-    pub total: usize,
-    /// Routes omitted by tail-skip.
-    pub skipped: usize,
-}
-
-impl RouteCounts {
-    /// Routes the CPU computed: the total minus GPU hits and skipped routes.
-    pub fn cpu(&self) -> usize {
-        self.total
-            .saturating_sub(self.gpu.iter().sum())
-            .saturating_sub(self.skipped)
-    }
-}
-
 pub struct CudaState<'a> {
     model: &'a Model,
     stage: Stage,
@@ -1074,9 +1054,6 @@ pub struct CudaState<'a> {
     forced_routes: Option<Routes>,
     tail_skip: Option<usize>,
     recorded_routes: Option<Vec<usize>>,
-    /// Cumulative expert routes and skipped routes since construction.
-    routes: usize,
-    skipped: usize,
     uncached_stats: CacheStats,
     timing: Timing,
     /// While verifying: the chunk's start position and its convolution inputs.
@@ -2402,8 +2379,6 @@ impl<'a> CudaState<'a> {
             forced_routes: None,
             tail_skip: None,
             recorded_routes: None,
-            routes: 0,
-            skipped: 0,
             uncached_stats: CacheStats::default(),
             timing,
             pending: None,
@@ -2655,30 +2630,6 @@ impl<'a> CudaState<'a> {
             .as_ref()
             .map(ExpertCache::pool)
             .unwrap_or_default()
-    }
-
-    /// Expert routes since this state was built. The GPU counts are empty without a cache.
-    pub fn route_counts(&self) -> RouteCounts {
-        let gpu = self
-            .stage
-            .expert_cache
-            .as_ref()
-            .map(|cache| cache.stats.device_hits.clone())
-            .unwrap_or_default();
-        RouteCounts {
-            gpu,
-            total: self.routes,
-            skipped: self.skipped,
-        }
-    }
-
-    /// Experts the routers can choose over all physical layers.
-    pub fn routed_experts(&self) -> usize {
-        self.model
-            .layers
-            .iter()
-            .map(|layer| layer.router.rows())
-            .sum()
     }
 
     /// Feeds the first `rows` rows of the last chunk's taps to the drafter.
@@ -3130,7 +3081,6 @@ impl<'a> CudaState<'a> {
                             &mut run.buffers.device_output,
                             &model.config,
                         )?;
-                        self.routes += chosen.len();
                         let mut events = handoff.events;
                         events.post_begin = self.timing.event(self.stage.pool.primary())?;
                         self.visit_finish(&mut run, index, events)?;
@@ -3706,8 +3656,6 @@ impl<'a> CudaState<'a> {
         let top = layer.experts_used;
         let routes = top * run.chunk.batch as usize;
         let handoff = run.handoff.as_mut().context("visit without dense phase")?;
-        // Count routed choices even when they won't be computed.
-        self.routes += routes;
         let buffers = &mut run.buffers;
         let wait_begin = Instant::now();
         handoff.downloaded.synchronize()?;
@@ -3781,14 +3729,6 @@ impl<'a> CudaState<'a> {
             if handoff.hits {
                 handoff.events.hit_end = timing.event(device)?;
             }
-        }
-        if skip.is_some() {
-            self.skipped += work
-                .groups
-                .iter()
-                .filter(|group| group.skipped)
-                .map(|group| group.routes.len())
-                .sum::<usize>();
         }
         if timing.enabled {
             timing.expert_phases.download_wait += handoff
@@ -4761,17 +4701,6 @@ mod tests {
                 ((state >> 16) as f32 - 32768.0) / 32768.0
             })
             .collect()
-    }
-
-    #[test]
-    fn route_counts_give_the_cpu_every_route_no_gpu_took() {
-        let counts = RouteCounts {
-            gpu: vec![120, 30],
-            total: 200,
-            skipped: 10,
-        };
-        assert_eq!(counts.cpu(), 40);
-        assert_eq!(RouteCounts::default().cpu(), 0);
     }
 
     fn near(actual: &[f32], expected: &[f32]) {

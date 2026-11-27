@@ -218,7 +218,7 @@ The Rust test checks generated IDs against plain `CudaState::decode`, checks
 that all three turns can reuse their cached prefix, and compares logits
 against fresh prefill. Set `BUCLE_TEST_DRAFT` to also verify speculative
 generation. The Python check needs the `openai` and `anthropic` SDKs and
-checks both streamed and non-streamed output against terminal chat. It
+checks that both SDKs return the same text, streamed and non-streamed. It
 starts its own localhost server; use `--draft` to exercise DSpark there.
 
 For an agent session through `serve`, replay a recorded opencode request and a

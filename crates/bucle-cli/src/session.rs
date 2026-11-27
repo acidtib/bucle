@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, ensure};
-use bucle_engine::cuda::{CudaState, PoolDevice, RouteCounts};
+use bucle_engine::cuda::CudaState;
 use bucle_tokens::{ChatTemplate, Sampler, Sampling, TextStream, Tokenizer};
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use crate::DraftDepth;
 
@@ -16,9 +16,6 @@ pub(crate) struct Prepared<'a> {
     sampler: Sampler,
     max_tokens: usize,
     stream: TextStream<'a>,
-    // API clients re-render the conversation and may drop earlier reasoning; terminal
-    // turns always extend the cache, so they skip the checkpoint copy (about 55 ms).
-    checkpoint: bool,
     /// Declared tool names; a tool block naming anything else stays text.
     tools: Vec<String>,
 }
@@ -36,19 +33,9 @@ pub(crate) enum Channel {
 }
 
 pub(crate) enum GenerationEvent<'a> {
-    Decoding {
-        context: usize,
-        input: usize,
-        routes: RouteCounts,
-    },
     Text(Channel, &'a str),
     /// The index of a completed call among this reply's calls, and the call.
     ToolCall(usize, &'a ToolCall),
-    Progress {
-        generated: usize,
-        context: usize,
-        routes: RouteCounts,
-    },
 }
 
 pub(crate) struct ToolCall {
@@ -60,9 +47,10 @@ pub(crate) struct ToolCall {
 pub(crate) struct Completion {
     pub answer: String,
     pub reasoning: String,
+    /// Prompt tokens reused from the previous request's cache instead of prefilled.
+    pub cached_prompt: usize,
     pub generated: usize,
     pub length_limited: bool,
-    pub interrupted: bool,
     pub stop: Option<String>,
     pub tool_calls: Vec<ToolCall>,
     /// Tool blocks that did not parse and were returned as text, while tools were declared.
@@ -73,9 +61,9 @@ pub(crate) struct Completion {
 impl Completion {
     pub fn message(&self) -> Value {
         if self.reasoning.is_empty() {
-            json!({"role": "assistant", "content": self.answer})
+            serde_json::json!({"role": "assistant", "content": self.answer})
         } else {
-            json!({"role": "assistant", "content": self.answer, "reasoning_content": self.reasoning})
+            serde_json::json!({"role": "assistant", "content": self.answer, "reasoning_content": self.reasoning})
         }
     }
 }
@@ -120,16 +108,6 @@ impl<'model> Session<'model> {
         self.capacity
     }
 
-    /// Every device that holds expert slots.
-    pub fn expert_pool(&self) -> Vec<PoolDevice> {
-        self.state.expert_pool()
-    }
-
-    /// Experts the routers can choose over all physical layers.
-    pub fn routed_experts(&self) -> usize {
-        self.state.routed_experts()
-    }
-
     pub fn prepare<'a>(
         &self,
         messages: &Value,
@@ -139,7 +117,7 @@ impl<'model> Session<'model> {
     ) -> Result<Prepared<'a>> {
         let rendered = self.template.render(messages, tools, effort)?;
         let ids = self.tokenizer.encode(&rendered, true)?;
-        let mut prepared = self.prepare_ids(ids, options, true)?;
+        let mut prepared = self.prepare_ids(ids, options)?;
         // The template accepts OpenAI tools ({"function": {...}}) and bare declarations.
         prepared.tools = tools
             .and_then(Value::as_array)
@@ -153,44 +131,7 @@ impl<'model> Session<'model> {
         Ok(prepared)
     }
 
-    pub fn prepare_terminal_turn<'a>(
-        &self,
-        text: &str,
-        effort: &Value,
-        close_previous: bool,
-        options: &'a Options,
-    ) -> Result<Prepared<'a>> {
-        let user = json!([{"role": "user", "content": text}]);
-        if self.cached.is_empty() {
-            let rendered = self.template.render(&user, None, Some(effort))?;
-            let ids = self.tokenizer.encode(&rendered, true)?;
-            return self.prepare_ids(ids, options, false);
-        }
-        let effort_message = self.template.render(&json!([]), None, Some(effort))?;
-        let rendered = self.template.render(&user, None, Some(effort))?;
-        let suffix = rendered
-            .strip_prefix(&effort_message)
-            .context("missing thinking-effort prefix")?;
-        let mut ids = self.cached.clone();
-        if close_previous {
-            // A length limit can leave a content block open. Close the turn
-            // before adding the next user without discarding its cached state.
-            let end_message = self.tokenizer.encode("<|end_message|>", true)?;
-            if !ids.ends_with(&end_message) {
-                ids.extend(end_message);
-            }
-            ids.push(self.tokenizer.end_of_turn());
-        }
-        ids.extend(self.tokenizer.encode(suffix, true)?);
-        self.prepare_ids(ids, options, false)
-    }
-
-    fn prepare_ids<'a>(
-        &self,
-        ids: Vec<usize>,
-        options: &'a Options,
-        checkpoint: bool,
-    ) -> Result<Prepared<'a>> {
+    fn prepare_ids<'a>(&self, ids: Vec<usize>, options: &'a Options) -> Result<Prepared<'a>> {
         ensure!(options.max_tokens > 0, "max_tokens must be positive");
         ensure!(
             !ids.is_empty() && ids.len() < self.capacity,
@@ -203,7 +144,6 @@ impl<'model> Session<'model> {
             ids,
             sampler: Sampler::new(options.sampling)?,
             stream: TextStream::new(&options.stops)?,
-            checkpoint,
             tools: Vec::new(),
         })
     }
@@ -213,22 +153,17 @@ impl<'model> Session<'model> {
         prepared: Prepared<'_>,
         mut emit: impl FnMut(Channel, &str) -> Result<()>,
     ) -> Result<Completion> {
-        self.generate_observed(
-            prepared,
-            || false,
-            |event| {
-                if let GenerationEvent::Text(channel, text) = event {
-                    emit(channel, text)?;
-                }
-                Ok(())
-            },
-        )
+        self.generate_observed(prepared, |event| {
+            if let GenerationEvent::Text(channel, text) = event {
+                emit(channel, text)?;
+            }
+            Ok(())
+        })
     }
 
     pub fn generate_observed(
         &mut self,
         prepared: Prepared<'_>,
-        interrupted: impl Fn() -> bool,
         mut event: impl FnMut(GenerationEvent<'_>) -> Result<()>,
     ) -> Result<Completion> {
         let Prepared {
@@ -236,7 +171,6 @@ impl<'model> Session<'model> {
             mut sampler,
             max_tokens,
             stream,
-            checkpoint,
             tools,
         } = prepared;
         let prior = self.logits.take();
@@ -267,7 +201,9 @@ impl<'model> Session<'model> {
             self.state
                 .prefill_last(ids.get(prefix..).context("invalid prompt prefix")?)?
         };
-        if checkpoint && self.state.checkpoint_position() != Some(ids.len()) {
+        // API clients re-render the conversation and may drop earlier reasoning, so
+        // checkpoint each prompt to rewind to.
+        if self.state.checkpoint_position() != Some(ids.len()) {
             self.state.checkpoint()?;
         }
         // Only logits that match the engine checkpoint may stand in for a rewound prefill.
@@ -288,22 +224,12 @@ impl<'model> Session<'model> {
         };
         let mut stopped = false;
         let mut generated = 0;
-        let mut cancelled = false;
         let mut depth = DraftDepth::new(if self.use_draft && sampler.greedy() {
             3
         } else {
             0
         });
-        event(GenerationEvent::Decoding {
-            context: self.cached.len(),
-            input: self.cached.len() - prefix,
-            routes: self.state.route_counts(),
-        })?;
         while generated < max_tokens && !stopped {
-            if interrupted() {
-                cancelled = true;
-                break;
-            }
             let anchor = sampler.sample(&logits)?;
             let want = depth.want(max_tokens - generated - 1);
             if want > 0 && anchor != end {
@@ -336,11 +262,6 @@ impl<'model> Session<'model> {
                 logits = self.state.decode(anchor)?;
                 depth.record(0, 0);
             }
-            event(GenerationEvent::Progress {
-                generated,
-                context: self.cached.len(),
-                routes: self.state.route_counts(),
-            })?;
         }
         // A length limit can cut a tool block short; return what it held as text.
         output.abandon(&mut event)?;
@@ -351,9 +272,9 @@ impl<'model> Session<'model> {
         Ok(Completion {
             answer: output.answer_text,
             reasoning: output.reasoning_text,
+            cached_prompt: prefix,
             generated,
             length_limited: !stopped,
-            interrupted: cancelled,
             stop: output.answer.matched().map(str::to_owned),
             tool_calls: output.calls,
             rejected_tool_blocks: output.rejected,
@@ -525,6 +446,8 @@ mod tests {
         Model,
         cuda::{AttentionFormat, KV_PAGE, KvFormat, KvPlan, PrefillActivations},
     };
+
+    use serde_json::json;
 
     use super::*;
 
@@ -753,17 +676,8 @@ mod tests {
         for turn in 0..3 {
             let prepared = session.prepare(&json!(messages), None, Some(&effort), &options)?;
             let ids = prepared.ids.clone();
-            let mut input = 0;
-            let completion = session.generate_observed(
-                prepared,
-                || false,
-                |event| {
-                    if let GenerationEvent::Decoding { input: count, .. } = event {
-                        input = count;
-                    }
-                    Ok(())
-                },
-            )?;
+            let completion = session.generate(prepared, |_, _| Ok(()))?;
+            let input = ids.len() - completion.cached_prompt;
             eprintln!(
                 "turn {turn}: prefilled {input} of {} prompt tokens, generated {}",
                 ids.len(),

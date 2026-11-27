@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Smoke-test the terminal and both SDKs against the same greedy chat prompt."""
+"""Smoke-test both SDKs against the same greedy chat prompt on `bucle serve`."""
 
 import argparse
 from pathlib import Path
@@ -15,12 +15,6 @@ PROMPT = "Reply with exactly the word hello."
 
 
 def check(model, bucle, port, draft):
-    flags = ["--reasoning-effort", "none", "--max-tokens", "192"]
-    if draft:
-        flags += ["--draft", draft]
-    terminal = subprocess.run([bucle, "chat", model, *flags], input=f"{PROMPT}\n",
-                              text=True, capture_output=True, timeout=180, check=True)
-    terminal_text = terminal.stdout.split("Assistant: ", 1)[1].removesuffix("\nYou: ")
     flags = ["--port", str(port)]
     if draft:
         flags += ["--draft", draft]
@@ -43,13 +37,13 @@ def check(model, bucle, port, draft):
                                temperature=0, max_tokens=192, reasoning_effort="none")
                 response = client.chat.completions.create(**request)
                 text = response.choices[0].message.content
-                assert text and text == terminal_text, (text, terminal_text)
+                assert text, text
                 with client.chat.completions.create(**request, stream=True) as events:
                     streamed = "".join(event.choices[0].delta.content or "" for event in events)
                 assert streamed == text, (streamed, text)
                 stopped = client.chat.completions.create(**request, stop="llo").choices[0]
                 assert stopped.message.content == "he" and stopped.finish_reason == "stop"
-                print(f"CLI and OpenAI SDK (plain and streamed): {text!r}", flush=True)
+                print(f"OpenAI SDK (plain and streamed): {text!r}", flush=True)
             with Anthropic(base_url=base, api_key="local", max_retries=0, timeout=180) as client:
                 request.pop("reasoning_effort")
                 request.pop("temperature")

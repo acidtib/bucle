@@ -1,5 +1,3 @@
-#[cfg(feature = "cuda")]
-mod chat;
 mod draft_depth;
 #[cfg(feature = "cuda")]
 mod http;
@@ -7,16 +5,12 @@ mod http;
 mod session;
 #[cfg(feature = "cuda")]
 mod startup;
-#[cfg(feature = "cuda")]
-mod tui;
 
 #[cfg(feature = "cuda")]
 use anyhow::Result;
 #[cfg(feature = "cuda")]
 use clap::Args;
 
-#[cfg(feature = "cuda")]
-pub use chat::{ChatArgs, chat};
 pub use draft_depth::DraftDepth;
 #[cfg(feature = "cuda")]
 pub use startup::{KvFormatArg, plan_memory, print_expert_pool};

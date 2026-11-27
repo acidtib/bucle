@@ -6,7 +6,7 @@ use std::{
 use anyhow::{Context, Result, bail, ensure};
 use bucle_cli::DraftDepth;
 #[cfg(feature = "cuda")]
-use bucle_cli::{ChatArgs, ServeArgs};
+use bucle_cli::ServeArgs;
 use bucle_engine::{Model, State};
 use clap::{Args, Parser, Subcommand};
 
@@ -19,9 +19,6 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Chat from the terminal (CUDA).
-    #[cfg(feature = "cuda")]
-    Chat(ChatArgs),
     /// Serve the OpenAI and Anthropic chat APIs on localhost (CUDA).
     #[cfg(feature = "cuda")]
     Serve(ServeArgs),
@@ -289,8 +286,6 @@ fn main() -> Result<()> {
         | Command::Decode { input, .. }
         | Command::Trace(input)
         | Command::Bench { input, .. } => input,
-        #[cfg(feature = "cuda")]
-        Command::Chat(args) => return bucle_cli::chat(args),
         #[cfg(feature = "cuda")]
         Command::Serve(args) => return bucle_cli::serve(args),
         Command::ConvertExperts {

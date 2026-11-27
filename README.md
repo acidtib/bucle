@@ -49,7 +49,7 @@ newer), and target Pascal (GTX 10-series) and newer GPUs.
 
 ```sh
 tar xzf bucle-v0.1.0-x86_64-linux-avx2.tar.gz
-./bucle-v0.1.0-x86_64-linux-avx2/bucle chat Inkling-2-Mini-UD-Q4_K_XL.gguf
+./bucle-v0.1.0-x86_64-linux-avx2/bucle serve Inkling-2-Mini-UD-Q4_K_XL.gguf
 ```
 
 A pushed `v*` tag builds and publishes a release (`.github/workflows/release.yml`).
@@ -62,16 +62,6 @@ With Rust and CUDA 12.x `nvcc`:
 RUSTFLAGS="-C target-cpu=native" cargo build --release --features cuda
 ```
 
-## Chat
-
-```sh
-target/release/bucle chat Inkling-2-Mini-UD-Q4_K_XL.gguf --reasoning-effort low
-```
-
-Chat keeps earlier turns cached on the GPU, so only new text is processed. Shift+Enter
-adds a newline. Esc stops a reply and Ctrl+C quits. Ctrl+T opens or closes the last
-thinking block. `--plain` gives a line-based interface, which is also used with pipes.
-
 ## Server
 
 ```sh
@@ -82,7 +72,8 @@ The server speaks the OpenAI and Anthropic chat APIs on `127.0.0.1` with no
 authentication. The model name is `inkling-2-mini`. OpenAI clients use
 `http://127.0.0.1:8080/v1` and Anthropic clients use `http://127.0.0.1:8080`. Any API
 key works. Tool calls come back as structured calls for the client to run. It handles
-one request at a time.
+one request at a time. Earlier turns stay cached on the GPU, so a follow-up only
+processes the new text. Use it from opencode or any other OpenAI or Anthropic client.
 
 For opencode, add this to `opencode.json`:
 
@@ -100,12 +91,12 @@ For opencode, add this to `opencode.json`:
 }
 ```
 
-opencode's system prompt is about 8,500 tokens. The first turn takes about 63 s on one
-GTX 1080 and 44 s on two. Later turns reuse the cache and take a few seconds.
+opencode's system prompt is about 8,500 tokens. The first turn takes about 47 s on one
+GTX 1080 and 31 s on two. Later turns reuse the cache and take a few seconds.
 
 ## Options
 
-Chat and serve plan the context limit from available VRAM and host RAM, up to
+The server plans the context limit from available VRAM and host RAM, up to
 the model's limit. Full-attention K/V starts with at most 8,192 tokens on GPU 0.
 As the conversation grows, GPUs give back expert slots for new pages, with
 placement balanced by GPU memory bandwidth. Once no GPU can fit the next page,
@@ -134,7 +125,7 @@ Generation is greedy by default.
 
 - `crates/bucle-engine` loads the model, runs the CPU reference and the CUDA backend.
 - `crates/bucle-tokens` renders prompts, tokenizes, samples and streams text.
-- `crates/bucle-cli` builds the `bucle` command, chat and the server.
+- `crates/bucle-cli` builds the `bucle` command and the server.
 
 ## Docs
 

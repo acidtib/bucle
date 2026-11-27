@@ -452,7 +452,8 @@ impl Reply {
 
     fn openai_usage(&self, result: &Completion) -> Value {
         json!({"prompt_tokens": self.prompt, "completion_tokens": result.generated,
-               "total_tokens": self.prompt + result.generated})
+               "total_tokens": self.prompt + result.generated,
+               "prompt_tokens_details": {"cached_tokens": result.cached_prompt}})
     }
 
     fn chunk(&self, delta: Value, reason: Option<&str>) -> Value {
@@ -604,15 +605,10 @@ fn stream_request(
     // so a client sees short deltas before the end of generation.
     sender.writer.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nTransfer-Encoding: chunked\r\n\r\n")?;
     reply.start(&mut sender)?;
-    match session.generate_observed(
-        prepared,
-        || false,
-        |update| match update {
-            GenerationEvent::Text(channel, text) => reply.text(&mut sender, channel, text),
-            GenerationEvent::ToolCall(index, call) => reply.tool(&mut sender, index, call),
-            GenerationEvent::Decoding { .. } | GenerationEvent::Progress { .. } => Ok(()),
-        },
-    ) {
+    match session.generate_observed(prepared, |update| match update {
+        GenerationEvent::Text(channel, text) => reply.text(&mut sender, channel, text),
+        GenerationEvent::ToolCall(index, call) => reply.tool(&mut sender, index, call),
+    }) {
         Ok(completion) => {
             log_rejected(reply, &completion);
             reply.finish(&mut sender, &completion)?;
