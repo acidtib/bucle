@@ -167,15 +167,59 @@ extern "C" __global__ void matbatch_columns(const float *weights, const float *i
         if (token + t < batch) out[size_t(token + t) * rows + row] = sums[t];
 }
 
+// project_wide for 4 tokens and `wide_rows` rows per block: each input load serves every row and
+// each weight load every token of the block. All outputs reduce in one pass with
+// block_sum's tree (warp_sum, then the warps' partials summed in order from zero), so the
+// bits match. Requires blockDim.x == 32 * wide_warps.
+constexpr uint wide_rows = 4;
+constexpr uint wide_warps = 16;
+
+extern "C" __global__ void matbatch_wide_tiles(const char *weights, const float *input,
+                                               float *out, uint kind, uint width, uint rows,
+                                               uint batch, float cap) {
+    constexpr uint tile = 4;
+    __shared__ float partial[wide_warps][wide_rows * tile];
+    const uint row0 = blockIdx.x * wide_rows;
+    const uint token = blockIdx.y * tile;
+    float sums[wide_rows][tile] = {};
+    for (uint column = threadIdx.x; column < width; column += blockDim.x) {
+        float x[tile];
+        #pragma unroll
+        for (uint i = 0; i < tile; ++i)
+            x[i] = token + i < batch ? input[size_t(token + i) * width + column] : 0.0f;
+        #pragma unroll
+        for (uint r = 0; r < wide_rows; ++r) {
+            if (row0 + r < rows) {
+                const float weight =
+                    scalar(weights + size_t(row0 + r) * row_bytes(kind, width), kind, column);
+                #pragma unroll
+                for (uint i = 0; i < tile; ++i) sums[r][i] += weight * x[i];
+            }
+        }
+    }
+    const uint lane = threadIdx.x % warp;
+    #pragma unroll
+    for (uint r = 0; r < wide_rows; ++r) {
+        #pragma unroll
+        for (uint i = 0; i < tile; ++i) {
+            const float value = warp_sum(sums[r][i]);
+            if (lane == 0) partial[threadIdx.x / warp][r * tile + i] = value;
+        }
+    }
+    __syncthreads();
+    if (threadIdx.x >= wide_rows * tile) return;
+    const uint r = threadIdx.x / tile, i = threadIdx.x % tile;
+    if (row0 + r >= rows || token + i >= batch) return;
+    float sum = 0;
+    for (uint w = 0; w < blockDim.x / warp; ++w) sum += partial[w][threadIdx.x];
+    out[size_t(token + i) * rows + row0 + r] = cap == 0 ? sum : cap * tanhf(sum / cap);
+}
+
 extern "C" __global__ void matvec_wide(const char *weights, const float *input, float *out,
                                        uint kind, uint width, uint rows, uint batch, float cap) {
     project_wide<1>(weights, input, out, kind, width, rows, batch, cap);
 }
 
-extern "C" __global__ void matbatch_wide(const char *weights, const float *input, float *out,
-                                         uint kind, uint width, uint rows, uint batch, float cap) {
-    project_wide<4>(weights, input, out, kind, width, rows, batch, cap);
-}
 
 // Q8_0 repacked at load (kind 4): all int8 values row-major, then one fp16 scale per
 // 32 values. The original 34-byte blocks are only 2-byte aligned, which forced byte

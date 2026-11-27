@@ -118,7 +118,7 @@ kernels!(
     experts_tiled_q8r_dp4a,
     experts_tiled_nv4r_dp4a,
     matvec_wide,
-    matbatch_wide,
+    matbatch_wide_tiles,
     matvec_columns,
     matbatch_columns,
     normalize,

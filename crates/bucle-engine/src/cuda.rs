@@ -22,8 +22,10 @@ const MIX_THREADS: u32 = 1024;
 const WIDE_ROWS: u32 = 512;
 /// Threads per block for those rows.
 const WIDE_THREADS: u32 = 512;
-/// Tokens per block of `matbatch_columns` (`columns_tile` in `kernels/inference.cu`).
+/// Tokens per block of `matbatch_columns` and rows per block of `matbatch_wide_tiles`
+/// (`columns_tile` and `wide_rows` in `kernels/inference.cu`).
 const COLUMNS_TILE: u32 = 8;
+const WIDE_ROW_TILE: u32 = 4;
 /// Most tokens one `verify` call takes.
 const VERIFY_TOKENS: usize = 64;
 /// Maximum rows per full-attention page, also the stride between page starts.
@@ -1275,10 +1277,11 @@ impl Device {
             unsafe { args.launch(grid(row_blocks, batch.div_ceil(tile), 0)) }
                 .context("repacked projection")?;
         } else if matrix.kind <= 2 && rows <= WIDE_ROWS {
-            let kernel = if batch == 1 {
-                &self.matvec_wide
+            // Prefill blocks take WIDE_ROW_TILE rows (`matbatch_wide_tiles`, bit-identical).
+            let (kernel, row_tile) = if batch == 1 {
+                (&self.matvec_wide, 1)
             } else {
-                &self.matbatch_wide
+                (&self.matbatch_wide_tiles, WIDE_ROW_TILE)
             };
             let tile = if batch == 1 { 1 } else { 4 };
             let mut args = self.stream.launch_builder(kernel);
@@ -1290,12 +1293,12 @@ impl Device {
                 .arg(&rows)
                 .arg(&batch)
                 .arg(&cap);
-            // SAFETY: matches the CUDA signature of matvec_wide and matbatch_wide, with
+            // SAFETY: matches the CUDA signature of matvec_wide and matbatch_wide_tiles, with
             // live buffers sized for `rows` outputs per token.
             // 512 threads: a block reads a whole 2,304- or 4,608-column row, and with 128
             // threads too few loads were in flight (11.6 us for the controllers' 64 rows).
             let config = LaunchConfig {
-                grid_dim: (rows, batch.div_ceil(tile), 1),
+                grid_dim: (rows.div_ceil(row_tile), batch.div_ceil(tile), 1),
                 block_dim: (WIDE_THREADS, 1, 1),
                 shared_mem_bytes: 0,
             };
@@ -4816,7 +4819,7 @@ mod tests {
         assert_streamed_prefill_repeats(&model, 2)
     }
 
-    /// The prefill kernels for small F32 matrices (`matbatch_wide`, `matbatch_columns`)
+    /// The prefill kernels for small F32 matrices (`matbatch_wide_tiles`, `matbatch_columns`)
     /// must give decode's bits for every row.
     #[test]
     fn small_f32_projections_match_single_rows_bit_for_bit() -> Result<()> {
