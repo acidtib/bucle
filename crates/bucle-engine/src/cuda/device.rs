@@ -120,6 +120,7 @@ kernels!(
     matvec_wide,
     matbatch_wide,
     matvec_columns,
+    matbatch_columns,
     normalize,
     mix_scores,
     mix_blend,

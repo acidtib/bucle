@@ -132,6 +132,41 @@ extern "C" __global__ void matvec_columns(const float *weights, const float *inp
     out[size_t(blockIdx.y) * rows + row] = sum;
 }
 
+// matvec_columns for `columns_tile` tokens per block: each weight load serves every
+// token of the tile (one token per block re-read the whole matrix from L2 per token).
+// Each output keeps the same single-thread sum over columns in order.
+constexpr uint columns_tile = 8;
+constexpr uint columns_step = 64;
+
+extern "C" __global__ void matbatch_columns(const float *weights, const float *input,
+                                            float *out, uint width, uint rows, uint batch) {
+    __shared__ float x[columns_tile][columns_step];
+    const uint row = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint token = blockIdx.y * columns_tile;
+    float sums[columns_tile] = {};
+    for (uint base = 0; base < width; base += columns_step) {
+        __syncthreads();
+        for (uint i = threadIdx.x; i < columns_tile * columns_step; i += blockDim.x) {
+            const uint t = i / columns_step, column = base + i % columns_step;
+            x[t][i % columns_step] = token + t < batch && column < width
+                ? input[size_t(token + t) * width + column] : 0.0f;
+        }
+        __syncthreads();
+        if (row < rows) {
+            const uint end = min(columns_step, width - base);
+            for (uint c = 0; c < end; ++c) {
+                const float weight = weights[size_t(base + c) * rows + row];
+                #pragma unroll
+                for (uint t = 0; t < columns_tile; ++t) sums[t] += weight * x[t][c];
+            }
+        }
+    }
+    if (row >= rows) return;
+    #pragma unroll
+    for (uint t = 0; t < columns_tile; ++t)
+        if (token + t < batch) out[size_t(token + t) * rows + row] = sums[t];
+}
+
 extern "C" __global__ void matvec_wide(const char *weights, const float *input, float *out,
                                        uint kind, uint width, uint rows, uint batch, float cap) {
     project_wide<1>(weights, input, out, kind, width, rows, batch, cap);

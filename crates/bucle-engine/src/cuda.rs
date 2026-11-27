@@ -22,6 +22,8 @@ const MIX_THREADS: u32 = 1024;
 const WIDE_ROWS: u32 = 512;
 /// Threads per block for those rows.
 const WIDE_THREADS: u32 = 512;
+/// Tokens per block of `matbatch_columns` (`columns_tile` in `kernels/inference.cu`).
+const COLUMNS_TILE: u32 = 8;
 /// Most tokens one `verify` call takes.
 const VERIFY_TOKENS: usize = 64;
 /// Maximum rows per full-attention page, also the stride between page starts.
@@ -1300,16 +1302,30 @@ impl Device {
             unsafe { args.launch(config) }.context("matvec_wide")?;
         } else if matrix.kind == KIND_F32_COLUMNS {
             ensure!(cap == 0.0, "column-major matrices take no soft cap");
-            launch!(
-                self,
-                matvec_columns,
-                grid(rows.div_ceil(THREADS), batch, 0),
-                &matrix.data,
-                input,
-                &mut out,
-                &matrix.width,
-                &rows
-            );
+            if batch == 1 {
+                launch!(
+                    self,
+                    matvec_columns,
+                    grid(rows.div_ceil(THREADS), 1, 0),
+                    &matrix.data,
+                    input,
+                    &mut out,
+                    &matrix.width,
+                    &rows
+                );
+            } else {
+                launch!(
+                    self,
+                    matbatch_columns,
+                    grid(rows.div_ceil(THREADS), batch.div_ceil(COLUMNS_TILE), 0),
+                    &matrix.data,
+                    input,
+                    &mut out,
+                    &matrix.width,
+                    &rows,
+                    &batch
+                );
+            }
         } else if batch == 1 {
             launch!(
                 self,
@@ -4798,6 +4814,48 @@ mod tests {
             return Ok(());
         };
         assert_streamed_prefill_repeats(&model, 2)
+    }
+
+    /// The prefill kernels for small F32 matrices (`matbatch_wide`, `matbatch_columns`)
+    /// must give decode's bits for every row.
+    #[test]
+    fn small_f32_projections_match_single_rows_bit_for_bit() -> Result<()> {
+        let Some(device) = device()? else {
+            return Ok(());
+        };
+        let bits = |values: &[f32]| values.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        let batch = 37;
+        for (width, rows) in [(2304, 64), (4608, 37), (64, 300)] {
+            let bytes: Vec<u8> = samples((width + rows) as u32, width * rows)
+                .iter()
+                .flat_map(|value| value.to_le_bytes())
+                .collect();
+            let matrix = if width <= 128 {
+                let first = rows / 3;
+                device.stacked(
+                    &bytes,
+                    Tensor::new(Kind::F32, &[width, first], 0)?,
+                    Tensor::new(Kind::F32, &[width, rows - first], width * first * 4)?,
+                )?
+            } else {
+                device.matrix(&bytes, Tensor::new(Kind::F32, &[width, rows], 0)?)?
+            };
+            let input = samples(7, width * batch);
+            let all = device.stream.clone_htod(&input)?;
+            let batched =
+                device
+                    .stream
+                    .clone_dtoh(&device.mat(&matrix, &all, (batch as u32, false))?)?;
+            for (token, row) in input.chunks_exact(width).zip(batched.chunks_exact(rows)) {
+                let single = device.stream.clone_htod(token)?;
+                let decoded =
+                    device
+                        .stream
+                        .clone_dtoh(&device.mat(&matrix, &single, (1, false))?)?;
+                assert_eq!(bits(&decoded), bits(row), "width {width}, rows {rows}");
+            }
+        }
+        Ok(())
     }
 
     fn samples(seed: u32, count: usize) -> Vec<f32> {
