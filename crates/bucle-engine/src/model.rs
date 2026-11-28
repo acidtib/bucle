@@ -346,18 +346,15 @@ impl Model {
                 gguf.tensor(&format!("blk.{layer}.{name}.weight"), shape)
             };
             let small = |name, shape: &[usize]| weight(name, shape)?.values(&map);
-            // NVFP4 experts (Unsloth's GGUFs) keep each expert's FP32 factor in a
-            // `.scale` tensor next to the weights.
+            // Unsloth's GGUFs keep each expert's FP32 factor in a `.scale` tensor next
+            // to the weights: required for NVFP4, optional for other formats.
             let expert_weight = |name: &str, shape: &[usize]| -> Result<_> {
                 let tensor = weight(name, shape)?;
-                if !tensor.needs_factors() {
-                    return Ok(tensor);
-                }
                 let scale_name = format!("blk.{layer}.{name}.scale");
-                let (_, scale) = gguf
-                    .tensors
-                    .get(scale_name.as_str())
-                    .with_context(|| format!("missing tensor {scale_name}"))?;
+                let Some((_, scale)) = gguf.tensors.get(scale_name.as_str()) else {
+                    ensure!(!tensor.needs_factors(), "missing tensor {scale_name}");
+                    return Ok(tensor);
+                };
                 tensor
                     .with_factors(*scale, experts)
                     .with_context(|| format!("layer {layer}: {name}"))

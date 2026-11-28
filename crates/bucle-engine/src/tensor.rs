@@ -145,7 +145,8 @@ pub(crate) struct Tensor {
     rows: usize,
     offset: usize,
     len: usize,
-    /// For `GgmlNv4`: map offset of the per-expert FP32 factors, and rows per expert.
+    /// Map offset of the per-expert FP32 factors and rows per expert, for expert
+    /// tensors with a `.scale` tensor (always for `GgmlNv4`).
     factors: Option<(usize, usize)>,
 }
 
@@ -187,16 +188,17 @@ impl Tensor {
         })
     }
 
-    /// Attaches a `GgmlNv4` tensor's per-expert factors, the F32 `scale` tensor with one
-    /// value per expert.
+    /// Attaches an expert tensor's per-expert factors, the F32 `scale` tensor with one
+    /// value per expert. Unsloth's GGUFs carry one for NVFP4 (required) and for other
+    /// expert formats (optional, as in llama.cpp, which scales each expert's output).
     pub fn with_factors(mut self, scale: Tensor, experts: usize) -> Result<Self> {
         ensure!(
-            matches!(self.kind, Kind::GgmlNv4)
+            !matches!(self.kind, Kind::Nv4)
                 && matches!(scale.kind, Kind::F32)
                 && scale.width * scale.rows == experts
                 && experts > 0
                 && self.rows.is_multiple_of(experts),
-            "NVFP4 expert scales need one F32 value per expert"
+            "expert scales need one F32 value per expert"
         );
         self.factors = Some((scale.offset, self.rows / experts));
         Ok(self)
@@ -285,6 +287,11 @@ impl Tensor {
             Kind::Nv4 | Kind::Mx8 => values.extend(native_weights(self.kind, bytes)),
             Kind::GgmlNv4 => values.extend(ggml_nv4_weights(bytes, self.factor(map, row)?)),
         }
+        // Other formats scale the decoded weights; without a `.scale` tensor this is 1.
+        if !matches!(self.kind, Kind::GgmlNv4) && self.factors.is_some() {
+            let factor = self.factor(map, row)?;
+            values.iter_mut().for_each(|value| *value *= factor);
+        }
         Ok(values)
     }
 
@@ -336,13 +343,37 @@ impl Tensor {
             #[cfg(target_arch = "x86_64")]
             avx2: matches!(
                 self.kind,
-                Kind::Q8 | Kind::Iq4Nl | Kind::Nv4 | Kind::Mx8 | Kind::GgmlNv4
+                Kind::Q8
+                    | Kind::Iq4Nl
+                    | Kind::Nv4
+                    | Kind::Mx8
+                    | Kind::GgmlNv4
+                    | Kind::Iq2Xxs
+                    | Kind::Iq2Xs
+                    | Kind::Iq2S
+                    | Kind::Iq3Xxs
             ) && std::is_x86_feature_detected!("avx2")
                 && std::is_x86_feature_detected!("f16c"),
         })
     }
 
+    /// `factor` scales the finished dot (as llama.cpp scales each expert's output), except
+    /// for `GgmlNv4`, which applies it per weight. It is 1 without a `.scale` tensor.
+    ///
+    /// For IQ2_XXS, IQ2_XS, IQ2_S and IQ3_XXS the CPU oracle rounds differently from
+    /// the former sequential sum: it accumulates eight FP32 lanes and then adds them
+    /// in order, matching the AVX2 expert tiles at every tile width.
     fn dot_row(self, row: &[u8], input: &[f32], factor: f32) -> f32 {
+        if matches!(self.kind, Kind::GgmlNv4) {
+            return ggml_nv4_weights(row, factor)
+                .zip(input)
+                .map(|(weight, x)| weight * x)
+                .sum();
+        }
+        self.unscaled_dot(row, input) * factor
+    }
+
+    fn unscaled_dot(self, row: &[u8], input: &[f32]) -> f32 {
         match self.kind {
             Kind::F32 => row
                 .as_chunks::<4>()
@@ -381,18 +412,23 @@ impl Tensor {
                             .sum::<f32>()
                 })
                 .sum(),
-            Kind::Q3K
-            | Kind::Q4K
-            | Kind::Q5K
-            | Kind::Q6K
-            | Kind::Iq2Xxs
-            | Kind::Iq2Xs
-            | Kind::Iq3Xxs
-            | Kind::Iq3S
-            | Kind::Iq2S => super_blocks::weights(self.kind, row)
-                .zip(input)
-                .map(|(weight, x)| weight * x)
-                .sum(),
+            Kind::Q3K | Kind::Q4K | Kind::Q5K | Kind::Q6K | Kind::Iq3S => {
+                super_blocks::weights(self.kind, row)
+                    .zip(input)
+                    .map(|(weight, x)| weight * x)
+                    .sum()
+            }
+            Kind::Iq2Xxs | Kind::Iq2Xs | Kind::Iq2S | Kind::Iq3Xxs => {
+                let mut lanes = [0.0; 8];
+                for (index, (weight, x)) in
+                    super_blocks::weights(self.kind, row).zip(input).enumerate()
+                {
+                    if let Some(sum) = lanes.get_mut(index % 8) {
+                        *sum += weight * x;
+                    }
+                }
+                lanes.into_iter().sum()
+            }
             // Sum in value order within each block, then in block order as for Q8.
             // Decode each weight first to match GGML's FP32 dequantization.
             Kind::Iq4Nl => row
@@ -413,7 +449,7 @@ impl Tensor {
                 .zip(input)
                 .map(|(weight, x)| weight * x)
                 .sum(),
-            Kind::GgmlNv4 => ggml_nv4_weights(row, factor)
+            Kind::GgmlNv4 => ggml_nv4_weights(row, 1.0)
                 .zip(input)
                 .map(|(weight, x)| weight * x)
                 .sum(),
@@ -516,15 +552,24 @@ impl<'a> ExpertRows<'a> {
                             // activations and rows have matching block-aligned widths.
                             let result = unsafe {
                                 match self.tensor.kind {
+                                    // Native NVFP4 rows embed their factor (1 here).
                                     Kind::Nv4 => nv4_tile(row, inputs),
                                     // Applying the factor to each lane sum matches
                                     // `nv4_tile`, which does the same in `lane_sums`.
                                     Kind::GgmlNv4 => {
                                         ggml_nv4_tile(row, inputs).map(|sum| sum * factor)
                                     }
-                                    Kind::Mx8 => mx8_tile(row, inputs),
-                                    Kind::Iq4Nl => iq4nl_tile(row, inputs),
-                                    Kind::Q8 => q8_tile(row, inputs),
+                                    Kind::Mx8 => mx8_tile(row, inputs).map(|sum| sum * factor),
+                                    Kind::Iq4Nl => iq4nl_tile(row, inputs).map(|sum| sum * factor),
+                                    Kind::Iq2Xxs => {
+                                        iq2_xxs_tile(row, inputs).map(|sum| sum * factor)
+                                    }
+                                    Kind::Iq2Xs => iq2_xs_tile(row, inputs).map(|sum| sum * factor),
+                                    Kind::Iq2S => iq2_s_tile(row, inputs).map(|sum| sum * factor),
+                                    Kind::Iq3Xxs => {
+                                        iq3_xxs_tile(row, inputs).map(|sum| sum * factor)
+                                    }
+                                    Kind::Q8 => q8_tile(row, inputs).map(|sum| sum * factor),
                                     _ => {
                                         inputs.map(|input| self.tensor.dot_row(row, input, factor))
                                     }
@@ -634,6 +679,56 @@ unsafe fn iq4nl_tile<const TOKENS: usize>(row: &[u8], inputs: &[&[f32]; TOKENS])
     // SAFETY: AVX2 was detected by the caller.
     unsafe { lane_sums(sums, 1.0) }
 }
+
+// Only the packed fields differ among these formats. Decode each grid once,
+// then reuse its exact FP32 weights for every token in the tile.
+#[cfg(all(feature = "cuda", target_arch = "x86_64"))]
+macro_rules! iq_tile {
+    ($tile:ident, $format:ident, $groups:ident) => {
+        #[target_feature(enable = "avx2")]
+        unsafe fn $tile<const TOKENS: usize>(
+            row: &[u8],
+            inputs: &[&[f32]; TOKENS],
+        ) -> [f32; TOKENS] {
+            use std::arch::x86_64::*;
+
+            let mut sums = [_mm256_setzero_ps(); TOKENS];
+            let mut inputs = inputs.map(|input| input.as_chunks::<8>().0.iter());
+            let shifts = _mm256_setr_epi32(31, 30, 29, 28, 27, 26, 25, 24);
+            let sign_bit = _mm256_set1_epi32(i32::MIN);
+            let one = _mm256_set1_ps(1.0);
+            for block in row.as_chunks::<{ super_blocks::$format.layout().1 }>().0 {
+                super_blocks::$groups(block, |grid, signs, scale| {
+                    let bytes = _mm_cvtsi64_si128(grid as i64);
+                    let magnitude = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(bytes));
+                    let signs = _mm256_sllv_epi32(_mm256_set1_epi32(i32::from(signs)), shifts);
+                    let signs =
+                        _mm256_or_ps(one, _mm256_castsi256_ps(_mm256_and_si256(signs, sign_bit)));
+                    let weights =
+                        _mm256_mul_ps(_mm256_mul_ps(_mm256_set1_ps(scale), magnitude), signs);
+                    for (input, sum) in inputs.iter_mut().zip(&mut sums) {
+                        if let Some(input) = input.next() {
+                            // SAFETY: This chunk contains all eight FP32 activations.
+                            let x = unsafe { _mm256_loadu_ps(input.as_ptr()) };
+                            *sum = _mm256_add_ps(*sum, _mm256_mul_ps(weights, x));
+                        }
+                    }
+                });
+            }
+            // SAFETY: The caller detected AVX2.
+            unsafe { lane_sums(sums, 1.0) }
+        }
+    };
+}
+
+#[cfg(all(feature = "cuda", target_arch = "x86_64"))]
+iq_tile!(iq2_xxs_tile, IQ2_XXS, iq2_xxs_groups);
+#[cfg(all(feature = "cuda", target_arch = "x86_64"))]
+iq_tile!(iq2_xs_tile, IQ2_XS, iq2_xs_groups);
+#[cfg(all(feature = "cuda", target_arch = "x86_64"))]
+iq_tile!(iq2_s_tile, IQ2_S, iq2_s_groups);
+#[cfg(all(feature = "cuda", target_arch = "x86_64"))]
+iq_tile!(iq3_xxs_tile, IQ3_XXS, iq3_xxs_groups);
 
 /// Horizontal sum of each token's eight lanes, as in `q8_tile`.
 #[cfg(all(feature = "cuda", target_arch = "x86_64"))]
@@ -819,6 +914,7 @@ mod tests {
         assert_eq!(tensor.range(), 0..packed.len());
         assert!(Tensor::new(kind, &[width - 1], 0).is_err());
 
+        let iq_tiles = matches!(kind, Kind::Iq2Xxs | Kind::Iq2Xs | Kind::Iq2S | Kind::Iq3Xxs);
         let input: Vec<_> = (0..width).map(|i| (i % 7) as f32 - 3.0).collect();
         let projected = tensor.matvec(packed, &input).unwrap();
         for (row, (reference, projected)) in reference
@@ -836,12 +932,82 @@ mod tests {
                     "{kind:?} row {row}, value {index}"
                 );
             }
-            let dot: f32 = reference
-                .iter()
-                .zip(&input)
-                .map(|(&weight, x)| f32::from_le_bytes(weight) * x)
-                .sum();
+            let products = || {
+                reference
+                    .iter()
+                    .zip(&input)
+                    .map(|(&weight, x)| f32::from_le_bytes(weight) * x)
+            };
+            let dot: f32 = if iq_tiles {
+                (0..8)
+                    .map(|lane| products().skip(lane).step_by(8).sum::<f32>())
+                    .sum()
+            } else {
+                products().sum()
+            };
             assert_eq!(projected.to_bits(), dot.to_bits(), "{kind:?} row {row}");
+        }
+
+        #[cfg(all(feature = "cuda", target_arch = "x86_64"))]
+        if iq_tiles {
+            check_ggml_iq_tiles(tensor, packed, reference);
+        }
+    }
+
+    #[cfg(all(feature = "cuda", target_arch = "x86_64"))]
+    fn check_ggml_iq_tiles(tensor: Tensor, packed: &[u8], reference: &[u8]) {
+        if !(std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("f16c")) {
+            return;
+        }
+        let experts = tensor.expert_rows(packed).unwrap();
+        assert!(experts.avx2);
+
+        let mut state = 0x2545_f491_u32;
+        let inputs: [Vec<f32>; 8] = std::array::from_fn(|_| {
+            (0..tensor.width)
+                .map(|_| {
+                    state ^= state << 13;
+                    state ^= state >> 17;
+                    state ^= state << 5;
+                    (state % 2001) as f32 / 1000.0 - 1.0
+                })
+                .collect()
+        });
+        let inputs = inputs.each_ref().map(Vec::as_slice);
+        let factor = 0.37_f32;
+        for (row, reference) in experts
+            .rows(0..tensor.rows)
+            .unwrap()
+            .zip(reference.chunks_exact(tensor.width * size_of::<f32>()))
+        {
+            let singles = inputs.map(|input| {
+                let mut single = [0.0];
+                experts.dot(row, &[input], &mut single, factor);
+                let oracle = tensor.dot_row(row, input, factor);
+                assert_eq!(single[0].to_bits(), oracle.to_bits());
+                let exact = reference
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(input)
+                    .map(|(&weight, &x)| f64::from(f32::from_le_bytes(weight)) * f64::from(x))
+                    .sum::<f64>()
+                    * f64::from(factor);
+                assert!(
+                    (f64::from(single[0]) - exact).abs() <= 1e-5 * exact.abs(),
+                    "{:?}: {} vs f64 dot {exact}",
+                    tensor.kind,
+                    single[0],
+                );
+                single[0].to_bits()
+            });
+            for tokens in 1..=8 {
+                let mut tile = [0.0; 8];
+                experts.dot(row, &inputs[..tokens], &mut tile[..tokens], factor);
+                for (actual, single) in tile[..tokens].iter().zip(singles) {
+                    assert_eq!(actual.to_bits(), single, "{tokens}-token tile");
+                }
+            }
         }
     }
 
