@@ -1,7 +1,6 @@
-use std::{
-    cmp::Reverse,
-    path::{Component, Path},
-};
+use std::cmp::Reverse;
+#[cfg(target_os = "linux")]
+use std::path::{Component, Path};
 
 pub(super) const GIB: u64 = 1 << 30;
 
@@ -13,6 +12,7 @@ pub(super) struct HostMemory {
 
 #[cfg(feature = "cuda")]
 impl HostMemory {
+    #[cfg(target_os = "linux")]
     pub fn read() -> anyhow::Result<Self> {
         use anyhow::Context;
         use std::fs;
@@ -27,8 +27,56 @@ impl HostMemory {
         }
         Ok(memory)
     }
+
+    #[cfg(windows)]
+    pub fn read() -> anyhow::Result<Self> {
+        // Win32 MEMORYSTATUSEX, in field order.
+        #[repr(C)]
+        #[derive(Default)]
+        struct MemoryStatusEx {
+            length: u32,
+            memory_load: u32,
+            total_phys: u64,
+            avail_phys: u64,
+            total_page_file: u64,
+            avail_page_file: u64,
+            total_virtual: u64,
+            avail_virtual: u64,
+            avail_extended_virtual: u64,
+        }
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            #[link_name = "GlobalMemoryStatusEx"]
+            fn global_memory_status_ex(status: *mut MemoryStatusEx) -> i32;
+        }
+
+        let mut status = MemoryStatusEx {
+            length: size_of::<MemoryStatusEx>() as u32,
+            ..MemoryStatusEx::default()
+        };
+        // SAFETY: status is a valid, writable MEMORYSTATUSEX with its length set.
+        // GlobalMemoryStatusEx writes within that struct and does not retain the pointer.
+        if unsafe { global_memory_status_ex(&mut status) } == 0 {
+            return Err(anyhow::Error::new(std::io::Error::last_os_error())
+                .context("GlobalMemoryStatusEx failed"));
+        }
+        Ok(Self {
+            total: status.total_phys,
+            available: status.avail_phys,
+        })
+    }
+
+    #[cfg(not(any(target_os = "linux", windows)))]
+    pub fn read() -> anyhow::Result<Self> {
+        anyhow::bail!(
+            "host memory query is unsupported on {}",
+            std::env::consts::OS
+        )
+    }
 }
 
+#[cfg(target_os = "linux")]
 fn parse_meminfo(input: &str) -> Option<HostMemory> {
     let bytes = |key| {
         let mut fields = input
@@ -47,6 +95,7 @@ fn parse_meminfo(input: &str) -> Option<HostMemory> {
     })
 }
 
+#[cfg(target_os = "linux")]
 fn cgroup_path(input: &str) -> Option<&Path> {
     let path = Path::new(input.lines().find_map(|line| line.strip_prefix("0::"))?);
     let relative = path.strip_prefix("/").ok()?;
@@ -56,6 +105,7 @@ fn cgroup_path(input: &str) -> Option<&Path> {
         .then_some(relative)
 }
 
+#[cfg(target_os = "linux")]
 fn cgroup_memory(
     mut memory: HostMemory,
     path: &Path,
@@ -288,6 +338,7 @@ mod tests {
         assert_eq!(plan.layers, [false, true, false, false, true]);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn parses_meminfo_bytes_and_rejects_invalid_fields() {
         assert_eq!(
@@ -307,6 +358,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn cgroup_v2_uses_tightest_total_and_available_across_ancestors() {
         let path = cgroup_path("2:memory:/legacy\n0::/slice/unit.scope/process\n").unwrap();
@@ -347,6 +399,7 @@ mod tests {
         assert_eq!(unit_only.available, 21);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn cgroup_invalid_or_missing_files_do_not_constrain_host_memory() {
         let host = HostMemory {

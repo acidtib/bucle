@@ -1,5 +1,5 @@
-# Builds the CUDA (sm_61) Linux binaries. A pushed `v*` tag publishes them as a GitHub
-# Release; a manual run only uploads them as workflow artifacts.
+# Builds CUDA (sm_61) binaries. A pushed `v*` tag publishes the Linux builds as a
+# GitHub Release; a manual run only uploads workflow artifacts.
 name: release
 
 on:
@@ -67,6 +67,45 @@ jobs:
           name: ${{ matrix.name }}
           path: ${{ env.PACKAGE }}.tar.gz*
 
+  windows:
+    runs-on: windows-latest
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ilammy/msvc-dev-cmd@v1
+      - uses: Jimver/cuda-toolkit@v0.2.30
+        with:
+          cuda: '12.9.1'
+          method: network
+          sub-packages: '["nvcc", "cudart"]'
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Test
+        run: cargo test --release
+      - name: Build
+        env:
+          RUSTFLAGS: -C target-cpu=x86-64
+        run: cargo build --release --features cuda
+      - name: Package
+        shell: pwsh
+        run: |
+          $version = $env:GITHUB_REF_NAME
+          if ($env:GITHUB_REF_TYPE -ne 'tag') { $version = $env:GITHUB_SHA.Substring(0, 7) }
+          $dir = "bucle-${version}-x86_64-windows"
+          $zip = "$dir.zip"
+          New-Item -ItemType Directory -Path $dir
+          Copy-Item -Path target/release/bucle.exe, README.md, LICENSE -Destination $dir
+          Compress-Archive -Path $dir -DestinationPath $zip
+          $hash = (Get-FileHash -Path $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $zip" | Set-Content -Path "$zip.sha256" -Encoding ascii
+          "PACKAGE=$dir" >> $env:GITHUB_ENV
+      - uses: actions/upload-artifact@v4
+        with:
+          name: x86_64-windows
+          path: ${{ env.PACKAGE }}.zip*
+          if-no-files-found: error
+
+  # Windows stays a workflow artifact until Bucle has been verified on real Windows hardware.
   release:
     if: github.ref_type == 'tag'
     needs: build
@@ -74,6 +113,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
+          pattern: x86_64-linux*
           path: dist
           merge-multiple: true
       - name: Publish
