@@ -152,6 +152,8 @@ struct Sources<'a> {
     partial: Option<&'a Vector>,
 }
 
+#[cfg(test)]
+mod attention_bench;
 mod decode_hits;
 mod device;
 mod dspark;
@@ -4882,7 +4884,7 @@ mod tests {
         Ok(())
     }
 
-    fn samples(seed: u32, count: usize) -> Vec<f32> {
+    pub(super) fn samples(seed: u32, count: usize) -> Vec<f32> {
         let mut state = seed;
         (0..count)
             .map(|_| {
