@@ -1,6 +1,6 @@
 use std::{
     io::{self, BufWriter, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 
 use anyhow::{Context, Result, bail, ensure};
@@ -12,7 +12,7 @@ use bucle_tokens::Sampler;
 use clap::{Args, Parser, Subcommand};
 
 #[derive(Parser)]
-#[command(about = "Inkling 2 Mini inference")]
+#[command(about = "Inkling 2 Mini inference", version)]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -111,10 +111,14 @@ enum Device {
 }
 
 #[derive(Args)]
+#[command(group(clap::ArgGroup::new("prompt").required(true).args(["tokens", "tokens_file"])))]
 struct Input {
     model: PathBuf,
-    #[arg(long, required = true, num_args = 1.., value_delimiter = ',')]
+    #[arg(long, num_args = 1.., value_delimiter = ',')]
     tokens: Vec<usize>,
+    /// Read prompt token IDs (comma or whitespace separated) to avoid the Windows command-line limit.
+    #[arg(long, value_name = "PATH")]
+    tokens_file: Option<PathBuf>,
     /// Write contiguous little-endian F32 rows without a header.
     #[arg(long)]
     binary: bool,
@@ -275,8 +279,39 @@ fn write_row(output: &mut impl Write, row: &[f32], binary: bool) -> Result<()> {
     Ok(())
 }
 
+fn read_prompt_tokens(path: &Path) -> Result<Vec<usize>> {
+    let text = std::fs::read_to_string(path)
+        .with_context(|| format!("could not read prompt tokens from {}", path.display()))?;
+    let tokens = text
+        .split(|c: char| c.is_whitespace() || c == ',')
+        .filter(|id| !id.is_empty())
+        .map(|id| {
+            id.parse::<usize>().with_context(|| {
+                format!(
+                    "invalid token ID {id:?} in {}: expected a non-negative integer",
+                    path.display()
+                )
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    ensure!(
+        !tokens.is_empty(),
+        "prompt token file {} is empty",
+        path.display()
+    );
+    Ok(tokens)
+}
+
 fn main() -> Result<()> {
-    let command = Cli::parse().command;
+    let mut command = Cli::parse().command;
+    if let Command::Logits(input)
+    | Command::Decode { input, .. }
+    | Command::Trace(input)
+    | Command::Bench { input, .. } = &mut command
+        && let Some(path) = &input.tokens_file
+    {
+        input.tokens = read_prompt_tokens(path)?;
+    }
     let input = match &command {
         Command::Logits(input)
         | Command::Decode { input, .. }
@@ -582,4 +617,30 @@ fn run(command: &Command, input: &Input, state: &mut impl Inference) -> Result<(
     }
     output.flush()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_prompt_token_file() {
+        let path = std::env::temp_dir().join(format!("bucle-prompt-{}.ids", std::process::id()));
+        std::fs::write(&path, " 13225\t11,\r\n2375,0\n").unwrap();
+        let valid = read_prompt_tokens(&path);
+        std::fs::write(&path, " ,\r\n\t").unwrap();
+        let empty = read_prompt_tokens(&path);
+        std::fs::write(&path, "13225 nope 0\n").unwrap();
+        let invalid = read_prompt_tokens(&path);
+        std::fs::remove_file(&path).unwrap();
+
+        assert_eq!(valid.unwrap(), [13225, 11, 2375, 0]);
+        assert!(empty.unwrap_err().to_string().contains("is empty"));
+        assert!(
+            invalid
+                .unwrap_err()
+                .to_string()
+                .contains("invalid token ID \"nope\"")
+        );
+    }
 }

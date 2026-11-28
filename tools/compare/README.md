@@ -71,6 +71,8 @@ compare-output/llama_route trace MODEL TOKEN_FILE PREFILL_COUNT THREADS UBATCH >
 bucle logits MODEL --binary --routes routes.i32 --tokens ...
 ```
 
+For `logits`, `trace`, `decode`, and `bench`, use `--tokens-file PATH` instead of `--tokens` to read comma- or whitespace-separated IDs without hitting the Windows command-line limit.
+
 `llama_route.cpp` writes the top-8 expert IDs (`ffn_moe_argsort`) as
 little-endian I32 `[token][visit in execution order][8]`. `--routes` replaces
 only Bucle's top-k choice: the mixture weights still come from Bucle's own
