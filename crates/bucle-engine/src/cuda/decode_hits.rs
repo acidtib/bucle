@@ -14,7 +14,7 @@ use cudarc::driver::{
     PinnedHostSlice, PushKernelArg, result, sys,
 };
 
-use crate::{Model, model::Config, tensor::Kind};
+use crate::{Model, model::Config};
 
 use super::{
     Vector, compute_experts,
@@ -22,7 +22,7 @@ use super::{
     expert_cache::{ExpertCache, Key},
     experts::ExpertWork,
     pool::{PeerAccess, Pool},
-    weights::{KIND_MX8_REPACKED, KIND_NL4_REPACKED, KIND_NV4_REPACKED, KIND_Q8_REPACKED},
+    weights::expert_kind,
 };
 
 /// Layer rows can have different lengths. The layout is fixed at load and shared
@@ -802,13 +802,7 @@ impl DecodeHits {
                 });
             }
         }
-        let kind = |kind| match kind {
-            Kind::Q8 => Ok(KIND_Q8_REPACKED),
-            Kind::Nv4 | Kind::GgmlNv4 => Ok(KIND_NV4_REPACKED),
-            Kind::Iq4Nl => Ok(KIND_NL4_REPACKED),
-            Kind::Mx8 => Ok(KIND_MX8_REPACKED),
-            _ => anyhow::bail!("unsupported decode cache format"),
-        };
+        let kind = |kind| expert_kind(kind).context("unsupported decode cache format");
         let layers = model
             .layers
             .iter()

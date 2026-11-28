@@ -186,8 +186,9 @@ use kv_pages::{PeerAttention, PeerSlot, Placement};
 pub use kv_plan::{KvDevice, KvLocation, KvPlan, plan_kv};
 use pool::Pool;
 use weights::{
-    Controller, KIND_F32_COLUMNS, KIND_MX8_REPACKED, KIND_NL4_REPACKED, KIND_NV4_REPACKED,
-    KIND_Q4_K, KIND_Q5_K, KIND_Q5_REPACKED, KIND_Q6_K, KIND_Q8_REPACKED, LayerWeights, Matrix,
+    Controller, KIND_F32_COLUMNS, KIND_IQ2_S, KIND_IQ2_XS, KIND_IQ2_XXS, KIND_IQ3_XXS,
+    KIND_MX8_REPACKED, KIND_NL4_REPACKED, KIND_NV4_REPACKED, KIND_Q4_K, KIND_Q5_K,
+    KIND_Q5_REPACKED, KIND_Q6_K, KIND_Q8_REPACKED, LayerWeights, Matrix,
 };
 
 /// GPU storage for attention projections sourced from Q8_0. Other formats are unchanged.
@@ -1204,7 +1205,8 @@ impl Device {
             &ids,
             &mut out,
             &matrix.kind,
-            &matrix.width
+            &matrix.width,
+            &matrix.rows
         );
         Ok(out)
     }
@@ -1249,6 +1251,10 @@ impl Device {
             KIND_Q6_K => Some(&self.tiled_q6k),
             KIND_NV4_REPACKED => Some(&self.tiled_nv4r),
             KIND_NL4_REPACKED => Some(&self.tiled_nl4r),
+            KIND_IQ2_XXS => Some(&self.tiled_iq2xxs),
+            KIND_IQ2_XS => Some(&self.tiled_iq2xs),
+            KIND_IQ2_S => Some(&self.tiled_iq2s),
+            KIND_IQ3_XXS => Some(&self.tiled_iq3xxs),
             KIND_MX8_REPACKED => Some(&self.tiled_mx8r),
             _ => None,
         }
@@ -1259,24 +1265,30 @@ impl Device {
                 block_dim: (TILE_THREADS, 1, 1),
                 shared_mem_bytes: 0,
             };
-            // Q4_K/Q5_K/Q6_K use the FP32 tiles even with Q8 prefill activations.
-            if self.prefill_activations == PrefillActivations::Q8 && matrix.kind == KIND_Q8_REPACKED
+            let dp4a_kernel = match matrix.kind {
+                KIND_Q8_REPACKED => Some(&self.tiled_q8r_dp4a),
+                KIND_Q4_K => Some(&self.tiled_q4k_dp4a),
+                KIND_Q5_K => Some(&self.tiled_q5k_dp4a),
+                KIND_Q6_K => Some(&self.tiled_q6k_dp4a),
+                _ => None,
+            };
+            if let Some(kernel) =
+                dp4a_kernel.filter(|_| self.prefill_activations == PrefillActivations::Q8)
             {
                 let Q8Activations { codes, scales } = self.quantize_prefill(&input.as_view())?;
-                launch!(
-                    self,
-                    tiled_q8r_dp4a,
-                    config,
-                    &matrix.data,
-                    &codes,
-                    &scales,
-                    &mut out,
-                    &matrix.width,
-                    &matrix.rows,
-                    &rows,
-                    &batch,
-                    &cap
-                );
+                let mut args = self.stream.launch_builder(kernel);
+                args.arg(&matrix.data)
+                    .arg(&codes)
+                    .arg(&scales)
+                    .arg(&mut out)
+                    .arg(&matrix.width)
+                    .arg(&matrix.rows)
+                    .arg(&rows)
+                    .arg(&batch)
+                    .arg(&cap);
+                // SAFETY: matches the dp4a kernels' signature. There is one code
+                // per input value, one scale per 32 values, and `rows` outputs per token.
+                unsafe { args.launch(config) }.context("tiled dp4a projection")?;
                 return Ok(out);
             }
             let mut args = self.stream.launch_builder(kernel);
@@ -1301,6 +1313,10 @@ impl Device {
             KIND_Q6_K => Some((&self.matvec_q6k, &self.matbatch_q6k)),
             KIND_NV4_REPACKED => Some((&self.matvec_nv4r, &self.matbatch_nv4r)),
             KIND_NL4_REPACKED => Some((&self.matvec_nl4r, &self.matbatch_nl4r)),
+            KIND_IQ2_XXS => Some((&self.matvec_iq2xxs, &self.matbatch_iq2xxs)),
+            KIND_IQ2_XS => Some((&self.matvec_iq2xs, &self.matbatch_iq2xs)),
+            KIND_IQ2_S => Some((&self.matvec_iq2s, &self.matbatch_iq2s)),
+            KIND_IQ3_XXS => Some((&self.matvec_iq3xxs, &self.matbatch_iq3xxs)),
             KIND_MX8_REPACKED => Some((&self.matvec_mx8r, &self.matbatch_mx8r)),
             _ => None,
         };
@@ -1458,6 +1474,42 @@ impl Device {
                 &self.experts_batch_nl4r,
                 &self.experts_tiled_nl4r,
             ),
+            KIND_IQ2_XXS => (
+                if shared_input {
+                    &self.experts_shared_iq2xxs
+                } else {
+                    &self.experts_iq2xxs
+                },
+                &self.experts_batch_iq2xxs,
+                &self.experts_tiled_iq2xxs,
+            ),
+            KIND_IQ2_XS => (
+                if shared_input {
+                    &self.experts_shared_iq2xs
+                } else {
+                    &self.experts_iq2xs
+                },
+                &self.experts_batch_iq2xs,
+                &self.experts_tiled_iq2xs,
+            ),
+            KIND_IQ2_S => (
+                if shared_input {
+                    &self.experts_shared_iq2s
+                } else {
+                    &self.experts_iq2s
+                },
+                &self.experts_batch_iq2s,
+                &self.experts_tiled_iq2s,
+            ),
+            KIND_IQ3_XXS => (
+                if shared_input {
+                    &self.experts_shared_iq3xxs
+                } else {
+                    &self.experts_iq3xxs
+                },
+                &self.experts_batch_iq3xxs,
+                &self.experts_tiled_iq3xxs,
+            ),
             KIND_MX8_REPACKED => (
                 if shared_input {
                     &self.experts_shared_mx8r
@@ -1501,6 +1553,10 @@ impl Device {
             let dp4a = match kind {
                 KIND_Q8_REPACKED => Some(&self.experts_tiled_q8r_dp4a),
                 KIND_NV4_REPACKED => Some(&self.experts_tiled_nv4r_dp4a),
+                KIND_IQ2_XXS => Some(&self.experts_tiled_iq2xxs_dp4a),
+                KIND_IQ2_XS => Some(&self.experts_tiled_iq2xs_dp4a),
+                KIND_IQ2_S => Some(&self.experts_tiled_iq2s_dp4a),
+                KIND_IQ3_XXS => Some(&self.experts_tiled_iq3xxs_dp4a),
                 _ => None,
             };
             if let Some(kernel) = dp4a {
@@ -4374,7 +4430,9 @@ impl<'a> CudaState<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::weights::{repack_expert, repack_q8, repacked_len, tests::ggml_q5_values};
+    use super::weights::{
+        repack_expert, repack_expert_part, repack_q8, repacked_len, tests::ggml_q5_values,
+    };
     use super::*;
     use crate::prefill_reference::{E2M1_INT8, quantize_block};
     use crate::tensor::{Kind, Tensor};
@@ -5509,8 +5567,8 @@ mod tests {
         result * factor
     }
 
-    fn assert_prefill_dot(actual: &[f32], expected: &[f64], rows: usize) {
-        assert_eq!(actual.len(), expected.len());
+    fn assert_prefill_dot(actual: &[f32], expected: &[f64], rows: usize, kind: Kind, kernel: &str) {
+        assert_eq!(actual.len(), expected.len(), "{kind:?} {kernel}");
         for (actual, expected) in actual.chunks_exact(rows).zip(expected.chunks_exact(rows)) {
             let squared_error: f64 = actual
                 .iter()
@@ -5520,10 +5578,27 @@ mod tests {
             let squared_norm: f64 = expected.iter().map(|e| e * e).sum();
             assert!(
                 squared_error.sqrt() <= 1e-5 * squared_norm.sqrt(),
-                "relative L2 error {}",
+                "{kind:?} {kernel}: relative L2 error {}",
                 (squared_error / squared_norm).sqrt()
             );
         }
+    }
+
+    fn dequantized_prefill_dot(weights: &[f32], activations: &[(f32, [i8; 32])]) -> f64 {
+        weights
+            .as_chunks::<32>()
+            .0
+            .iter()
+            .zip(activations)
+            .map(|(weights, (scale, codes))| {
+                let dot: f64 = weights
+                    .iter()
+                    .zip(codes)
+                    .map(|(&w, &x)| f64::from(w) * f64::from(x))
+                    .sum();
+                dot * f64::from(*scale)
+            })
+            .sum()
     }
 
     #[test]
@@ -5535,37 +5610,42 @@ mod tests {
         device.prefill_activations = PrefillActivations::Q8;
         let (first, second, rows) = (69u32, 17u32, 67usize);
         let batch = first + second;
-        for (kind, width) in [(Kind::Q8, 1152), (Kind::Nv4, 96)] {
+        for (kind, width) in [(Kind::Q8, 1152), (Kind::Nv4, 96)]
+            .into_iter()
+            .chain(SMALL_IQ.map(|kind| (kind, 512)))
+        {
             let values = samples(71, width * rows);
-            let mut raw = Vec::new();
-            for (r, values) in values.chunks_exact(width).enumerate() {
-                if matches!(kind, Kind::Q8) {
-                    for block in values.as_chunks::<32>().0 {
-                        raw.extend(f16::from_f32(block[0] * 0.01).to_le_bytes());
-                        raw.extend(block.iter().map(|x| (x * 128.0) as i8 as u8));
-                    }
-                } else {
-                    raw.extend((0.5_f32 + r as f32 * 0.03).to_le_bytes());
-                    for block in values.as_chunks::<16>().0 {
-                        raw.push(((block[0].abs() * 128.0) as u8).min(126));
-                        let nibble = |x: f32| ((x + 1.0) * 8.0) as u8 & 15;
-                        raw.extend(
-                            block
-                                .as_chunks::<2>()
-                                .0
-                                .iter()
-                                .map(|&[a, b]| nibble(a) | (nibble(b) << 4)),
-                        );
+            let raw = small_iq_bytes(kind, &values).unwrap_or_else(|| {
+                let mut raw = Vec::new();
+                for (r, values) in values.chunks_exact(width).enumerate() {
+                    if matches!(kind, Kind::Q8) {
+                        for block in values.as_chunks::<32>().0 {
+                            raw.extend(f16::from_f32(block[0] * 0.01).to_le_bytes());
+                            raw.extend(block.iter().map(|x| (x * 128.0) as i8 as u8));
+                        }
+                    } else {
+                        raw.extend((0.5_f32 + r as f32 * 0.03).to_le_bytes());
+                        for block in values.as_chunks::<16>().0 {
+                            raw.push(((block[0].abs() * 128.0) as u8).min(126));
+                            let nibble = |x: f32| ((x + 1.0) * 8.0) as u8 & 15;
+                            raw.extend(
+                                block
+                                    .as_chunks::<2>()
+                                    .0
+                                    .iter()
+                                    .map(|&[a, b]| nibble(a) | (nibble(b) << 4)),
+                            );
+                        }
                     }
                 }
-            }
-            let mut packed = vec![0; raw.len()];
-            let matrix = Matrix {
-                kind: repack_expert(kind, &raw, (width, rows), &mut packed, 1.0)?,
-                data: device.stream.clone_htod(&packed)?,
-                width: width as u32,
-                rows: rows as u32,
-            };
+                raw
+            });
+            let raw_len = raw.len();
+            let (tensor, raw, matrix) = expert_fixture(&device, kind, (width, rows), raw)?;
+            // The independent CPU decoder includes the expert factor and the
+            // sub-block scales. Dequantized IQ weights differ only by FP32 rounding.
+            let iq_weights = is_small_iq(kind).then(|| tensor.values(&raw)).transpose()?;
+            let raw = &raw[..raw_len];
             let input = samples(73, batch as usize * width);
             let expected: Vec<f64> = input
                 .chunks_exact(width)
@@ -5576,22 +5656,31 @@ mod tests {
                         .iter()
                         .map(quantize_block)
                         .collect();
+                    let iq_weights = iq_weights.as_deref();
                     raw.chunks_exact(raw.len() / rows)
-                        .map(move |row| prefill_dot(kind, row, &activations))
+                        .enumerate()
+                        .map(move |(row, bytes)| match iq_weights {
+                            Some(weights) => dequantized_prefill_dot(
+                                &weights[row * width..][..width],
+                                &activations,
+                            ),
+                            None => prefill_dot(kind, bytes, &activations),
+                        })
                 })
                 .collect();
             let input = device.stream.clone_htod(&input)?;
             if matches!(kind, Kind::Q8) {
                 let single = device.mat(&matrix, &input, (batch, true))?;
                 let single = device.stream.clone_dtoh(&single)?;
-                assert_prefill_dot(&single, &expected, rows);
+                assert_prefill_dot(&single, &expected, rows, kind, "tiled_q8r_dp4a");
                 for output in device.mats(&[&matrix, &matrix], &input, (batch, true))? {
                     let actual = device.stream.clone_dtoh(&output)?;
                     assert!(
                         actual
                             .iter()
                             .zip(&single)
-                            .all(|(a, b)| a.to_bits() == b.to_bits())
+                            .all(|(a, b)| a.to_bits() == b.to_bits()),
+                        "{kind:?} tiled_multi_q8r_dp4a differs from tiled_q8r_dp4a"
                     );
                 }
             }
@@ -5616,7 +5705,57 @@ mod tests {
                 (first, 3),
                 (true, false),
             )?;
-            assert_prefill_dot(&device.stream.clone_dtoh(&out)?, &expected, rows);
+            let kernel = match kind {
+                Kind::Q8 => "experts_tiled_q8r_dp4a",
+                Kind::Nv4 => "experts_tiled_nv4r_dp4a",
+                Kind::Iq2Xxs => "experts_tiled_iq2xxs_dp4a",
+                Kind::Iq2Xs => "experts_tiled_iq2xs_dp4a",
+                Kind::Iq2S => "experts_tiled_iq2s_dp4a",
+                Kind::Iq3Xxs => "experts_tiled_iq3xxs_dp4a",
+                _ => unreachable!(),
+            };
+            assert_prefill_dot(
+                &device.stream.clone_dtoh(&out)?,
+                &expected,
+                rows,
+                kind,
+                kernel,
+            );
+        }
+        let width = 768;
+        let input = samples(73, batch as usize * width);
+        let gpu = device.stream.clone_htod(&input)?;
+        for (kind, kernel, block_bytes, scale_offsets) in [
+            (Kind::Q4K, "tiled_q4k_dp4a", 144, &[0, 2][..]),
+            (Kind::Q5K, "tiled_q5k_dp4a", 176, &[0, 2][..]),
+            (Kind::Q6K, "tiled_q6k_dp4a", 210, &[208][..]),
+        ] {
+            let raw = k_dense_bytes(width, rows, block_bytes, scale_offsets);
+            let tensor = Tensor::new(kind, &[width, rows], 0)?;
+            let matrix = device.matrix(&raw, tensor)?;
+            let weights = tensor.values(&raw)?;
+            let expected: Vec<_> = input
+                .chunks_exact(width)
+                .flat_map(|token| {
+                    let activations: Vec<_> = token
+                        .as_chunks::<32>()
+                        .0
+                        .iter()
+                        .map(quantize_block)
+                        .collect();
+                    weights
+                        .chunks_exact(width)
+                        .map(move |row| dequantized_prefill_dot(row, &activations))
+                })
+                .collect();
+            let actual = device.mat(&matrix, &gpu, (batch, true))?;
+            assert_prefill_dot(
+                &device.stream.clone_dtoh(&actual)?,
+                &expected,
+                rows,
+                kind,
+                kernel,
+            );
         }
         Ok(())
     }
@@ -5636,10 +5775,77 @@ mod tests {
             .collect()
     }
 
+    const SMALL_IQ: [Kind; 4] = [Kind::Iq2Xxs, Kind::Iq2Xs, Kind::Iq2S, Kind::Iq3Xxs];
+    const EXPERT_FACTOR: f32 = 0.8123;
+
+    fn is_small_iq(kind: Kind) -> bool {
+        matches!(kind, Kind::Iq2Xxs | Kind::Iq2Xs | Kind::Iq2S | Kind::Iq3Xxs)
+    }
+
+    fn small_iq_bytes(kind: Kind, values: &[f32]) -> Option<Vec<u8>> {
+        let bytes = match kind {
+            Kind::Iq2Xxs => 66,
+            Kind::Iq2Xs => 74,
+            Kind::Iq2S => 82,
+            Kind::Iq3Xxs => 98,
+            _ => return None,
+        };
+        Some(
+            values
+                .as_chunks::<256>()
+                .0
+                .iter()
+                .flat_map(|block| {
+                    f16::from_f32(block[0] * 0.01)
+                        .to_le_bytes()
+                        .into_iter()
+                        .chain(block[1..bytes - 1].iter().map(|x| (x * 127.0) as i8 as u8))
+                })
+                .collect(),
+        )
+    }
+
+    fn q8_expert_bytes(values: &[f32]) -> Vec<u8> {
+        values
+            .as_chunks::<32>()
+            .0
+            .iter()
+            .flat_map(|block| {
+                f16::from_f32(block[0] * 0.01)
+                    .to_le_bytes()
+                    .into_iter()
+                    .chain(block.iter().map(|x| (x * 127.0) as i8 as u8))
+            })
+            .collect()
+    }
+
+    fn expert_fixture(
+        device: &Device,
+        kind: Kind,
+        (width, rows): (usize, usize),
+        mut map: Vec<u8>,
+    ) -> Result<(Tensor, Vec<u8>, Matrix)> {
+        let mut tensor = Tensor::new(kind, &[width, rows, 1], 0)?;
+        let raw_len = map.len();
+        if is_small_iq(kind) {
+            tensor = tensor.with_factors(Tensor::new(Kind::F32, &[1], raw_len)?, 1)?;
+            map.extend(EXPERT_FACTOR.to_le_bytes());
+        }
+        let mut packed = vec![0; repacked_len(kind, raw_len, rows)];
+        let matrix = Matrix {
+            kind: repack_expert_part(tensor, &map, 0, (width, rows), &mut packed)?,
+            data: device.stream.clone_htod(&packed)?,
+            width: width as u32,
+            rows: rows as u32,
+        };
+        Ok((tensor, map, matrix))
+    }
+
     // Two tasks with nonzero second output offset and an empty task like the decode
     // planner emits for misses. Each hit should match the single-matrix launch.
-    fn check_grouped_nl4(
+    fn check_grouped_expert(
         device: &Device,
+        kind: Kind,
         matrix: &Matrix,
         (batch, tiled, shared_input): (u32, bool, bool),
         input: &[f32],
@@ -5674,7 +5880,8 @@ mod tests {
                     .iter()
                     .zip(expected)
                     .all(|(a, b)| a.to_bits() == b.to_bits()),
-                "grouped and single IQ4_NL launches must match bit for bit"
+                "grouped {kind:?} expert (tiled={tiled}, shared_input={shared_input}, activations={:?}) differs from its single-matrix reference",
+                device.prefill_activations
             );
         }
         Ok(())
@@ -5683,13 +5890,9 @@ mod tests {
     #[test]
     #[ignore = "requires a CUDA device"]
     fn native_expert_kernels_match_cpu_and_decode_matches_prefill() -> Result<()> {
-        // 1152 is the expert width that is not a multiple of 256, leaving the NVFP4
-        // and IQ4_NL kernels a partial final step.
-        let width = 1152;
         let rows = 7;
         let batch = 6;
-        let values = samples(31, rows * width);
-        let bytes_of = |kind: Kind| -> Vec<u8> {
+        let bytes_of = |kind: Kind, width: usize, values: &[f32]| -> Vec<u8> {
             values
                 .chunks_exact(width)
                 .enumerate()
@@ -5718,29 +5921,30 @@ mod tests {
                 })
                 .collect()
         };
-        let input = samples(37, batch * width);
         let Some(device) = device()? else {
             return Ok(());
         };
-        for kind in [Kind::Nv4, Kind::Mx8, Kind::Iq4Nl] {
-            let bytes = if matches!(kind, Kind::Iq4Nl) {
-                iq4_nl_bytes(&values)
-            } else {
-                bytes_of(kind)
+        for kind in [Kind::Q8, Kind::Nv4, Kind::Mx8, Kind::Iq4Nl]
+            .into_iter()
+            .chain(SMALL_IQ)
+        {
+            // The small IQ formats require full 256-value blocks. Keep the
+            // partial final warp step at the model's down width for the others.
+            let width = if is_small_iq(kind) { 1280 } else { 1152 };
+            let values = samples(31, rows * width);
+            let input = samples(37, batch * width);
+            let raw = match kind {
+                Kind::Q8 => q8_expert_bytes(&values),
+                Kind::Iq4Nl => iq4_nl_bytes(&values),
+                _ => {
+                    small_iq_bytes(kind, &values).unwrap_or_else(|| bytes_of(kind, width, &values))
+                }
             };
-            let tensor = Tensor::new(kind, &[width, rows], 0)?;
+            let (tensor, bytes, matrix) = expert_fixture(&device, kind, (width, rows), raw)?;
             let expected = input
                 .chunks_exact(width)
                 .map(|token| tensor.matvec(&bytes, token))
                 .collect::<Result<Vec<_>>>()?;
-            let mut packed = vec![0; bytes.len()];
-            let code = repack_expert(kind, &bytes, (width, rows), &mut packed, 1.0)?;
-            let matrix = Matrix {
-                data: device.stream.clone_htod(&packed)?,
-                kind: code,
-                width: width as u32,
-                rows: rows as u32,
-            };
             let all = device.stream.clone_htod(&input)?;
             let batched =
                 device
@@ -5774,24 +5978,24 @@ mod tests {
                     "{kind:?}: decode and prefill rows must match bit for bit"
                 );
             }
-            if matches!(kind, Kind::Iq4Nl) {
-                for shared_input in [false, true] {
-                    check_grouped_nl4(
-                        &device,
-                        &matrix,
-                        (1, false, shared_input),
-                        &input[..width],
-                        &batched[..rows],
-                    )?;
-                }
-                check_grouped_nl4(
+            for shared_input in [false, true] {
+                check_grouped_expert(
                     &device,
+                    kind,
                     &matrix,
-                    (batch as u32, false, false),
-                    &input,
-                    &batched,
+                    (1, false, shared_input),
+                    &input[..width],
+                    &batched[..rows],
                 )?;
             }
+            check_grouped_expert(
+                &device,
+                kind,
+                &matrix,
+                (batch as u32, false, false),
+                &input,
+                &batched,
+            )?;
         }
         Ok(())
     }
@@ -5805,19 +6009,8 @@ mod tests {
         let rows = 70;
         let batch = 70;
         let values = samples(41, rows * width);
-        let q8: Vec<u8> = values
-            .as_chunks::<32>()
-            .0
-            .iter()
-            .flat_map(|block| {
-                let scale = f16::from_f32(block[0] * 0.01);
-                scale
-                    .to_le_bytes()
-                    .into_iter()
-                    .chain(block.iter().map(|x| (x * 127.0) as i8 as u8))
-            })
-            .collect();
-        let native = |kind: Kind| -> Vec<u8> {
+        let q8 = q8_expert_bytes(&values);
+        let native = |kind: Kind, width: usize, values: &[f32]| -> Vec<u8> {
             values
                 .chunks_exact(width)
                 .enumerate()
@@ -5847,33 +6040,46 @@ mod tests {
                 .collect()
         };
         let input = samples(43, batch * width);
-        let Some(device) = device()? else {
+        let Some(mut device) = device()? else {
             return Ok(());
         };
+        device.prefill_activations = PrefillActivations::F32;
         let all = device.stream.clone_htod(&input)?;
-        for kind in [Kind::Q8, Kind::Nv4, Kind::Mx8, Kind::Iq4Nl] {
-            let bytes = match kind {
+        for kind in [Kind::Q8, Kind::Nv4, Kind::Mx8, Kind::Iq4Nl]
+            .into_iter()
+            .chain(SMALL_IQ)
+        {
+            let (width, values, input) = if is_small_iq(kind) {
+                let width = 1280;
+                (width, samples(41, rows * width), samples(43, batch * width))
+            } else {
+                (width, values.clone(), input.clone())
+            };
+            let raw = match kind {
                 Kind::Q8 => q8.clone(),
                 Kind::Iq4Nl => iq4_nl_bytes(&values),
-                _ => native(kind),
+                _ => small_iq_bytes(kind, &values).unwrap_or_else(|| native(kind, width, &values)),
             };
-            let tensor = Tensor::new(kind, &[width, rows], 0)?;
-            let matrix = if matches!(kind, Kind::Q8) {
-                device.matrix(&bytes, tensor)?
-            } else {
-                let mut packed = vec![0; bytes.len()];
-                let code = repack_expert(kind, &bytes, (width, rows), &mut packed, 1.0)?;
-                Matrix {
-                    data: device.stream.clone_htod(&packed)?,
-                    kind: code,
-                    width: width as u32,
-                    rows: rows as u32,
-                }
-            };
+            let (tensor, bytes, matrix) = expert_fixture(&device, kind, (width, rows), raw)?;
+            let all = device.stream.clone_htod(&input)?;
             let tiled =
                 device
                     .stream
                     .clone_dtoh(&device.mat(&matrix, &all, (batch as u32, true))?)?;
+            if matches!(kind, Kind::Q8) {
+                // The grouped launch runs the same tiled body.
+                let grouped = device.mats(&[&matrix, &matrix], &all, (batch as u32, true))?;
+                for output in &grouped {
+                    let output = device.stream.clone_dtoh(output)?;
+                    assert!(
+                        output
+                            .iter()
+                            .zip(&tiled)
+                            .all(|(a, b)| a.to_bits() == b.to_bits()),
+                        "{kind:?}: grouped and single tiled launches must match"
+                    );
+                }
+            }
             let weights = tensor.values(&bytes)?;
             for (token, row) in input.chunks_exact(width).zip(tiled.chunks_exact(rows)) {
                 let expected = tensor.matvec(&bytes, token)?;
@@ -5887,25 +6093,46 @@ mod tests {
                     );
                 }
             }
-            if matches!(kind, Kind::Q8) {
-                // The grouped launch runs the same tiled body.
-                let grouped = device.mats(&[&matrix, &matrix], &all, (batch as u32, true))?;
-                for output in &grouped {
-                    let output = device.stream.clone_dtoh(output)?;
-                    assert_eq!(
-                        output.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
-                        tiled.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
-                        "grouped and single tiled launches must match"
-                    );
-                }
-            } else if matches!(kind, Kind::Iq4Nl) {
-                check_grouped_nl4(
+            check_grouped_expert(
+                &device,
+                kind,
+                &matrix,
+                (batch as u32, true, false),
+                &input,
+                &tiled,
+            )?;
+            if is_small_iq(kind) || matches!(kind, Kind::Iq4Nl) {
+                device.prefill_activations = PrefillActivations::Q8;
+                let reference = if is_small_iq(kind) {
+                    // The compact IQ dp4a kernels round the input to Q8.
+                    // Compare against one task in the same mode for bit identity;
+                    // the FP64 quantized-dot test checks its arithmetic separately.
+                    let (pointer, _) = matrix.data.device_ptr(&device.stream);
+                    let tasks = device.stream.clone_htod(&[pointer, (batch as u64) << 32])?;
+                    let mut out = device.buffer(tiled.len())?;
+                    device.experts(
+                        matrix.kind,
+                        &tasks.as_view(),
+                        &all.as_view(),
+                        &mut out,
+                        (matrix.width, matrix.rows),
+                        (batch as u32, 1),
+                        (true, false),
+                    )?;
+                    device.stream.clone_dtoh(&out)?
+                } else {
+                    // IQ4_NL still uses FP32 activations.
+                    tiled
+                };
+                check_grouped_expert(
                     &device,
+                    kind,
                     &matrix,
                     (batch as u32, true, false),
                     &input,
-                    &tiled,
+                    &reference,
                 )?;
+                device.prefill_activations = PrefillActivations::F32;
             }
         }
         let tensor = Tensor::new(Kind::Q8, &[width, rows], 0)?;
@@ -5958,12 +6185,12 @@ mod tests {
         Ok(())
     }
 
-    fn check_k_dense(kind: Kind, block_bytes: usize, scale_offsets: &[usize]) -> Result<()> {
-        let Some(mut device) = device()? else {
-            return Ok(());
-        };
-        // Two super-blocks per row, with partial row and token tiles.
-        let (width, rows, batch) = (512, 69, 67);
+    fn k_dense_bytes(
+        width: usize,
+        rows: usize,
+        block_bytes: usize,
+        scale_offsets: &[usize],
+    ) -> Vec<u8> {
         let mut bytes: Vec<_> = samples(49, rows * (width / 256) * block_bytes)
             .into_iter()
             .map(|x| ((x + 1.0) * 128.0) as u8)
@@ -5977,6 +6204,16 @@ mod tests {
                 block[offset..offset + 2].copy_from_slice(&scale.to_le_bytes());
             }
         }
+        bytes
+    }
+
+    fn check_k_dense(kind: Kind, block_bytes: usize, scale_offsets: &[usize]) -> Result<()> {
+        let Some(mut device) = device()? else {
+            return Ok(());
+        };
+        // Two super-blocks per row, with partial row and token tiles.
+        let (width, rows, batch) = (512, 69, 67);
+        let bytes = k_dense_bytes(width, rows, block_bytes, scale_offsets);
         let tensor = Tensor::new(kind, &[width, rows], 0)?;
         let matrix = device.matrix(&bytes, tensor)?;
         assert_eq!(matrix.data.len(), bytes.len());
@@ -5994,21 +6231,23 @@ mod tests {
         let projected = device.mat(&matrix, &gpu, (batch as u32, false))?;
         near(&device.stream.clone_dtoh(&projected)?, &expected);
 
-        // The output head also uses untiled projection, with a soft cap.
+        // The output head can project only the vocabulary prefix, with a soft cap.
         let cap = 0.75;
-        let projected = device.project(&matrix, &gpu, (batch as u32, false), rows as u32, cap)?;
-        let capped: Vec<_> = expected.iter().map(|x| cap * (x / cap).tanh()).collect();
+        let prefix = rows - 5;
+        let projected = device.project(&matrix, &gpu, (batch as u32, false), prefix as u32, cap)?;
+        let capped: Vec<_> = expected
+            .chunks_exact(rows)
+            .flat_map(|row| row[..prefix].iter().map(|x| cap * (x / cap).tanh()))
+            .collect();
         near(&device.stream.clone_dtoh(&projected)?, &capped);
 
         let split = 31;
         let first = Tensor::new(kind, &[width, split], 0)?;
         let second = Tensor::new(kind, &[width, rows - split], split * bytes.len() / rows)?;
         let stacked = device.stacked(&bytes, first, second)?;
-        for activations in [PrefillActivations::Q8, PrefillActivations::F32] {
-            device.prefill_activations = activations;
-            let projected = device.mat(&stacked, &gpu, (batch as u32, true))?;
-            near(&device.stream.clone_dtoh(&projected)?, &expected);
-        }
+        device.prefill_activations = PrefillActivations::F32;
+        let projected = device.mat(&stacked, &gpu, (batch as u32, true))?;
+        near(&device.stream.clone_dtoh(&projected)?, &expected);
 
         // Gather checks the decoded weights before multiplications or reductions.
         let embedding = device.matrix_raw(&bytes, tensor)?;

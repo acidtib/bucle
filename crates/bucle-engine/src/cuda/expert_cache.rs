@@ -12,6 +12,7 @@ use rayon::prelude::*;
 
 use crate::{
     Model,
+    gguf::Gguf,
     model::{Config, Layer},
     tensor::{Kind, Tensor},
 };
@@ -24,7 +25,9 @@ use super::{
     host_memory::{GIB, HostMemory, plan_mirror},
     kv_pages::Placement,
     pool::Pool,
-    weights::{KIND_Q8_REPACKED, Matrix, repack_expert_part, repackable, repacked_len},
+    weights::{
+        KIND_Q8_REPACKED, Matrix, expert_kind, repack_expert_part, repackable, repacked_len,
+    },
 };
 
 const MIB: usize = 1024 * 1024;
@@ -1235,20 +1238,42 @@ impl ExpertCache {
         let mut experts_per_layer = Vec::new();
         let mut sizes = Vec::new();
         let mut scratch = 0;
-        for layer in &model.layers {
+        // The model has already attached any scales to its tensors. Read the
+        // names to detect their presence even when all factors equal 1.
+        let gguf = model
+            .experts
+            .is_none()
+            .then(|| Gguf::parse(&model.map))
+            .transpose()?;
+        for (index, layer) in model.layers.iter().enumerate() {
             let count = layer.router.rows();
             ensure!(count != 0, "model layer has no experts");
             experts_per_layer.push(count);
             ensure!(
-                matches!(
-                    layer.gate_up.shape().0,
-                    Kind::Q8 | Kind::Nv4 | Kind::Mx8 | Kind::GgmlNv4 | Kind::Iq4Nl
-                ) && matches!(
-                    layer.down.shape().0,
-                    Kind::Q8 | Kind::Nv4 | Kind::Mx8 | Kind::GgmlNv4 | Kind::Iq4Nl
-                ),
-                "the CUDA expert cache requires Q8_0, NVFP4, MXFP8 or IQ4_NL expert weights"
+                expert_kind(layer.gate_up.shape().0).is_some()
+                    && expert_kind(layer.down.shape().0).is_some(),
+                "unsupported CUDA expert weights: gate/up {:?}, down {:?}",
+                layer.gate_up.shape().0,
+                layer.down.shape().0,
             );
+            if let Some(gguf) = &gguf {
+                for (tensor, name) in [
+                    (layer.gate_up, "ffn_gate_up_exps"),
+                    (layer.down, "ffn_down_exps"),
+                ] {
+                    let format = match tensor.shape().0 {
+                        Kind::Q8 => "Q8_0",
+                        Kind::Iq4Nl => "IQ4_NL",
+                        _ => continue,
+                    };
+                    ensure!(
+                        !gguf
+                            .tensors
+                            .contains_key(format!("blk.{index}.{name}.scale").as_str()),
+                        "{format} experts with a .scale are not supported on CUDA yet"
+                    );
+                }
+            }
             ensure!(
                 repackable(model.config.width) && repackable(layer.expert_width),
                 "the CUDA expert cache requires expert widths divisible by 128"
@@ -2782,6 +2807,29 @@ impl ExpertCache {
     }
 }
 
+struct ExpertTask {
+    gate_up: u64,
+    down: u64,
+    start: u32,
+    count: u32,
+}
+
+impl ExpertTask {
+    fn run_word(&self) -> u64 {
+        u64::from(self.start) | u64::from(self.count) << 32
+    }
+}
+
+/// The CUDA task layout is one matrix base pointer and one packed route run.
+/// Gate/up and down use separate tables, with tasks ordered by launch type.
+fn expert_task_words(tasks: &[Vec<ExpertTask>; 2]) -> Vec<u64> {
+    let ordered = || tasks.iter().flatten();
+    ordered()
+        .flat_map(|task| [task.gate_up, task.run_word()])
+        .chain(ordered().flat_map(|task| [task.down, task.run_word()]))
+        .collect()
+}
+
 /// Launches one device's hits for this visit: hit routes packed expert by expert, so
 /// each cached expert owns one run of gathered rows and each stage is one launch.
 #[allow(clippy::too_many_arguments)]
@@ -2831,14 +2879,18 @@ fn launch_device_hits(
         for (dest, rank) in dest.iter_mut().zip(work.route_positions(group)?) {
             *dest = rank as u32;
         }
-        let run = packed as u64 | (count as u64) << 32;
         let (gate_pointer, _) = slot.gate_up.data.device_ptr(&device.stream);
         let (down_pointer, _) = slot.down.data.device_ptr(&device.stream);
         let set = usize::from(!(tiled && count as u32 >= super::TILED_MIN_BATCH));
         if set == 0 {
             tiled_input_end = packed + count;
         }
-        tasks[set].push((gate_pointer, down_pointer, run));
+        tasks[set].push(ExpertTask {
+            gate_up: gate_pointer,
+            down: down_pointer,
+            start: packed as u32,
+            count: count as u32,
+        });
         widest[set] = widest[set].max(count as u32);
         used.push(index);
         packed += count;
@@ -2858,11 +2910,7 @@ fn launch_device_hits(
         .as_slice()?
         .get(..packed as usize)
         .context("GPU expert ranks")?;
-    let ordered = || tasks.iter().flatten();
-    let words: Vec<u64> = ordered()
-        .flat_map(|&(gate, _, run)| [gate, run])
-        .chain(ordered().flat_map(|&(_, down, run)| [down, run]))
-        .collect();
+    let words = expert_task_words(&tasks);
     let shared_input = decode.is_some();
     let ordinary_words;
     let gathered;
@@ -3223,6 +3271,84 @@ mod tests {
     use super::super::weights::repack_expert;
 
     use super::*;
+
+    #[test]
+    fn grouped_iq_task_words_preserve_matrix_plane_offsets() -> Result<()> {
+        let (width, rows) = (512, 3);
+        let blocks = rows * (width / 256);
+        let base = 0x1_0000_0000u64;
+        for (kind, block_bytes) in [
+            (Kind::Iq2Xxs, 66),
+            (Kind::Iq2Xs, 74),
+            (Kind::Iq2S, 82),
+            (Kind::Iq3Xxs, 98),
+        ] {
+            let slot_bytes = repacked_len(kind, blocks * block_bytes, rows);
+            // Two experts, each with a gate/up and a down matrix. Give each matrix
+            // distinct bytes/factors so swapping any base pointers is observable.
+            let mut slots = vec![0; 4 * slot_bytes];
+            let mut originals = Vec::new();
+            for (matrix, slot) in slots.chunks_exact_mut(slot_bytes).enumerate() {
+                let raw: Vec<_> = (0..blocks * block_bytes)
+                    .map(|byte| (byte + 17 * matrix) as u8)
+                    .collect();
+                let factor = 0.5 + matrix as f32 * 0.25;
+                repack_expert(kind, &raw, (width, rows), slot, factor)?;
+                originals.push((raw, factor.to_le_bytes()));
+            }
+            let pointer = |matrix: usize| base + (matrix * slot_bytes) as u64;
+            let words = expert_task_words(&[
+                vec![ExpertTask {
+                    gate_up: pointer(2),
+                    down: pointer(3),
+                    start: 7,
+                    count: 69,
+                }],
+                vec![ExpertTask {
+                    gate_up: pointer(0),
+                    down: pointer(1),
+                    start: 0,
+                    count: 7,
+                }],
+            ]);
+            assert_eq!(words.len(), 8);
+            for (task, (matrix, run)) in words.as_chunks::<2>().0.iter().zip([
+                (2, (69u64 << 32) | 7),
+                (0, 7u64 << 32),
+                (3, (69u64 << 32) | 7),
+                (1, 7u64 << 32),
+            ]) {
+                let [ptr, task_run] = *task;
+                assert_eq!(task_run, run, "{kind:?}, matrix {matrix}");
+                let offset = (ptr - base) as usize;
+                let (raw, factor) = &originals[matrix];
+                // These are the single-matrix layout offsets; none include the
+                // packed route start from the grouped task's second word.
+                let payload = offset + rows * 4;
+                let scales = payload + blocks * (block_bytes - 2);
+                assert_eq!(
+                    &slots[offset..payload],
+                    factor.repeat(rows),
+                    "{kind:?}, matrix {matrix}"
+                );
+                for (block, bytes) in raw.chunks_exact(block_bytes).enumerate() {
+                    let code = payload + block * (block_bytes - 2);
+                    let scale = scales + block * 2;
+                    assert_eq!(
+                        &slots[code..code + block_bytes - 2],
+                        &bytes[2..],
+                        "{kind:?}, matrix {matrix}, block {block}"
+                    );
+                    assert_eq!(
+                        &slots[scale..scale + 2],
+                        &bytes[..2],
+                        "{kind:?}, matrix {matrix}, block {block}"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn prefetch_uses_staged_fraction_over_the_chunks_planned_visits() {
@@ -4011,22 +4137,23 @@ mod tests {
         work.merge(width, top, &scales, &[None, None], &mut expected)?;
 
         let cached = 0;
-        let gate_gpu = Tensor::new(
-            Kind::Q8,
-            &[width, hidden * 2],
-            cached * 34 * hidden * 2 * width / 32,
-        )?;
-        let down_gpu = Tensor::new(
-            Kind::Q8,
-            &[hidden, width],
-            down.range().start + cached * 34 * width * hidden / 32,
-        )?;
+        let expert_matrix = |tensor: Tensor, (width, rows): (usize, usize)| -> Result<Matrix> {
+            let raw_len = tensor.range().len() / top;
+            let mut packed = vec![0; repacked_len(Kind::Q8, raw_len, rows)];
+            let kind = repack_expert_part(tensor, &bytes, cached, (width, rows), &mut packed)?;
+            Ok(Matrix {
+                data: device.stream.clone_htod(&packed)?,
+                kind,
+                width: width as u32,
+                rows: rows as u32,
+            })
+        };
         let mut cache = ExpertCache {
             policy: Policy::new([top], vec![Some(0)], vec![vec![0]], vec![0]),
             slots: vec![Some(Slot {
                 device: 0,
-                gate_up: device.matrix(&bytes, gate_gpu)?,
-                down: device.matrix(&bytes, down_gpu)?,
+                gate_up: expert_matrix(gate, (width, hidden * 2))?,
+                down: expert_matrix(down, (hidden, width))?,
                 content: Some((0, cached)),
                 ready: None,
                 uploaded_token: 0,

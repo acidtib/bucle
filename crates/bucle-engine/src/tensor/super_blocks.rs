@@ -153,115 +153,123 @@ fn scale_nibble(byte: u8, group: usize) -> f32 {
     f32::from((byte >> (4 * group)) & 15)
 }
 
-fn iq2_xxs(block: &[u8]) -> Option<[f32; VALUES]> {
-    let (d, quants) = block.split_first_chunk::<2>()?;
-    let d = half_scale(d);
-    let mut values = [0.0; VALUES];
-    for (out, packed) in values
-        .as_chunks_mut::<32>()
-        .0
-        .iter_mut()
-        .zip(quants.as_chunks::<8>().0)
-    {
+// The scalar decoder and AVX2 tiles read the same grid, sign and scale for
+// every eight-weight group. Keep the packed field interpretation here.
+#[inline]
+pub(super) fn iq2_xxs_groups(block: &[u8; 66], mut group: impl FnMut(u64, u8, f32)) {
+    let [lo, hi, quants @ ..] = block;
+    let d = half_scale(&[*lo, *hi]);
+    for packed in quants.as_chunks::<8>().0 {
         let [g0, g1, g2, g3, b0, b1, b2, b3] = *packed;
         let word = u32::from_le_bytes([b0, b1, b2, b3]);
         let scale = d * (0.5 + (word >> 28) as f32) * 0.25;
-        for (group, (out, index)) in out
-            .as_chunks_mut::<8>()
-            .0
-            .iter_mut()
-            .zip([g0, g1, g2, g3])
-            .enumerate()
-        {
-            signed_grid(
-                out,
+        for (index_in_chunk, index) in [g0, g1, g2, g3].into_iter().enumerate() {
+            group(
                 at(&IQ2XXS_GRID, usize::from(index)),
-                packed_signs(word, group),
+                packed_signs(word, index_in_chunk),
                 scale,
             );
         }
     }
-    Some(values)
 }
 
-fn iq2_xs(block: &[u8]) -> Option<[f32; VALUES]> {
-    let (d, block) = block.split_first_chunk::<2>()?;
-    let (quants, scales) = block.split_first_chunk::<64>()?;
-    let d = half_scale(d);
-    let mut values = [0.0; VALUES];
-    for (group, (out, &packed)) in values
-        .as_chunks_mut::<8>()
-        .0
-        .iter_mut()
-        .zip(quants.as_chunks::<2>().0)
-        .enumerate()
-    {
-        let code = u16::from_le_bytes(packed);
-        let scale = d * (0.5 + scale_nibble(at(scales, group / 4), (group / 2) % 2)) * 0.25;
-        signed_grid(
-            out,
-            at(&IQ2XS_GRID, usize::from(code & 511)),
-            at(&KSIGNS_IQ2XS, usize::from(code >> 9)),
-            scale,
-        );
+#[inline]
+pub(super) fn iq2_xs_groups(block: &[u8; 74], mut group: impl FnMut(u64, u8, f32)) {
+    let [lo, hi, packed @ ..] = block;
+    let (quants, scales) = packed.split_at(64);
+    let d = half_scale(&[*lo, *hi]);
+    for (&scales, quants) in scales.iter().zip(quants.as_chunks::<8>().0) {
+        for (sub, quants) in quants.as_chunks::<4>().0.iter().enumerate() {
+            let scale = d * (0.5 + scale_nibble(scales, sub)) * 0.25;
+            for &packed in quants.as_chunks::<2>().0 {
+                let code = u16::from_le_bytes(packed);
+                group(
+                    at(&IQ2XS_GRID, usize::from(code & 511)),
+                    at(&KSIGNS_IQ2XS, usize::from(code >> 9)),
+                    scale,
+                );
+            }
+        }
     }
-    Some(values)
 }
 
-fn iq2_s(block: &[u8]) -> Option<[f32; VALUES]> {
-    let (d, block) = block.split_first_chunk::<2>()?;
-    let (low, block) = block.split_first_chunk::<32>()?;
-    let (signs, block) = block.split_first_chunk::<32>()?;
-    let (high, scales) = block.split_first_chunk::<8>()?;
-    let d = half_scale(d);
-    let mut values = [0.0; VALUES];
-    for (group, ((out, &low), &signs)) in values
-        .as_chunks_mut::<8>()
-        .0
-        .iter_mut()
-        .zip(low)
-        .zip(signs)
-        .enumerate()
+#[inline]
+pub(super) fn iq2_s_groups(block: &[u8; 82], mut group: impl FnMut(u64, u8, f32)) {
+    let [lo, hi, packed @ ..] = block;
+    let (low, packed) = packed.split_at(32);
+    let (signs, packed) = packed.split_at(32);
+    let (high, scales) = packed.split_at(8);
+    let d = half_scale(&[*lo, *hi]);
+    for (((&high, &scales), low), signs) in high
+        .iter()
+        .zip(scales)
+        .zip(low.as_chunks::<4>().0)
+        .zip(signs.as_chunks::<4>().0)
     {
-        let high = (at(high, group / 4) >> (2 * (group % 4))) & 3;
-        let index = usize::from(low) | (usize::from(high) << 8);
-        let scale = d * (0.5 + scale_nibble(at(scales, group / 4), (group / 2) % 2)) * 0.25;
-        signed_grid(out, at(&IQ2S_GRID, index), signs, scale);
+        for (index_in_chunk, (&low, &signs)) in low.iter().zip(signs).enumerate() {
+            let high = (high >> (2 * index_in_chunk)) & 3;
+            let index = usize::from(low) | (usize::from(high) << 8);
+            let scale = d * (0.5 + scale_nibble(scales, index_in_chunk / 2)) * 0.25;
+            group(at(&IQ2S_GRID, index), signs, scale);
+        }
     }
-    Some(values)
 }
 
-fn iq3_xxs(block: &[u8]) -> Option<[f32; VALUES]> {
-    let (d, block) = block.split_first_chunk::<2>()?;
-    let (quants, scales_and_signs) = block.split_first_chunk::<64>()?;
-    let d = half_scale(d);
-    let mut values = [0.0; VALUES];
-    for ((out, quants), &packed) in values
-        .as_chunks_mut::<32>()
+#[inline]
+pub(super) fn iq3_xxs_groups(block: &[u8; 98], mut group: impl FnMut(u64, u8, f32)) {
+    let [lo, hi, packed @ ..] = block;
+    let (quants, scales_and_signs) = packed.split_at(64);
+    let d = half_scale(&[*lo, *hi]);
+    for (quants, &packed) in quants
+        .as_chunks::<8>()
         .0
-        .iter_mut()
-        .zip(quants.as_chunks::<8>().0)
+        .iter()
         .zip(scales_and_signs.as_chunks::<4>().0)
     {
         let word = u32::from_le_bytes(packed);
         let scale = d * (0.5 + (word >> 28) as f32) * 0.5;
-        for (group, (out, &[first, second])) in out
-            .as_chunks_mut::<8>()
-            .0
-            .iter_mut()
-            .zip(quants.as_chunks::<2>().0)
-            .enumerate()
-        {
+        for (index_in_chunk, &[first, second]) in quants.as_chunks::<2>().0.iter().enumerate() {
             let first = at(&IQ3XXS_GRID, usize::from(first));
             let second = at(&IQ3XXS_GRID, usize::from(second));
-            signed_grid(
-                out,
+            group(
                 grid_pair(first, second),
-                packed_signs(word, group),
+                packed_signs(word, index_in_chunk),
                 scale,
             );
         }
     }
+}
+
+fn write_iq_groups(values: &mut [f32; VALUES]) -> impl FnMut(u64, u8, f32) + '_ {
+    let mut outputs = values.as_chunks_mut::<8>().0.iter_mut();
+    move |grid, signs, scale| {
+        if let Some(out) = outputs.next() {
+            signed_grid(out, grid, signs, scale);
+        }
+    }
+}
+
+fn iq2_xxs(block: &[u8]) -> Option<[f32; VALUES]> {
+    let mut values = [0.0; VALUES];
+    iq2_xxs_groups(block.try_into().ok()?, write_iq_groups(&mut values));
+    Some(values)
+}
+
+fn iq2_xs(block: &[u8]) -> Option<[f32; VALUES]> {
+    let mut values = [0.0; VALUES];
+    iq2_xs_groups(block.try_into().ok()?, write_iq_groups(&mut values));
+    Some(values)
+}
+
+fn iq2_s(block: &[u8]) -> Option<[f32; VALUES]> {
+    let mut values = [0.0; VALUES];
+    iq2_s_groups(block.try_into().ok()?, write_iq_groups(&mut values));
+    Some(values)
+}
+
+fn iq3_xxs(block: &[u8]) -> Option<[f32; VALUES]> {
+    let mut values = [0.0; VALUES];
+    iq3_xxs_groups(block.try_into().ok()?, write_iq_groups(&mut values));
     Some(values)
 }
 

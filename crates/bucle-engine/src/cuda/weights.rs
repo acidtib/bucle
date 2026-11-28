@@ -31,20 +31,156 @@ pub(super) const KIND_NL4_REPACKED: u32 = 8;
 /// then fifth-bit masks (one LE u32 per 32 values, first value in bit 0),
 /// then one FP16 scale per 32 values. Codes decode as (code - 16) * scale.
 pub(super) const KIND_Q5_REPACKED: u32 = 9;
-/// Q4_K in GGUF row-major order: 144 bytes per 256 values, with FP16 scale
-/// and minimum, 12 packed scale/min bytes, then 128 nibble bytes.
+/// Q4_K: row-major planes, with 128 code bytes then 16 scale bytes per 256
+/// values. Each code word holds eight low nibbles (columns 0..4 in the low
+/// nibbles of its four bytes, columns 4..8 in the high nibbles). The scale
+/// record is four LE u32s: the two GGUF FP16 factors, the low scale nibbles,
+/// the low minimum nibbles, and the high two bits of each (scales before minima).
 pub(super) const KIND_Q4_K: u32 = 10;
-/// Q5_K: the Q4_K layout with 32 high-bit bytes before the nibble bytes
-/// (176 bytes per block).
+/// Q5_K: Q4_K with an extra plane between the nibbles and scale records.
+/// Each 32-value group has a LE u32 of high bits: byte `i` holds the high
+/// bit of columns `i, i+4, ...` in increasing bit order.
 pub(super) const KIND_Q5_K: u32 = 11;
-/// Q6_K in GGUF row-major order: 210 bytes per 256 values, with 128 low-bit
-/// bytes, 64 high-bit bytes, 16 signed scale codes, then the FP16 scale.
+/// Q6_K: same nibble plane, with a LE u32 of high bits per 16 values
+/// (two bits per code, interleaved as in Q5_K). Then come the signed scale
+/// bytes (one per 16 values) and the original FP16 factors (one per 256).
+/// The unsigned six-bit code is biased by 32.
 pub(super) const KIND_Q6_K: u32 = 12;
+/// IQ2_XXS: FP32 row factors; 64 packed bytes per block (grid indices and
+/// sign/scale words in GGUF order); then one FP16 scale per 256-value block.
+pub(super) const KIND_IQ2_XXS: u32 = 13;
+/// IQ2_XS: FP32 row factors; 72 packed bytes per block (grid/sign codes and
+/// scale nibbles in GGUF order); then one FP16 scale per 256-value block.
+pub(super) const KIND_IQ2_XS: u32 = 14;
+/// IQ2_S: FP32 row factors; 80 packed bytes per block (low grid indices,
+/// signs, high grid bits, scale nibbles); then one FP16 scale per 256-value block.
+pub(super) const KIND_IQ2_S: u32 = 15;
+/// IQ3_XXS: FP32 row factors; 96 packed bytes per block (grid indices then
+/// sign/scale words); then one FP16 scale per 256-value block.
+pub(super) const KIND_IQ3_XXS: u32 = 16;
 /// Widest F32 matrix that `Device::stacked` stores column-major.
 const NARROW_WIDTH: usize = 128;
 const Q8_BLOCK: usize = 32;
 const Q8_BLOCK_BYTES: usize = 34;
 const Q5_BLOCK_BYTES: usize = 22;
+
+/// Rearrange the GGUF bits for word loads without expanding the matrix.
+fn repack_k(raw: &[u8], kind: u32) -> Result<Vec<u8>> {
+    let (high_bytes, scale_bytes) = match kind {
+        KIND_Q4_K => (0, 16),
+        KIND_Q5_K => (32, 16),
+        KIND_Q6_K => (64, 18),
+        _ => anyhow::bail!("invalid K-quant repack kind"),
+    };
+    let block_bytes = 128 + high_bytes + scale_bytes;
+    ensure!(
+        raw.len().is_multiple_of(block_bytes),
+        "truncated K-quant block"
+    );
+    let blocks = raw.len() / block_bytes;
+    let mut packed = vec![0; raw.len()];
+    let (low_plane, tail) = packed.split_at_mut(128 * blocks);
+    let (high_plane, metadata) = tail.split_at_mut(high_bytes * blocks);
+    let (scales, bases) = if kind == KIND_Q6_K {
+        metadata.split_at_mut(16 * blocks)
+    } else {
+        metadata.split_at_mut(metadata.len())
+    };
+
+    for (index, ((block, low_out), scale_out)) in raw
+        .chunks_exact(block_bytes)
+        .zip(low_plane.as_chunks_mut::<128>().0)
+        .zip(scales.as_chunks_mut::<16>().0)
+        .enumerate()
+    {
+        let (low, high) = if kind == KIND_Q6_K {
+            let (low, extra) = block.split_first_chunk::<128>().context("Q6_K low bits")?;
+            let (high, metadata) = extra.split_first_chunk::<64>().context("Q6_K high bits")?;
+            let (scale, base) = metadata.split_first_chunk::<16>().context("Q6_K scales")?;
+            scale_out.copy_from_slice(scale);
+            bases
+                .get_mut(index * 2..index * 2 + 2)
+                .context("Q6_K factor")?
+                .copy_from_slice(base);
+            (low, high.as_slice())
+        } else {
+            let (metadata, codes) = block.split_first_chunk::<16>().context("K-quant scales")?;
+            let (high, low) = codes
+                .split_last_chunk::<128>()
+                .context("K-quant low bits")?;
+            repack_k_affine_scales(metadata, scale_out);
+            (low, high)
+        };
+
+        let group_width = if kind == KIND_Q6_K { 16 } else { 32 };
+        let high_bits = if kind == KIND_Q6_K { 2 } else { 1 };
+        let high_out = high_plane
+            .get_mut(index * high_bytes..(index + 1) * high_bytes)
+            .context("K-quant high plane")?;
+        for (word, out) in low_out.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let first = word * 8;
+            for (byte, out) in out.iter_mut().enumerate() {
+                let column = first + byte;
+                let (offset, shift) = if kind == KIND_Q6_K {
+                    (column / 128 * 64 + column % 64, column % 128 / 64 * 4)
+                } else {
+                    (column / 64 * 32 + column % 32, column % 64 / 32 * 4)
+                };
+                let lo = *low.get(offset).context("K-quant nibble")? >> shift;
+                let hi = *low.get(offset + 4).context("K-quant nibble")? >> shift;
+                *out = (lo & 15) | (hi << 4);
+            }
+        }
+        for (group, word) in high_out.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let mut packed_high = 0u32;
+            for column in 0..group_width {
+                let (offset, shift) = if kind == KIND_Q6_K {
+                    (group / 8 * 32 + group % 2 * 16 + column, group % 8 / 2 * 2)
+                } else {
+                    (column, group)
+                };
+                let bits = (*high.get(offset).context("K-quant high code")? >> shift)
+                    & ((1 << high_bits) - 1);
+                packed_high |= u32::from(bits) << (column % 4 * 8 + column / 4 * high_bits);
+            }
+            *word = packed_high.to_le_bytes();
+        }
+    }
+    Ok(packed)
+}
+
+fn repack_k_affine_scales(input: &[u8; 16], out: &mut [u8; 16]) {
+    let [d0, d1, m0, m1, a, b, c, d, e, f, g, h, i, j, k, l] = *input;
+    let mut scale_low = 0u32;
+    let mut min_low = 0u32;
+    let mut high = 0u32;
+    let first = [a, b, c, d].into_iter().zip([e, f, g, h]);
+    let last = [a, b, c, d]
+        .into_iter()
+        .zip([e, f, g, h])
+        .zip([i, j, k, l])
+        .map(|((scale, minimum), low)| {
+            (
+                (low & 15) | ((scale >> 6) << 4),
+                (low >> 4) | ((minimum >> 6) << 4),
+            )
+        });
+    for (group, (scale, minimum)) in first.chain(last).enumerate() {
+        scale_low |= u32::from(scale & 15) << (4 * group);
+        min_low |= u32::from(minimum & 15) << (4 * group);
+        high |=
+            (u32::from((scale >> 4) & 3) | (u32::from((minimum >> 4) & 3) << 16)) << (2 * group);
+    }
+    out.copy_from_slice(
+        [
+            [d0, d1, m0, m1],
+            scale_low.to_le_bytes(),
+            min_low.to_le_bytes(),
+            high.to_le_bytes(),
+        ]
+        .as_flattened(),
+    );
+}
 
 /// Whether a Q8_0 matrix of this width can use the repacked projection kernels,
 /// where each warp step covers 128 values.
@@ -110,13 +246,33 @@ fn repack_mx8(raw: &[u8], width: usize, rows: usize, out: &mut [u8]) -> Result<(
     Ok(())
 }
 
-/// Bytes of an expert matrix once repacked: `GgmlNv4` gains the per-row factor that
-/// `Nv4` rows carry and the device layout expects. IQ4_NL only rearranges its
-/// 18 bytes per block, so its length is unchanged.
+/// Bytes of an expert matrix once repacked, including any added FP32 row factors.
 pub(super) fn repacked_len(kind: Kind, raw_len: usize, rows: usize) -> usize {
     match kind {
-        Kind::GgmlNv4 => raw_len + 4 * rows,
+        Kind::GgmlNv4 | Kind::Iq2Xxs | Kind::Iq2Xs | Kind::Iq2S | Kind::Iq3Xxs => {
+            raw_len + 4 * rows
+        }
         _ => raw_len,
+    }
+}
+
+pub(super) fn expert_kind(kind: Kind) -> Option<u32> {
+    Some(match kind {
+        Kind::Q8 => KIND_Q8_REPACKED,
+        Kind::Nv4 | Kind::GgmlNv4 => KIND_NV4_REPACKED,
+        Kind::Mx8 => KIND_MX8_REPACKED,
+        Kind::Iq4Nl => KIND_NL4_REPACKED,
+        Kind::Iq2Xxs => KIND_IQ2_XXS,
+        Kind::Iq2Xs => KIND_IQ2_XS,
+        Kind::Iq2S => KIND_IQ2_S,
+        Kind::Iq3Xxs => KIND_IQ3_XXS,
+        _ => return None,
+    })
+}
+
+fn write_factors(out: &mut [u8], factor: f32) {
+    for row in out.as_chunks_mut::<4>().0 {
+        *row = factor.to_le_bytes();
     }
 }
 
@@ -190,8 +346,39 @@ fn repack_nl4(raw: &[u8], width: usize, rows: usize, out: &mut [u8]) -> Result<(
     Ok(())
 }
 
+/// Move the FP16 scales out of the IQ blocks so packed words stay aligned without
+/// padding each block. The factor plane goes first so it too is always aligned.
+fn repack_iq<const BYTES: usize>(
+    raw: &[u8],
+    width: usize,
+    rows: usize,
+    out: &mut [u8],
+    factor: f32,
+) -> Result<()> {
+    let blocks = rows * (width / 256);
+    ensure!(
+        width.is_multiple_of(256) && raw.len() == blocks * BYTES,
+        "IQ expert repack shape mismatch"
+    );
+    let (factors, out) = out.split_at_mut(rows * 4);
+    let (quants, scales) = out.split_at_mut(blocks * (BYTES - 2));
+    for ((block, quants), scale) in raw
+        .as_chunks::<BYTES>()
+        .0
+        .iter()
+        .zip(quants.chunks_exact_mut(BYTES - 2))
+        .zip(scales.as_chunks_mut::<2>().0)
+    {
+        let (d, packed) = block.split_at(2);
+        scale.copy_from_slice(d);
+        quants.copy_from_slice(packed);
+    }
+    write_factors(factors, factor);
+    Ok(())
+}
+
 /// Repack an expert matrix for the device kernels, returning the device layout code.
-/// `factor` is the expert's factor for `GgmlNv4` and unused otherwise.
+/// `factor` is used by `GgmlNv4` and the compact IQ formats.
 pub(super) fn repack_expert(
     kind: Kind,
     raw: &[u8],
@@ -199,14 +386,24 @@ pub(super) fn repack_expert(
     out: &mut [u8],
     factor: f32,
 ) -> Result<u32> {
+    let code = expert_kind(kind).with_context(|| format!("unsupported expert format {kind:?}"))?;
+    ensure!(
+        out.len() == repacked_len(kind, raw.len(), rows),
+        "expert repack size mismatch"
+    );
     match kind {
-        Kind::Q8 => repack_q8(raw, width, rows, out).map(|()| KIND_Q8_REPACKED),
-        Kind::Nv4 => repack_nv4(raw, width, rows, out).map(|()| KIND_NV4_REPACKED),
-        Kind::GgmlNv4 => repack_ggml_nv4(raw, width, rows, out, factor).map(|()| KIND_NV4_REPACKED),
-        Kind::Mx8 => repack_mx8(raw, width, rows, out).map(|()| KIND_MX8_REPACKED),
-        Kind::Iq4Nl => repack_nl4(raw, width, rows, out).map(|()| KIND_NL4_REPACKED),
+        Kind::Q8 => repack_q8(raw, width, rows, out)?,
+        Kind::Iq4Nl => repack_nl4(raw, width, rows, out)?,
+        Kind::Nv4 => repack_nv4(raw, width, rows, out)?,
+        Kind::GgmlNv4 => repack_ggml_nv4(raw, width, rows, out, factor)?,
+        Kind::Mx8 => repack_mx8(raw, width, rows, out)?,
+        Kind::Iq2Xxs => repack_iq::<66>(raw, width, rows, out, factor)?,
+        Kind::Iq2Xs => repack_iq::<74>(raw, width, rows, out, factor)?,
+        Kind::Iq2S => repack_iq::<82>(raw, width, rows, out, factor)?,
+        Kind::Iq3Xxs => repack_iq::<98>(raw, width, rows, out, factor)?,
         _ => anyhow::bail!("unsupported expert format {kind:?}"),
     }
+    Ok(code)
 }
 
 /// Both upload paths use the same bytes and factor from the mapped expert tensor.
@@ -431,7 +628,7 @@ impl Device {
         })
     }
 
-    /// Upload a matrix in its GGUF layout, as the row-gather kernel expects.
+    /// Upload a gatherable matrix. K-quants share a repack with the projection kernels.
     pub(super) fn matrix_raw(&self, map: &[u8], tensor: Tensor) -> Result<Matrix> {
         let (kind, width, rows) = tensor.shape();
         let kind = match kind {
@@ -448,10 +645,14 @@ impl Device {
             Kind::Iq4Nl => anyhow::bail!("IQ4_NL is not supported for dense CUDA matrices"),
             other => anyhow::bail!("{other:?} is not supported for dense CUDA matrices yet"),
         };
+        let raw = map.get(tensor.range()).context("invalid tensor range")?;
+        let data = if matches!(kind, KIND_Q4_K | KIND_Q5_K | KIND_Q6_K) {
+            self.stream.clone_htod(&repack_k(raw, kind)?)?
+        } else {
+            self.stream.clone_htod(raw)?
+        };
         Ok(Matrix {
-            data: self
-                .stream
-                .clone_htod(map.get(tensor.range()).context("invalid tensor range")?)?,
+            data,
             kind,
             width: u32::try_from(width).context("CUDA matrix is too wide")?,
             rows: u32::try_from(rows).context("CUDA matrix has too many rows")?,
@@ -663,7 +864,7 @@ pub(super) mod tests {
         assert_eq!(len, rows * blocks * 18);
         let mut packed = vec![0; len];
         assert_eq!(
-            repack_expert(Kind::Iq4Nl, &raw, (width, rows), &mut packed, f32::NAN)?,
+            repack_expert(Kind::Iq4Nl, &raw, (width, rows), &mut packed, 1.0)?,
             KIND_NL4_REPACKED
         );
         let (values, scales) = packed.split_at(rows * width / 2);
