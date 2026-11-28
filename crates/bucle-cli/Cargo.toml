@@ -14,6 +14,7 @@ cuda = ["bucle-engine/cuda", "dep:cudarc", "dep:tiny_http"]
 [dependencies]
 anyhow = "1"
 bucle-engine = { path = "../bucle-engine" }
+bucle-pool = { path = "../bucle-pool" }
 bucle-tokens = { path = "../bucle-tokens" }
 clap = { version = "4", features = ["derive"] }
 cudarc = { version = "0.19.10", optional = true, default-features = false, features = ["std", "driver", "cuda-12090", "fallback-dynamic-loading"] }

@@ -2,6 +2,7 @@ mod draft_depth;
 #[cfg(feature = "cuda")]
 mod http;
 pub mod hub;
+pub mod pool;
 #[cfg(feature = "cuda")]
 mod session;
 #[cfg(feature = "cuda")]

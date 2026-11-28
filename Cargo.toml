@@ -1,3 +1,3 @@
 [workspace]
-members = ["crates/bucle-engine", "crates/bucle-tokens", "crates/bucle-cli"]
+members = ["crates/bucle-engine", "crates/bucle-tokens", "crates/bucle-cli", "crates/bucle-pool"]
 resolver = "3"

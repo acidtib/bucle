@@ -148,11 +148,25 @@ same pool planner.
 
 Generation is greedy by default.
 
+## Pools
+
+On the owner machine, run `bucle pool create` (or pass `--addr HOST:PORT` to
+advertise a specific LAN address), then keep `bucle pool serve` running. In
+another shell, use `bucle pool token` to issue a one-use token valid for one hour
+by default. On the second machine, run `bucle pool join TOKEN`.
+
+`bucle pool status` lists the members and their devices. On the owner machine,
+use `bucle pool rename NODE NAME` or `bucle pool revoke NODE`, with a member
+name or a unique node ID prefix. A revoked node's next status request is refused.
+The pool connection carries only enrollment and membership. Every message is
+authenticated, but nothing is encrypted yet (#67), so use it on a trusted LAN.
+
 ## Layout
 
 - `crates/bucle-engine` loads the model, runs the CPU reference and the CUDA backend.
 - `crates/bucle-tokens` renders prompts, tokenizes, samples and streams text.
 - `crates/bucle-cli` builds the `bucle` command and the server.
+- `crates/bucle-pool` holds node identity, the owner-signed pool membership and join tokens.
 
 ## Docs
 

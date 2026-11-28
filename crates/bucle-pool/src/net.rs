@@ -1,0 +1,304 @@
+//! Blocking TCP enrollment and membership fetch. Only token proofs travel on the wire.
+
+use std::borrow::Cow;
+use std::io::{self, BufRead, BufReader, Write};
+use std::net::{TcpListener, TcpStream, ToSocketAddrs};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    ConnectProof, Device, JoinRequest, JoinToken, NodeIdentity, Nonce, PoolDir, PoolError, Result,
+    SignedMembership, VerifiedMembership, generate_nonce, json,
+};
+
+const LINE_LIMIT: usize = 64 * 1024;
+const TIMEOUT: Duration = Duration::from_secs(10);
+
+#[derive(Deserialize, Serialize)]
+#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+enum Message<'a> {
+    HelloJoin,
+    HelloConnect,
+    Challenge { nonce: Nonce },
+    Join(JoinRequest),
+    Connect { proof: ConnectProof },
+    Membership(Cow<'a, SignedMembership>),
+    Refused { reason: String },
+}
+
+pub(crate) fn check_membership_size(membership: &SignedMembership) -> Result<()> {
+    encode_line(&Message::Membership(Cow::Borrowed(membership))).map(drop)
+}
+
+/// Serve one request per connection and report its outcome through `on_event`.
+pub fn serve(listener: TcpListener, dir: PoolDir, on_event: impl Fn(&str) + Sync) -> Result<()> {
+    serve_until(listener, dir, &AtomicBool::new(false), on_event)
+}
+
+/// Stop accepting when `shutdown` is set, then wait for active connections to finish.
+/// Connect once after setting the flag to wake a blocking listener.
+pub fn serve_until(
+    listener: TcpListener,
+    dir: PoolDir,
+    shutdown: &AtomicBool,
+    on_event: impl Fn(&str) + Sync,
+) -> Result<()> {
+    thread::scope(|scope| {
+        while !shutdown.load(Ordering::Acquire) {
+            let (stream, peer) = match listener.accept() {
+                Ok(connection) => connection,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(source) => return Err(network("accept pool connection", source)),
+            };
+            if shutdown.load(Ordering::Acquire) {
+                break;
+            }
+            let dir = &dir;
+            let on_event = &on_event;
+            thread::Builder::new()
+                .spawn_scoped(scope, move || {
+                    let mut wire = Wire::new(stream, TIMEOUT);
+                    match handle(&mut wire, dir) {
+                        Ok((signed, event)) => {
+                            if let Err(error) = wire.send(&Message::Membership(Cow::Owned(signed)))
+                            {
+                                on_event(&format!("{event} (could not send membership: {error})"));
+                            } else {
+                                on_event(&event);
+                            }
+                        }
+                        Err(error) => {
+                            // A parse error can quote part of the untrusted input.
+                            let mut reason = error.to_string();
+                            reason.truncate(reason.floor_char_boundary(4096));
+                            let event = format!("refused {peer}: {}", reason.escape_debug());
+                            if let Err(error) = wire.send(&Message::Refused { reason }) {
+                                on_event(&format!("{event} (could not send refusal: {error})"));
+                            } else {
+                                on_event(&event);
+                            }
+                        }
+                    }
+                })
+                .map_err(|source| network("start pool connection thread", source))?;
+        }
+        Ok(())
+    })
+}
+
+fn handle(wire: &mut Wire, dir: &PoolDir) -> Result<(SignedMembership, String)> {
+    let joining = match wire.receive()? {
+        Message::HelloJoin => true,
+        Message::HelloConnect => false,
+        _ => return Err(PoolError::Protocol("a join or connect hello")),
+    };
+    let nonce = generate_nonce()?;
+    wire.send(&Message::Challenge { nonce })?;
+    let request = wire.receive()?;
+    let _lock = dir.lock_owner()?;
+    let mut owner = dir.load_owner()?.ok_or(PoolError::NotOwner)?;
+    match request {
+        Message::Join(request) if joining => {
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_err(|_| PoolError::Clock)?
+                .as_secs();
+            let (signed, node) = owner.admit_with_node(&request, &nonce, now)?;
+            dir.save_owner(&owner)?;
+            let generation = owner.membership().membership().generation;
+            Ok((
+                signed,
+                format!("admitted node {node} (generation {generation})"),
+            ))
+        }
+        Message::Connect { proof } if !joining => {
+            let held = owner.membership();
+            let member = held.authorize_connect(&proof, &nonce)?;
+            let generation = held.membership().generation;
+            let event = format!("served node {} (generation {generation})", member.node);
+            Ok((held.signed().clone(), event))
+        }
+        _ => Err(PoolError::Protocol("a proof matching the hello")),
+    }
+}
+
+pub fn join(
+    token: &JoinToken,
+    node: &NodeIdentity,
+    name: impl Into<String>,
+    devices: Vec<Device>,
+) -> Result<VerifiedMembership> {
+    let mut wire = Wire::connect(&token.addr, TIMEOUT)?;
+    let nonce = wire.challenge(&Message::HelloJoin)?;
+    let request = JoinRequest::new(token, nonce, node, name, devices)?;
+    let signed = wire.membership(&Message::Join(request))?;
+    let verified = signed.verify_pinned(token.pool, token.owner)?;
+    verified.authorize(&node.id())?;
+    Ok(verified)
+}
+
+pub fn fetch(
+    addr: &str,
+    node: &NodeIdentity,
+    held: &VerifiedMembership,
+) -> Result<VerifiedMembership> {
+    fetch_with_timeout(addr, node, held, TIMEOUT)
+}
+
+/// Fetch with a shorter timeout for interactive status checks.
+pub fn fetch_with_timeout(
+    addr: &str,
+    node: &NodeIdentity,
+    held: &VerifiedMembership,
+    timeout: Duration,
+) -> Result<VerifiedMembership> {
+    let mut wire = Wire::connect(addr, timeout)?;
+    let nonce = wire.challenge(&Message::HelloConnect)?;
+    let proof = node.connect_proof(held.membership().pool, &nonce);
+    let signed = wire.membership(&Message::Connect { proof })?;
+    let updated = held.accept_update(&signed)?;
+    updated.authorize(&node.id())?;
+    Ok(updated)
+}
+
+struct Wire {
+    reader: BufReader<TcpStream>,
+    timeout: Duration,
+    request_start: Option<Instant>,
+}
+
+impl Wire {
+    fn new(stream: TcpStream, timeout: Duration) -> Self {
+        Self {
+            reader: BufReader::new(stream),
+            timeout,
+            request_start: None,
+        }
+    }
+
+    fn connect(addr: &str, timeout: Duration) -> Result<Self> {
+        const ACTION: &str = "connect to pool owner";
+        let start = Instant::now();
+        let addrs = addr
+            .to_socket_addrs()
+            .map_err(|source| network(ACTION, source))?;
+        let mut error = io::Error::new(io::ErrorKind::AddrNotAvailable, "no addresses resolved");
+        for addr in addrs {
+            let budget = time_left(start, timeout, ACTION)?;
+            match TcpStream::connect_timeout(&addr, budget) {
+                Ok(stream) => {
+                    let mut wire = Self::new(stream, timeout);
+                    wire.request_start = Some(start);
+                    return Ok(wire);
+                }
+                Err(source) => error = source,
+            }
+        }
+        Err(network(ACTION, error))
+    }
+
+    fn send(&mut self, message: &impl Serialize) -> Result<()> {
+        const ACTION: &str = "write pool message";
+        let bytes = encode_line(message)?;
+        let stream = self.reader.get_mut();
+        let start = self.request_start.unwrap_or_else(Instant::now);
+        let mut pending = bytes.as_slice();
+        while !pending.is_empty() {
+            stream
+                .set_write_timeout(Some(time_left(start, self.timeout, ACTION)?))
+                .map_err(|source| network(ACTION, source))?;
+            match stream.write(pending) {
+                Ok(0) => return Err(network(ACTION, io::ErrorKind::WriteZero.into())),
+                Ok(written) => {
+                    pending = pending
+                        .get(written..)
+                        .ok_or_else(|| network(ACTION, io::ErrorKind::InvalidData.into()))?;
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(source) => return Err(network(ACTION, source)),
+            }
+        }
+        Ok(())
+    }
+
+    fn receive(&mut self) -> Result<Message<'static>> {
+        const ACTION: &str = "read pool message";
+        let mut line = Vec::new();
+        let start = self.request_start.unwrap_or_else(Instant::now);
+        loop {
+            self.reader
+                .get_ref()
+                .set_read_timeout(Some(time_left(start, self.timeout, ACTION)?))
+                .map_err(|source| network(ACTION, source))?;
+            let buf = match self.reader.fill_buf() {
+                Ok(buf) => buf,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(source) => return Err(network(ACTION, source)),
+            };
+            if buf.is_empty() {
+                if line.is_empty() {
+                    return Err(network(ACTION, io::ErrorKind::UnexpectedEof.into()));
+                }
+                return Err(PoolError::Protocol("a newline-terminated JSON message"));
+            }
+            let end = buf.iter().position(|&byte| byte == b'\n');
+            let len = end.map_or(buf.len(), |index| index + 1);
+            if line.len() + len > LINE_LIMIT {
+                return Err(PoolError::LineTooLong);
+            }
+            line.extend(buf.iter().take(len));
+            self.reader.consume(len);
+            if end.is_some() {
+                return json(serde_json::from_slice(&line), "pool message");
+            }
+            if line.len() == LINE_LIMIT {
+                return Err(PoolError::LineTooLong);
+            }
+        }
+    }
+
+    fn response(&mut self, message: &Message<'_>) -> Result<Message<'static>> {
+        self.send(message)?;
+        match self.receive()? {
+            Message::Refused { reason } => Err(PoolError::Refused { reason }),
+            message => Ok(message),
+        }
+    }
+
+    fn challenge(&mut self, hello: &Message<'_>) -> Result<Nonce> {
+        match self.response(hello)? {
+            Message::Challenge { nonce } => Ok(nonce),
+            _ => Err(PoolError::Protocol("a challenge")),
+        }
+    }
+
+    fn membership(&mut self, proof: &Message<'_>) -> Result<SignedMembership> {
+        match self.response(proof)? {
+            Message::Membership(signed) => Ok(signed.into_owned()),
+            _ => Err(PoolError::Protocol("a signed membership")),
+        }
+    }
+}
+
+fn encode_line(message: &impl Serialize) -> Result<Vec<u8>> {
+    let mut bytes = json(serde_json::to_vec(message), "pool message")?;
+    if bytes.len() >= LINE_LIMIT {
+        return Err(PoolError::LineTooLong);
+    }
+    bytes.push(b'\n');
+    Ok(bytes)
+}
+
+fn time_left(start: Instant, timeout: Duration, action: &'static str) -> Result<Duration> {
+    match timeout.checked_sub(start.elapsed()) {
+        Some(budget) if !budget.is_zero() => Ok(budget),
+        _ => Err(network(action, io::ErrorKind::TimedOut.into())),
+    }
+}
+
+fn network(action: &'static str, source: io::Error) -> PoolError {
+    PoolError::Network { action, source }
+}

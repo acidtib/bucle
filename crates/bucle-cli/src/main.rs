@@ -20,6 +20,9 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Manage membership of a Bucle device pool.
+    #[command(subcommand)]
+    Pool(bucle_cli::pool::PoolCommand),
     /// Serve the OpenAI and Anthropic chat APIs on localhost (CUDA).
     #[cfg(feature = "cuda")]
     Serve(ServeArgs),
@@ -317,6 +320,7 @@ fn main() -> Result<()> {
         | Command::Decode { input, .. }
         | Command::Trace(input)
         | Command::Bench { input, .. } => input,
+        Command::Pool(args) => return args.run(),
         #[cfg(feature = "cuda")]
         Command::Serve(args) => return bucle_cli::serve(args),
         Command::Pull { model, draft } => {
