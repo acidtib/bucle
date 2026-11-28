@@ -697,7 +697,7 @@ __device__ void project_nl4r(const char *weights, const float *input, float *out
 }
 
 // Compact IQ expert layouts (kinds 13–16): FP32 row factors, row-major packed
-// block payloads, then row-major FP16 block scales. The payload keeps GGUF order.
+// block payloads, then row-major FP16 block scales. See cuda/weights.rs.
 enum : uint { kind_iq2xxs = 13, kind_iq2xs = 14, kind_iq2s = 15, kind_iq3xxs = 16 };
 template <uint kind>
 constexpr bool iq_expert = kind >= kind_iq2xxs && kind <= kind_iq3xxs;
@@ -727,18 +727,9 @@ constexpr bool iq_expert = kind >= kind_iq2xxs && kind <= kind_iq3xxs;
 // LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
-// Device global memory lets divergent indices use Pascal's read-only cache.
-__device__ static const unsigned char iq_signs[128] = {
-    0, 129, 130, 3, 132, 5, 6, 135, 136, 9, 10, 139, 12, 141, 142, 15,
-    144, 17, 18, 147, 20, 149, 150, 23, 24, 153, 154, 27, 156, 29, 30, 159,
-    160, 33, 34, 163, 36, 165, 166, 39, 40, 169, 170, 43, 172, 45, 46, 175,
-    48, 177, 178, 51, 180, 53, 54, 183, 184, 57, 58, 187, 60, 189, 190, 63,
-    192, 65, 66, 195, 68, 197, 198, 71, 72, 201, 202, 75, 204, 77, 78, 207,
-    80, 209, 210, 83, 212, 85, 86, 215, 216, 89, 90, 219, 92, 221, 222, 95,
-    96, 225, 226, 99, 228, 101, 102, 231, 232, 105, 106, 235, 108, 237, 238, 111,
-    240, 113, 114, 243, 116, 245, 246, 119, 120, 249, 250, 123, 252, 125, 126, 255,
-};
-
+// Divergent indices use Pascal's read-only cache. Per-CTA staging would copy
+// up to 8 KiB and add a barrier for just a few rows, with random shared-bank
+// accesses after the copy.
 __device__ static const uint64_t iq2xxs_grid[256] = {
     0x0808080808080808ULL, 0x080808080808082bULL, 0x0808080808081919ULL, 0x0808080808082b08ULL,
     0x0808080808082b2bULL, 0x0808080808190819ULL, 0x0808080808191908ULL, 0x08080808082b0808ULL,
@@ -1232,52 +1223,95 @@ __device__ static const uint iq3xxs_grid[256] = {
 };
 
 template <uint kind>
-__device__ void iq_unpack(const char *weights, uint width, uint stored, uint row,
-                          uint chunk, float *w) {
-    constexpr uint bytes = kind == kind_iq2xxs ? 64 : kind == kind_iq2xs ? 72 :
-                           kind == kind_iq2s ? 80 : 96;
-    const size_t block = size_t(row) * (width / 256) + chunk / 32;
-    const char *payload = weights + size_t(stored) * 4;
-    const auto *scales = reinterpret_cast<const __half *>(
-        payload + size_t(stored) * (width / 256) * bytes);
-    const float d = __half2float(__ldg(scales + block));
-    const auto *packed = reinterpret_cast<const unsigned char *>(payload + block * bytes);
-    const uint group = chunk % 32;
-    uint64_t grid;
-    uint signs, scale_code;
+constexpr uint iq_block_bytes = kind == kind_iq2xxs ? 64 : kind == kind_iq2xs ? 72 :
+                                kind == kind_iq2s ? 80 : 96;
+
+// The compressed sign formats omit bit 7: the eight signs have even parity.
+__device__ uint iq_even_signs(uint code) {
+    return code | ((__popc(code) & 1u) << 7);
+}
+
+// Shared by warp decode, f32 tiled prefill and dp4a tiled prefill. Consecutive
+// lanes load consecutive grid codes; lanes in the same 32-value sub-block
+// read the same control word. All IQ2 grids hold eight values per
+// entry. IQ3_XXS uses two independent four-value indices: two cached loads
+// keep its grid at 1 KiB instead of a 512 KiB table of pairs.
+template <uint kind>
+__device__ __forceinline__ uint64_t iq_load_grid(const unsigned char *packed, uint group,
+                                                uint &signs, uint &scale_code,
+                                                bool read_scale = true) {
+    const uint subblock = group / 4, pair = group % 4;
     if (kind == kind_iq2xxs || kind == kind_iq3xxs) {
-        const uint subblock = group / 4;
-        const uint offset = kind == kind_iq2xxs ? 8 * subblock + 4 : 64 + 4 * subblock;
-        const uint word = __ldg(reinterpret_cast<const uint *>(packed + offset));
-        signs = __ldg(iq_signs + ((word >> (7 * (group % 4))) & 127u));
+        constexpr uint offset = kind == kind_iq2xxs ? 32 : 64;
+        const uint word = __ldg(reinterpret_cast<const uint *>(packed + offset) + subblock);
+        signs = iq_even_signs((word >> (7 * pair)) & 127u);
         scale_code = word >> 28;
         if (kind == kind_iq2xxs) {
-            grid = __ldg(iq2xxs_grid + __ldg(packed + 8 * subblock + group % 4));
+            return __ldg(iq2xxs_grid + __ldg(packed + group));
         } else {
-            const uint first = __ldg(iq3xxs_grid + __ldg(packed + 2 * group));
-            const uint second = __ldg(iq3xxs_grid + __ldg(packed + 2 * group + 1));
-            grid = uint64_t(first) | (uint64_t(second) << 32);
+            const uint indices = __ldg(reinterpret_cast<const uint16_t *>(packed) + group);
+            const uint first = __ldg(iq3xxs_grid + (indices & 255u));
+            const uint second = __ldg(iq3xxs_grid + (indices >> 8));
+            return uint64_t(first) | (uint64_t(second) << 32);
         }
     } else {
-        const uint scale_offset = kind == kind_iq2xs ? 64 : 72;
-        scale_code = (__ldg(packed + scale_offset + group / 4) >> (4 * ((group / 2) % 2))) & 15u;
+        const uint codes = __ldg(reinterpret_cast<const uint16_t *>(packed) + group);
         if (kind == kind_iq2xs) {
-            const uint code = __ldg(reinterpret_cast<const uint16_t *>(packed) + group);
-            grid = __ldg(iq2xs_grid + (code & 511u));
-            signs = __ldg(iq_signs + (code >> 9));
+            signs = iq_even_signs(codes >> 9);
+            if (read_scale)
+                scale_code = (__ldg(packed + 64 + subblock) >> (4 * (pair / 2))) & 15u;
+            return __ldg(iq2xs_grid + (codes & 511u));
         } else {
-            const uint high = (__ldg(packed + 64 + group / 4) >> (2 * (group % 4))) & 3u;
-            grid = __ldg(iq2s_grid + (__ldg(packed + group) | (high << 8)));
-            signs = __ldg(packed + 32 + group);
+            const uint control = __ldg(reinterpret_cast<const uint16_t *>(packed + 64) + subblock);
+            signs = codes >> 8;
+            scale_code = (control >> (8 + 4 * (pair / 2))) & 15u;
+            const uint high = (control >> (2 * pair)) & 3u;
+            return __ldg(iq2s_grid + ((codes & 255u) | (high << 8)));
         }
     }
+}
+
+template <uint kind>
+__device__ float iq_scale(const __half *scales, size_t block, uint scale_code) {
+    return __half2float(__ldg(scales + block)) * (0.5f + float(scale_code)) *
+           (kind == kind_iq3xxs ? 0.5f : 0.25f);
+}
+
+template <uint kind>
+__device__ void iq_unpack(const char *weights, uint width, uint stored, uint row,
+                          uint chunk, float *w) {
+    constexpr uint bytes = iq_block_bytes<kind>;
+    const size_t block = size_t(row) * (width / 256) + chunk / 32;
+    const auto *payload = reinterpret_cast<const unsigned char *>(weights) + size_t(stored) * 4;
+    const auto *scales = reinterpret_cast<const __half *>(
+        payload + size_t(stored) * (width / 256) * bytes);
+    uint signs, scale_code;
+    const uint64_t grid = iq_load_grid<kind>(payload + block * bytes, chunk % 32, signs, scale_code);
     // Match the CPU's FP32 dequantization before the dot, including signed zero.
-    const float scale = d * (0.5f + float(scale_code)) * (kind == kind_iq3xxs ? 0.5f : 0.25f);
+    const float scale = iq_scale<kind>(scales, block, scale_code);
     #pragma unroll
     for (uint j = 0; j < 8; ++j) {
         const float magnitude = scale * float((grid >> (8 * j)) & 255u);
         w[j] = (signs & (1u << j)) != 0 ? -magnitude : magnitude;
     }
+}
+
+// Turn four positive grid magnitudes into signed int8 lanes. Spread the low
+// sign nibble to bits 0, 8, 16, 24, then replicate the high bit of each byte.
+__device__ uint iq_signed_bytes(uint grid, uint signs) {
+    const uint ones = ((signs & 15u) * 0x00204081u) & 0x01010101u;
+    // __byte_perm drops the high bit of each selector nibble. Use the PTX
+    // instruction directly so those bits request sign replication.
+    uint mask;
+    asm("prmt.b32 %0, %1, 0, 0xba98;" : "=r"(mask) : "r"(ones << 7));
+    // Negative bytes are at most 254 after xor, so the add cannot carry.
+    return (grid ^ mask) + ones;
+}
+
+__device__ float iq_dot4(uint grid, float4 x) {
+    const float w0 = static_cast<int8_t>(grid), w1 = static_cast<int8_t>(grid >> 8);
+    const float w2 = static_cast<int8_t>(grid >> 16), w3 = static_cast<int8_t>(grid >> 24);
+    return __fmaf_rn(w0, x.x, w1 * x.y) + __fmaf_rn(w2, x.z, w3 * x.w);
 }
 
 template <uint kind, uint tile>
@@ -1286,18 +1320,31 @@ __device__ void project_iq(const char *weights, const float *input, float *out,
     const uint row = (blockIdx.x * blockDim.x + threadIdx.x) / warp;
     if (row >= rows) return;
     const uint lane = threadIdx.x % warp, token = blockIdx.y * tile;
+    constexpr uint bytes = iq_block_bytes<kind>;
+    const uint blocks = width / 256;
+    const auto *payload = reinterpret_cast<const unsigned char *>(weights) + size_t(stored) * 4;
+    const auto *scales = reinterpret_cast<const __half *>(payload + size_t(stored) * blocks * bytes);
+    const size_t row_start = size_t(row) * blocks;
     float sums[tile] = {};
-    for (uint chunk = lane; chunk < width / 8; chunk += warp) {
-        float w[8];
-        iq_unpack<kind>(weights, width, stored, row, chunk, w);
+    #pragma unroll 1
+    for (uint k = 0; k < blocks; ++k) {
+        const size_t block = row_start + k;
+        uint signs, scale_code;
+        const uint64_t grid = iq_load_grid<kind>(payload + block * bytes, lane, signs, scale_code);
+        const uint first = iq_signed_bytes(uint(grid), signs);
+        const uint second = iq_signed_bytes(uint(grid >> 32), signs >> 4);
+        const float scale = iq_scale<kind>(scales, block, scale_code);
+        const uint chunk = k * warp + lane;
+        // Apply the same exact weight scale once to the eight-value partial
+        // dot. Scaling the partial and fusing multiply-adds moves FP32 rounding
+        // within the dot. Both tile sizes use the same operations.
         #pragma unroll
         for (uint i = 0; i < tile; ++i) {
             if (token + i < batch) {
                 const float4 *x = reinterpret_cast<const float4 *>(
                     input + size_t(token + i) * width) + 2 * chunk;
                 const float4 a = __ldg(x), b = __ldg(x + 1);
-                sums[i] += ((w[0] * a.x + w[1] * a.y) + (w[2] * a.z + w[3] * a.w)) +
-                           ((w[4] * b.x + w[5] * b.y) + (w[6] * b.z + w[7] * b.w));
+                sums[i] = __fmaf_rn(scale, iq_dot4(first, a) + iq_dot4(second, b), sums[i]);
             }
         }
     }
@@ -1653,64 +1700,27 @@ __device__ int nv4_dp4a_codes(uint nibbles) {
     return static_cast<int>((pos & ~sign) | (neg & sign));
 }
 
-// Turn four grid magnitudes into signed int8 lanes without carries across bytes.
-__device__ int iq_dp4a_sign(uint grid, uint signs) {
-    // Spread sign bits 0..3 to bits 0, 8, 16 and 24 before comparing bytes.
-    const uint lanes = ((signs & 15u) * 0x00204081u) & 0x01010101u;
-    const uint mask = __vcmpne4(lanes, 0u);
-    return static_cast<int>(__vsub4(grid ^ mask, mask));
-}
-
 // Each loader decodes one eight-column grid. The first loader of each
 // scale group also stages its combined FP16 block and sub-block scale.
 template <uint kind>
 __device__ int2 iq_dp4a_codes(const char *weights, uint width, uint stored, uint row,
                               uint depth, uint pair, float &scale) {
-    constexpr uint bytes = kind == kind_iq2xxs ? 64 : kind == kind_iq2xs ? 72 :
-                           kind == kind_iq2s ? 80 : 96;
+    constexpr uint bytes = iq_block_bytes<kind>;
     constexpr bool half_groups = kind == kind_iq2xs || kind == kind_iq2s;
     const size_t block = size_t(row) * (width / 256) + depth / 256;
     const auto *payload = reinterpret_cast<const unsigned char *>(weights) + size_t(stored) * 4;
     const auto *packed = payload + block * bytes;
     const uint subblock = (depth / 32) % 8;
-    const uint group = 4 * subblock + pair;
-    uint64_t grid;
+    const bool read_scale = half_groups ? pair % 2 == 0 : pair == 0;
     uint signs, scale_code = 0;
-    if (kind == kind_iq2xxs || kind == kind_iq3xxs) {
-        const uint offset = kind == kind_iq2xxs ? 8 * subblock + 4 : 64 + 4 * subblock;
-        const uint word = __ldg(reinterpret_cast<const uint *>(packed + offset));
-        signs = __ldg(iq_signs + ((word >> (7 * pair)) & 127u));
-        scale_code = word >> 28;
-        if (kind == kind_iq2xxs) {
-            grid = __ldg(iq2xxs_grid + __ldg(packed + 8 * subblock + pair));
-        } else {
-            const uint first = __ldg(iq3xxs_grid + __ldg(packed + 2 * group));
-            const uint second = __ldg(iq3xxs_grid + __ldg(packed + 2 * group + 1));
-            grid = uint64_t(first) | (uint64_t(second) << 32);
-        }
-    } else {
-        if (kind == kind_iq2xs) {
-            const uint code = __ldg(reinterpret_cast<const uint16_t *>(packed) + group);
-            grid = __ldg(iq2xs_grid + (code & 511u));
-            signs = __ldg(iq_signs + (code >> 9));
-        } else {
-            const uint high = (__ldg(packed + 64 + subblock) >> (2 * pair)) & 3u;
-            grid = __ldg(iq2s_grid + (__ldg(packed + group) | (high << 8)));
-            signs = __ldg(packed + 32 + group);
-        }
-    }
-    if (half_groups ? pair % 2 == 0 : pair == 0) {
-        if (half_groups) {
-            constexpr uint offset = kind == kind_iq2xs ? 64 : 72;
-            scale_code = (__ldg(packed + offset + subblock) >> (4 * (pair / 2))) & 15u;
-        }
+    const uint64_t grid = iq_load_grid<kind>(packed, 4 * subblock + pair, signs, scale_code, read_scale);
+    if (read_scale) {
         const auto *blocks = reinterpret_cast<const __half *>(
             payload + size_t(stored) * (width / 256) * bytes);
-        const float d = __half2float(__ldg(blocks + block));
-        const float subscale = (0.5f + float(scale_code)) * (kind == kind_iq3xxs ? 0.5f : 0.25f);
-        scale = d * subscale;
+        scale = iq_scale<kind>(blocks, block, scale_code);
     }
-    return make_int2(iq_dp4a_sign(uint(grid), signs), iq_dp4a_sign(uint(grid >> 32), signs >> 4));
+    return make_int2(static_cast<int>(iq_signed_bytes(uint(grid), signs)),
+                     static_cast<int>(iq_signed_bytes(uint(grid >> 32), signs >> 4)));
 }
 
 // 32-column tiles staged per pair of barriers: with one, each step's global loads and

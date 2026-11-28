@@ -46,17 +46,21 @@ pub(super) const KIND_Q5_K: u32 = 11;
 /// bytes (one per 16 values) and the original FP16 factors (one per 256).
 /// The unsigned six-bit code is biased by 32.
 pub(super) const KIND_Q6_K: u32 = 12;
-/// IQ2_XXS: FP32 row factors; 64 packed bytes per block (grid indices and
-/// sign/scale words in GGUF order); then one FP16 scale per 256-value block.
+/// IQ2_XXS: FP32 row factors; 64 payload bytes per block; FP16 block scales.
+/// Payload: 32 one-byte grid indices, then eight LE u32 control words (each
+/// has four 7-bit sign codes followed by a 4-bit scale code, low bits first).
+/// The payload and scale planes both store 256-value blocks in row-major order.
 pub(super) const KIND_IQ2_XXS: u32 = 13;
 /// IQ2_XS: FP32 row factors; 72 packed bytes per block (grid/sign codes and
 /// scale nibbles in GGUF order); then one FP16 scale per 256-value block.
 pub(super) const KIND_IQ2_XS: u32 = 14;
-/// IQ2_S: FP32 row factors; 80 packed bytes per block (low grid indices,
-/// signs, high grid bits, scale nibbles); then one FP16 scale per 256-value block.
+/// IQ2_S: FP32 row factors; 80 payload bytes per block; FP16 block scales.
+/// Payload: 32 pairs `[low grid index, signs]`, then eight pairs `[high grid
+/// bits, scale codes]`. Each high byte holds four 2-bit grid fields; each
+/// scale byte holds two nibbles, low bits first. Both planes are row-major.
 pub(super) const KIND_IQ2_S: u32 = 15;
-/// IQ3_XXS: FP32 row factors; 96 packed bytes per block (grid indices then
-/// sign/scale words); then one FP16 scale per 256-value block.
+/// IQ3_XXS: FP32 row factors; 96 packed bytes per block (32 pairs of four-value
+/// grid indices, then eight sign/scale words); then one FP16 scale per block.
 pub(super) const KIND_IQ3_XXS: u32 = 16;
 /// Widest F32 matrix that `Device::stacked` stores column-major.
 const NARROW_WIDTH: usize = 128;
@@ -371,7 +375,45 @@ fn repack_iq<const BYTES: usize>(
     {
         let (d, packed) = block.split_at(2);
         scale.copy_from_slice(d);
-        quants.copy_from_slice(packed);
+        match BYTES {
+            66 => {
+                let (indices, sign_scales) = quants.split_at_mut(32);
+                for ((gguf, indices), sign_scale) in packed
+                    .as_chunks::<8>()
+                    .0
+                    .iter()
+                    .zip(indices.as_chunks_mut::<4>().0)
+                    .zip(sign_scales.as_chunks_mut::<4>().0)
+                {
+                    let (grid, control) = gguf.split_at(4);
+                    indices.copy_from_slice(grid);
+                    sign_scale.copy_from_slice(control);
+                }
+            }
+            82 => {
+                let (low, packed) = packed.split_at(32);
+                let (signs, packed) = packed.split_at(32);
+                let (high, scale_codes) = packed.split_at(8);
+                let (codes, controls) = quants.split_at_mut(64);
+                for (out, (&low, &signs)) in codes
+                    .as_chunks_mut::<2>()
+                    .0
+                    .iter_mut()
+                    .zip(low.iter().zip(signs))
+                {
+                    *out = [low, signs];
+                }
+                for (out, (&high, &scale)) in controls
+                    .as_chunks_mut::<2>()
+                    .0
+                    .iter_mut()
+                    .zip(high.iter().zip(scale_codes))
+                {
+                    *out = [high, scale];
+                }
+            }
+            _ => quants.copy_from_slice(packed),
+        }
     }
     write_factors(factors, factor);
     Ok(())
@@ -746,6 +788,132 @@ impl Device {
 pub(super) mod tests {
     use super::*;
     use crate::tensor::IQ4_NL_VALUES;
+
+    fn cuda_iq_grid(name: &str, size: usize) -> Vec<u64> {
+        let source = include_str!("../../kernels/inference.cu");
+        let (_, table) = source
+            .split_once(&format!("{name}[{size}] = {{"))
+            .expect("CUDA IQ codebook declaration");
+        let (entries, _) = table.split_once("};").expect("CUDA IQ codebook end");
+        let table: Vec<_> = entries
+            .split(',')
+            .map(str::trim)
+            .filter(|entry| !entry.is_empty())
+            .map(|entry| {
+                let hex = entry
+                    .strip_prefix("0x")
+                    .and_then(|entry| entry.strip_suffix("ULL"))
+                    .expect("CUDA IQ codebook hex literal");
+                u64::from_str_radix(hex, 16).expect("CUDA IQ codebook entry")
+            })
+            .collect();
+        assert_eq!(table.len(), size);
+        table
+    }
+
+    // Mirror iq_load_grid and iq_signed_bytes, using the CUDA codebook.
+    fn iq2_device_group(kind: Kind, packed: &[u8], group: usize, grid: &[u64], d: f32) -> [f32; 8] {
+        let subblock = group / 4;
+        let pair = group % 4;
+        let (index, signs, scale_code) = match kind {
+            Kind::Iq2Xxs => {
+                let word = u32::from_le_bytes(packed[32..].as_chunks::<4>().0[subblock]);
+                let code = (word >> (7 * pair)) & 127;
+                let signs = code | ((code.count_ones() & 1) << 7);
+                (usize::from(packed[group]), signs, word >> 28)
+            }
+            Kind::Iq2S => {
+                let codes = u16::from_le_bytes(packed.as_chunks::<2>().0[group]);
+                let control = u16::from_le_bytes(packed[64..].as_chunks::<2>().0[subblock]);
+                let high = (control >> (2 * pair)) & 3;
+                let scale_code = (control >> (8 + 4 * (pair / 2))) & 15;
+                (
+                    usize::from((codes & 255) | (high << 8)),
+                    u32::from(codes >> 8),
+                    u32::from(scale_code),
+                )
+            }
+            _ => unreachable!("not a repacked IQ2 format"),
+        };
+        let scale = d * (0.5 + scale_code as f32) * 0.25;
+        let grid = grid[index];
+        let signed = |grid: u32, signs: u32| {
+            let ones = ((signs & 15) * 0x00204081) & 0x01010101;
+            // Each byte of `ones` is 0 or 1: multiplying by 255 mirrors
+            // sign replication with prmt.b32 without cross-byte carries.
+            let mask = ones * 255;
+            (grid ^ mask) + ones
+        };
+        let lo = signed(grid as u32, signs).to_le_bytes();
+        let hi = signed((grid >> 32) as u32, signs >> 4).to_le_bytes();
+        let mut values = [0.0; 8];
+        for (value, code) in values.iter_mut().zip(lo.into_iter().chain(hi)) {
+            *value = scale * f32::from(code as i8);
+        }
+        values
+    }
+
+    #[test]
+    fn iq2_repacked_weights_match_tensor_rows_bit_for_bit() -> Result<()> {
+        let (width, rows) = (768, 31);
+        let blocks = width / 256;
+        let mut rng = 0x71bd_93acu32;
+        let mut next_byte = || {
+            rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+            (rng >> 24) as u8
+        };
+        for (kind, bytes, code, grid) in [
+            (
+                Kind::Iq2Xxs,
+                66,
+                KIND_IQ2_XXS,
+                cuda_iq_grid("iq2xxs_grid", 256),
+            ),
+            (Kind::Iq2S, 82, KIND_IQ2_S, cuda_iq_grid("iq2s_grid", 1024)),
+        ] {
+            let mut raw: Vec<_> = (0..rows * blocks * bytes).map(|_| next_byte()).collect();
+            for block in raw.chunks_exact_mut(bytes) {
+                // Arbitrary payload bits are valid; keep random FP16 scales finite.
+                if block[1] & 0x7c == 0x7c {
+                    block[1] ^= 0x04;
+                }
+            }
+            raw[..2].copy_from_slice(&0x8000u16.to_le_bytes());
+            let tensor = Tensor::new(kind, &[width, rows], 0)?;
+            let mut packed = vec![0; repacked_len(kind, raw.len(), rows)];
+            assert_eq!(
+                repack_expert(kind, &raw, (width, rows), &mut packed, 1.0)?,
+                code
+            );
+            let (payload, scales) = packed[rows * 4..].split_at(rows * blocks * (bytes - 2));
+            let scales = scales.as_chunks::<2>().0;
+            for row in 0..rows {
+                let expected = tensor.row(&raw, row)?;
+                assert_eq!(expected.len(), width);
+                for chunk in 0..width / 8 {
+                    let block = row * blocks + chunk / 32;
+                    let start = block * (bytes - 2);
+                    let d = f16::from_le_bytes(scales[block]).to_f32();
+                    let actual = iq2_device_group(
+                        kind,
+                        &payload[start..start + bytes - 2],
+                        chunk % 32,
+                        &grid,
+                        d,
+                    );
+                    for (lane, value) in actual.into_iter().enumerate() {
+                        let column = chunk * 8 + lane;
+                        assert_eq!(
+                            value.to_bits(),
+                            expected[column].to_bits(),
+                            "{kind:?}, row {row}, col {column}"
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
 
     // Direct port of ggml's quantize_row_q5_0_ref, retaining the GGML block layout.
     fn ggml_q5_block(x: &[f32; 32]) -> ([u8; 2], u32, [u8; 16]) {

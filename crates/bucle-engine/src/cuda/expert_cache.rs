@@ -3284,6 +3284,12 @@ mod tests {
             (Kind::Iq3Xxs, 98),
         ] {
             let slot_bytes = repacked_len(kind, blocks * block_bytes, rows);
+            // The reordered formats keep the first grid byte at the payload
+            // base; the IQ2 repack test checks the rest of their payload.
+            let unchanged_payload_prefix = match kind {
+                Kind::Iq2Xxs | Kind::Iq2S => 1,
+                _ => block_bytes - 2,
+            };
             // Two experts, each with a gate/up and a down matrix. Give each matrix
             // distinct bytes/factors so swapping any base pointers is observable.
             let mut slots = vec![0; 4 * slot_bytes];
@@ -3335,8 +3341,8 @@ mod tests {
                     let code = payload + block * (block_bytes - 2);
                     let scale = scales + block * 2;
                     assert_eq!(
-                        &slots[code..code + block_bytes - 2],
-                        &bytes[2..],
+                        &slots[code..code + unchanged_payload_prefix],
+                        &bytes[2..2 + unchanged_payload_prefix],
                         "{kind:?}, matrix {matrix}, block {block}"
                     );
                     assert_eq!(
