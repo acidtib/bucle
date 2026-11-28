@@ -642,46 +642,6 @@ impl Policy {
         Ok(())
     }
 
-    /// Admissions that refill empty `(slot, class)` pairs with each class's most-routed
-    /// experts over the whole run that are not resident, in slot order. Ties go to the
-    /// lower layer, then the lower expert, so the refill is deterministic.
-    fn refill(&self, slots: &[(usize, usize)]) -> Result<Vec<Admission>> {
-        let mut admissions = Vec::with_capacity(slots.len());
-        let mut chosen = std::collections::HashSet::new();
-        for (class, _) in self.class_slots.iter().enumerate() {
-            let targets: Vec<_> = slots
-                .iter()
-                .filter(|&&(_, slot_class)| slot_class == class)
-                .map(|&(slot, _)| slot)
-                .collect();
-            if targets.is_empty() {
-                continue;
-            }
-            let mut candidates = Vec::new();
-            for (layer, layer_class) in self.classes.iter().enumerate() {
-                if *layer_class != Some(class) {
-                    continue;
-                }
-                let counts = self.total.get(layer).context("cache layer counts")?;
-                for (expert, &count) in counts.iter().enumerate() {
-                    if !self.lookup.contains_key(&(layer, expert)) {
-                        candidates.push((count, layer, expert));
-                    }
-                }
-            }
-            candidates.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
-            for (slot, (_, layer, expert)) in targets.into_iter().zip(candidates) {
-                if chosen.insert((layer, expert)) {
-                    admissions.push(Admission {
-                        slot,
-                        key: (layer, expert),
-                    });
-                }
-            }
-        }
-        Ok(admissions)
-    }
-
     fn trim_device(
         &mut self,
         ordinal: usize,
@@ -1622,7 +1582,8 @@ impl ExpertCache {
 
     /// Reserves `bytes` for GPU 0's chunk buffers, then borrows the rest from each
     /// cache for its share of two visits' worth of staging slots.
-    /// `return_prefill` undoes both. Count-based, so the same call lends the same slots.
+    /// `return_prefill` drops the extra staging slots and restores the lent slots empty.
+    /// Count-based, so the same call lends the same slots.
     pub(super) fn lend_for_prefill(
         &mut self,
         pool: &Pool,
@@ -1771,16 +1732,9 @@ impl ExpertCache {
         })
     }
 
-    /// Drops the extra staging slots, reallocates the lent policy slots at their
-    /// indices and refills them with the run's most-routed experts that are not
-    /// resident, so decode after a long prefill finds the cache as full as before.
-    /// Returns the experts uploaded.
-    pub(super) fn return_prefill(
-        &mut self,
-        pool: &Pool,
-        model: &Model,
-        lease: PrefillLease,
-    ) -> Result<usize> {
+    /// Drops the extra staging slots and reallocates the lent policy slots at their
+    /// original indices. Decode admissions fill the returned slots as needed.
+    pub(super) fn return_prefill(&mut self, pool: &Pool, lease: PrefillLease) -> Result<()> {
         self.prefill_rings = None;
         for (device, uploader) in self.uploaders.iter().enumerate() {
             if device == 0 || uploader.is_some() {
@@ -1798,8 +1752,7 @@ impl ExpertCache {
             );
             self.slots.pop();
         }
-        let mut restored = Vec::with_capacity(lease.lent.len());
-        for &(index, class, device, gate, down) in &lease.lent {
+        for (index, class, device, gate, down) in lease.lent {
             let target = pool.get(device).context("lent expert slot device")?;
             let matrix = |bytes| -> Result<Matrix> {
                 Ok(Matrix {
@@ -1823,18 +1776,8 @@ impl ExpertCache {
                 released: None,
             });
             self.policy.restore(index, class)?;
-            restored.push((index, class));
         }
-        let admissions = self.policy.refill(&restored)?;
-        let count = admissions.len();
-        for admission in admissions {
-            let layer = model
-                .layers
-                .get(admission.key.0)
-                .context("refilled expert layer")?;
-            self.upload(model, layer, admission)?;
-        }
-        Ok(count)
+        Ok(())
     }
 
     pub(super) fn return_loan(
@@ -3808,7 +3751,7 @@ mod tests {
     }
 
     #[test]
-    fn prefill_lend_restores_slots_in_order_and_refills_hottest_missing() -> Result<()> {
+    fn prefill_lend_restores_empty_slots_in_order() -> Result<()> {
         // Two layers of four experts in one class, four slots.
         let mut policy = Policy::new(
             [4, 4],
@@ -3824,22 +3767,7 @@ mod tests {
             slot: 3,
             key: (1, 2),
         })?;
-        *policy
-            .total
-            .get_mut(0)
-            .and_then(|row| row.get_mut(3))
-            .unwrap() = 9;
-        *policy
-            .total
-            .get_mut(1)
-            .and_then(|row| row.get_mut(1))
-            .unwrap() = 9;
-        *policy
-            .total
-            .get_mut(1)
-            .and_then(|row| row.get_mut(2))
-            .unwrap() = 20;
-        // Lending slot 3 drops (1, 2), which then counts as missing.
+        // Lend an occupied slot and an already empty one.
         assert_eq!(policy.lend(3)?, 0);
         assert_eq!(policy.lend(1)?, 0);
         assert_eq!(policy.class_slots[0], vec![0, 2]);
@@ -3847,15 +3775,10 @@ mod tests {
         policy.restore(3, 0)?;
         policy.restore(1, 0)?;
         assert_eq!(policy.class_slots[0], vec![0, 1, 2, 3]);
-        let refill = policy.refill(&[(1, 0), (3, 0)])?;
-        let keys: Vec<_> = refill.iter().map(|a| (a.slot, a.key)).collect();
-        // Most routed first; the tie at 9 goes to the lower layer. (0, 0) is resident.
-        assert_eq!(keys, vec![(1, (1, 2)), (3, (0, 3))]);
-        assert_eq!(
-            policy.refill(&[(1, 0), (3, 0)])?.len(),
-            2,
-            "refill is repeatable"
-        );
+        assert!(policy.resident[1].is_none());
+        assert!(policy.resident[3].is_none());
+        assert!(!policy.lookup.contains_key(&(1, 2)));
+        assert_eq!(policy.lookup.get(&(0, 0)), Some(&0));
         Ok(())
     }
 

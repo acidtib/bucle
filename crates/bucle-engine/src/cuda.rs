@@ -2889,14 +2889,14 @@ impl<'a> CudaState<'a> {
         Ok(Some((lease, tokens)))
     }
 
-    /// Frees the large chunk buffers, then gives the lent slots back refilled.
+    /// Frees the large chunk buffers, then gives the lent slots back empty.
     fn return_prefill(&mut self, lease: PrefillLease) -> Result<()> {
         self.stage.expert_buffers = [None, None];
         self.stage.pool.primary().stream.synchronize()?;
         let Some(cache) = self.stage.expert_cache.as_mut() else {
             return Ok(());
         };
-        if let Err(error) = cache.return_prefill(&self.stage.pool, self.model, lease) {
+        if let Err(error) = cache.return_prefill(&self.stage.pool, lease) {
             if let Some(decode) = &mut self.stage.decode_hits {
                 decode.poison();
             }
