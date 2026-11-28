@@ -14,3 +14,6 @@ memmap2 = "0.9"
 rayon = "1"
 cudarc = { version = "0.19.10", optional = true, default-features = false, features = ["std", "driver", "nvrtc", "cuda-12090", "fallback-dynamic-loading"] }
 serde_json = "1"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_SystemInformation"] }

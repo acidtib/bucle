@@ -32,7 +32,6 @@ Read before working:
   call. Panics are fine in tests.
 - Use `src/module.rs`, never `src/module/mod.rs`.
 - Do not link ggml or llama.cpp into Bucle. They are external references to compare against.
-- Ask before adding a crate that is not already in the workspace.
 - Supporting non-looped models is a non-goal.
 
 ## Proof for forward-pass changes

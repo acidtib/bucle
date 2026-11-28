@@ -30,40 +30,28 @@ impl HostMemory {
 
     #[cfg(windows)]
     pub fn read() -> anyhow::Result<Self> {
-        // Win32 MEMORYSTATUSEX, in field order.
-        #[repr(C)]
-        #[derive(Default)]
-        struct MemoryStatusEx {
-            length: u32,
-            memory_load: u32,
-            total_phys: u64,
-            avail_phys: u64,
-            total_page_file: u64,
-            avail_page_file: u64,
-            total_virtual: u64,
-            avail_virtual: u64,
-            avail_extended_virtual: u64,
-        }
+        use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 
-        #[link(name = "kernel32")]
-        unsafe extern "system" {
-            #[link_name = "GlobalMemoryStatusEx"]
-            fn global_memory_status_ex(status: *mut MemoryStatusEx) -> i32;
-        }
-
-        let mut status = MemoryStatusEx {
-            length: size_of::<MemoryStatusEx>() as u32,
-            ..MemoryStatusEx::default()
+        let mut status = MEMORYSTATUSEX {
+            dwLength: size_of::<MEMORYSTATUSEX>() as u32,
+            dwMemoryLoad: 0,
+            ullTotalPhys: 0,
+            ullAvailPhys: 0,
+            ullTotalPageFile: 0,
+            ullAvailPageFile: 0,
+            ullTotalVirtual: 0,
+            ullAvailVirtual: 0,
+            ullAvailExtendedVirtual: 0,
         };
         // SAFETY: status is a valid, writable MEMORYSTATUSEX with its length set.
         // GlobalMemoryStatusEx writes within that struct and does not retain the pointer.
-        if unsafe { global_memory_status_ex(&mut status) } == 0 {
+        if unsafe { GlobalMemoryStatusEx(&mut status) } == 0 {
             return Err(anyhow::Error::new(std::io::Error::last_os_error())
                 .context("GlobalMemoryStatusEx failed"));
         }
         Ok(Self {
-            total: status.total_phys,
-            available: status.avail_phys,
+            total: status.ullTotalPhys,
+            available: status.ullAvailPhys,
         })
     }
 
