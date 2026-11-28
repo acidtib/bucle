@@ -4,12 +4,24 @@ use anyhow::{Context, Result, bail, ensure};
 use half::{bf16, f16};
 use rayon::prelude::*;
 
+mod iq_grids;
+mod super_blocks;
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Kind {
     F32,
     F16,
     BF16,
     Q8,
+    Q3K,
+    Q4K,
+    Q5K,
+    Q6K,
+    Iq2Xxs,
+    Iq2Xs,
+    Iq3Xxs,
+    Iq3S,
+    Iq2S,
     /// GGML IQ4_NL (type 20): an FP16 scale and 16 packed bytes per 32 values.
     /// Byte `j` holds value `j` in its low nibble and `j + 16` in its high nibble.
     Iq4Nl,
@@ -86,7 +98,16 @@ impl Kind {
             0 => Ok(Self::F32),
             1 => Ok(Self::F16),
             8 => Ok(Self::Q8),
+            11 => Ok(Self::Q3K),
+            12 => Ok(Self::Q4K),
+            13 => Ok(Self::Q5K),
+            14 => Ok(Self::Q6K),
+            16 => Ok(Self::Iq2Xxs),
+            17 => Ok(Self::Iq2Xs),
+            18 => Ok(Self::Iq3Xxs),
             20 => Ok(Self::Iq4Nl),
+            21 => Ok(Self::Iq3S),
+            22 => Ok(Self::Iq2S),
             30 => Ok(Self::BF16),
             40 => Ok(Self::GgmlNv4),
             _ => bail!("unsupported GGML tensor type {kind}"),
@@ -99,6 +120,15 @@ impl Kind {
             Self::F32 => (1, 4, 0),
             Self::F16 | Self::BF16 => (1, 2, 0),
             Self::Q8 => (32, 34, 0),
+            Self::Q3K => super_blocks::Q3_K.layout(),
+            Self::Q4K => super_blocks::Q4_K.layout(),
+            Self::Q5K => super_blocks::Q5_K.layout(),
+            Self::Q6K => super_blocks::Q6_K.layout(),
+            Self::Iq2Xxs => super_blocks::IQ2_XXS.layout(),
+            Self::Iq2Xs => super_blocks::IQ2_XS.layout(),
+            Self::Iq3Xxs => super_blocks::IQ3_XXS.layout(),
+            Self::Iq3S => super_blocks::IQ3_S.layout(),
+            Self::Iq2S => super_blocks::IQ2_S.layout(),
             Self::Iq4Nl => (32, 18, 0),
             Self::Nv4 => (16, 9, 4),
             Self::Mx8 => (32, 33, 0),
@@ -242,6 +272,15 @@ impl Tensor {
                     values.extend(quants.iter().map(|&value| scale * value as i8 as f32));
                 }
             }
+            Kind::Q3K
+            | Kind::Q4K
+            | Kind::Q5K
+            | Kind::Q6K
+            | Kind::Iq2Xxs
+            | Kind::Iq2Xs
+            | Kind::Iq3Xxs
+            | Kind::Iq3S
+            | Kind::Iq2S => values.extend(super_blocks::weights(self.kind, bytes)),
             Kind::Iq4Nl => values.extend(bytes.as_chunks::<18>().0.iter().flat_map(iq4nl_weights)),
             Kind::Nv4 | Kind::Mx8 => values.extend(native_weights(self.kind, bytes)),
             Kind::GgmlNv4 => values.extend(ggml_nv4_weights(bytes, self.factor(map, row)?)),
@@ -341,6 +380,18 @@ impl Tensor {
                             .map(|(&q, x)| q as i8 as f32 * x)
                             .sum::<f32>()
                 })
+                .sum(),
+            Kind::Q3K
+            | Kind::Q4K
+            | Kind::Q5K
+            | Kind::Q6K
+            | Kind::Iq2Xxs
+            | Kind::Iq2Xs
+            | Kind::Iq3Xxs
+            | Kind::Iq3S
+            | Kind::Iq2S => super_blocks::weights(self.kind, row)
+                .zip(input)
+                .map(|(weight, x)| weight * x)
                 .sum(),
             // Sum in value order within each block, then in block order as for Q8.
             // Decode each weight first to match GGML's FP32 dequantization.
@@ -473,7 +524,10 @@ impl<'a> ExpertRows<'a> {
                                     }
                                     Kind::Mx8 => mx8_tile(row, inputs),
                                     Kind::Iq4Nl => iq4nl_tile(row, inputs),
-                                    _ => q8_tile(row, inputs),
+                                    Kind::Q8 => q8_tile(row, inputs),
+                                    _ => {
+                                        inputs.map(|input| self.tensor.dot_row(row, input, factor))
+                                    }
                                 }
                             };
                             for (dest, value) in output.iter_mut().zip(result) {
@@ -753,6 +807,65 @@ pub(crate) fn nv4_rows_to_ggml(rows: &[u8], width: usize) -> Vec<u8> {
 mod tests {
 
     use super::*;
+
+    fn check_ggml_dequant(id: u32, fixture: &[u8]) {
+        let kind = Kind::from_ggml(id).unwrap();
+        let width = 2 * 256;
+        let rows = 2;
+        let mut tensor = Tensor::new(kind, &[width, rows], 0).unwrap();
+        let packed_len = fixture.len() - width * rows * size_of::<f32>();
+        let (packed, reference) = fixture.split_at(packed_len);
+        tensor.locate(0, packed.len()).unwrap();
+        assert_eq!(tensor.range(), 0..packed.len());
+        assert!(Tensor::new(kind, &[width - 1], 0).is_err());
+
+        let input: Vec<_> = (0..width).map(|i| (i % 7) as f32 - 3.0).collect();
+        let projected = tensor.matvec(packed, &input).unwrap();
+        for (row, (reference, projected)) in reference
+            .chunks_exact(width * size_of::<f32>())
+            .zip(projected)
+            .enumerate()
+        {
+            let values = tensor.row(packed, row).unwrap();
+            assert_eq!(values.len(), width);
+            let reference = reference.as_chunks::<4>().0;
+            for (index, (&actual, &expected)) in values.iter().zip(reference).enumerate() {
+                assert_eq!(
+                    actual.to_bits(),
+                    u32::from_le_bytes(expected),
+                    "{kind:?} row {row}, value {index}"
+                );
+            }
+            let dot: f32 = reference
+                .iter()
+                .zip(&input)
+                .map(|(&weight, x)| f32::from_le_bytes(weight) * x)
+                .sum();
+            assert_eq!(projected.to_bits(), dot.to_bits(), "{kind:?} row {row}");
+        }
+    }
+
+    macro_rules! ggml_dequant_test {
+        ($test:ident, $id:literal, $fixture:literal) => {
+            #[test]
+            fn $test() {
+                check_ggml_dequant(
+                    $id,
+                    include_bytes!(concat!("../tests/fixtures/ggml-dequant/", $fixture, ".bin")),
+                );
+            }
+        };
+    }
+
+    ggml_dequant_test!(ggml_dequant_q3_k, 11, "q3_k");
+    ggml_dequant_test!(ggml_dequant_q4_k, 12, "q4_k");
+    ggml_dequant_test!(ggml_dequant_q5_k, 13, "q5_k");
+    ggml_dequant_test!(ggml_dequant_q6_k, 14, "q6_k");
+    ggml_dequant_test!(ggml_dequant_iq2_xxs, 16, "iq2_xxs");
+    ggml_dequant_test!(ggml_dequant_iq2_xs, 17, "iq2_xs");
+    ggml_dequant_test!(ggml_dequant_iq3_xxs, 18, "iq3_xxs");
+    ggml_dequant_test!(ggml_dequant_iq3_s, 21, "iq3_s");
+    ggml_dequant_test!(ggml_dequant_iq2_s, 22, "iq2_s");
 
     #[test]
     fn q8_has_signed_values_and_per_block_scale() {

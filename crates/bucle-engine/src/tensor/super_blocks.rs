@@ -1,0 +1,295 @@
+//! CPU decoders for the 256-value GGML blocks. Field order follows
+//! `ggml-common.h`; FP32 arithmetic follows `dequantize_row_*` in `ggml-quants.c`.
+
+use half::f16;
+
+use super::{Kind, iq_grids::*};
+
+const VALUES: usize = 256;
+type Decode = fn(&[u8]) -> Option<[f32; VALUES]>;
+
+pub(super) struct Format {
+    bytes: usize,
+    decode: Decode,
+}
+
+impl Format {
+    const fn new(bytes: usize, decode: Decode) -> Self {
+        Self { bytes, decode }
+    }
+
+    pub(super) const fn layout(self) -> (usize, usize, usize) {
+        (VALUES, self.bytes, 0)
+    }
+}
+
+pub(super) const Q3_K: Format = Format::new(110, q3_k);
+pub(super) const Q4_K: Format = Format::new(144, |block| q4_q5_k(block, 0));
+pub(super) const Q5_K: Format = Format::new(176, |block| q4_q5_k(block, 32));
+pub(super) const Q6_K: Format = Format::new(210, q6_k);
+pub(super) const IQ2_XXS: Format = Format::new(66, iq2_xxs);
+pub(super) const IQ2_XS: Format = Format::new(74, iq2_xs);
+pub(super) const IQ3_XXS: Format = Format::new(98, iq3_xxs);
+pub(super) const IQ3_S: Format = Format::new(110, iq3_s);
+pub(super) const IQ2_S: Format = Format::new(82, iq2_s);
+
+pub(super) fn weights(kind: Kind, row: &[u8]) -> impl Iterator<Item = f32> + '_ {
+    let format = match kind {
+        Kind::Q3K => Some(Q3_K),
+        Kind::Q4K => Some(Q4_K),
+        Kind::Q5K => Some(Q5_K),
+        Kind::Q6K => Some(Q6_K),
+        Kind::Iq2Xxs => Some(IQ2_XXS),
+        Kind::Iq2Xs => Some(IQ2_XS),
+        Kind::Iq3Xxs => Some(IQ3_XXS),
+        Kind::Iq3S => Some(IQ3_S),
+        Kind::Iq2S => Some(IQ2_S),
+        _ => None,
+    };
+    // The row width and byte count have already been validated with the same layout.
+    format
+        .into_iter()
+        .flat_map(move |format| row.chunks_exact(format.bytes).filter_map(format.decode))
+        .flatten()
+}
+
+fn at<T: Copy + Default>(values: &[T], index: usize) -> T {
+    // Indices come from fixed-size block loops or masked codebook indices.
+    values.get(index).copied().unwrap_or_default()
+}
+
+fn half_scale(word: &[u8; 2]) -> f32 {
+    f16::from_le_bytes(*word).to_f32()
+}
+
+fn q3_k(block: &[u8]) -> Option<[f32; VALUES]> {
+    let (high, block) = block.split_first_chunk::<32>()?;
+    let (low, block) = block.split_first_chunk::<64>()?;
+    let (scales_low, block) = block.split_first_chunk::<8>()?;
+    let (scales_high, d) = block.split_first_chunk::<4>()?;
+    let d = half_scale(d.try_into().ok()?);
+    Some(std::array::from_fn(|index| {
+        let group = index / 16;
+        let lo = (at(scales_low, group % 8) >> (4 * (group / 8))) & 15;
+        let hi = (at(scales_high, group % 4) >> (2 * (group / 4))) & 3;
+        let scale = d * f32::from(i16::from(lo | hi << 4) - 32);
+
+        let lane = index % 32;
+        let plane = index / 32;
+        let quant = (at(low, 32 * (plane / 4) + lane) >> (2 * (plane % 4))) & 3;
+        let offset = if at(high, lane) & (1 << plane) == 0 {
+            4
+        } else {
+            0
+        };
+        scale * f32::from(i16::from(quant) - offset)
+    }))
+}
+
+fn q4_q5_k(block: &[u8], high_bytes: usize) -> Option<[f32; VALUES]> {
+    let (d, block) = block.split_first_chunk::<2>()?;
+    let (min, block) = block.split_first_chunk::<2>()?;
+    let (scales, block) = block.split_first_chunk::<12>()?;
+    let (high, low) = block.split_at_checked(high_bytes)?;
+    let (d, min) = (half_scale(d), half_scale(min));
+
+    let mut values = [0.0; VALUES];
+    for (group, out) in values.as_chunks_mut::<32>().0.iter_mut().enumerate() {
+        // The first four scale/min pairs store six low bits each. The next
+        // four use the remaining two bits plus the nibbles in the last bytes.
+        let (scale_code, min_code) = if group < 4 {
+            (at(scales, group) & 63, at(scales, group + 4) & 63)
+        } else {
+            let packed = at(scales, group + 4);
+            (
+                (packed & 15) | (at(scales, group - 4) >> 6) << 4,
+                (packed >> 4) | (at(scales, group) >> 6) << 4,
+            )
+        };
+        let scale = d * f32::from(scale_code);
+        let minimum = min * f32::from(min_code);
+        for (lane, out) in out.iter_mut().enumerate() {
+            let packed = at(low, (group / 2) * 32 + lane);
+            let low_bits = (packed >> (4 * (group % 2))) & 15;
+            // Q4_K has no high-bit field, so it contributes zero.
+            let high_bit = ((at(high, lane) >> group) & 1) << 4;
+            *out = scale * f32::from(low_bits | high_bit) - minimum;
+        }
+    }
+    Some(values)
+}
+
+fn q6_k(block: &[u8]) -> Option<[f32; VALUES]> {
+    let (low, block) = block.split_first_chunk::<128>()?;
+    let (high, block) = block.split_first_chunk::<64>()?;
+    let (scales, d) = block.split_first_chunk::<16>()?;
+    let d = half_scale(d.try_into().ok()?);
+    Some(std::array::from_fn(|index| {
+        let half = index / 128;
+        let plane = (index % 128) / 32;
+        let low_bits = (at(low, half * 64 + index % 64) >> (4 * (plane / 2))) & 15;
+        let high_bits = (at(high, half * 32 + index % 32) >> (2 * plane)) & 3;
+        let scale = d * f32::from(at(scales, index / 16) as i8);
+        scale * f32::from(i16::from(low_bits | high_bits << 4) - 32)
+    }))
+}
+
+fn signed_grid(out: &mut [f32; 8], grid: u64, signs: u8, scale: f32) {
+    for ((out, magnitude), mask) in out.iter_mut().zip(grid.to_le_bytes()).zip(KMASK_IQ2XS) {
+        let sign = if signs & mask != 0 { -1.0 } else { 1.0 };
+        *out = scale * f32::from(magnitude) * sign;
+    }
+}
+
+fn grid_pair(first: u32, second: u32) -> u64 {
+    u64::from(first) | (u64::from(second) << 32)
+}
+
+fn packed_signs(word: u32, group: usize) -> u8 {
+    at(&KSIGNS_IQ2XS, ((word >> (7 * group)) & 127) as usize)
+}
+
+fn scale_nibble(byte: u8, group: usize) -> f32 {
+    f32::from((byte >> (4 * group)) & 15)
+}
+
+fn iq2_xxs(block: &[u8]) -> Option<[f32; VALUES]> {
+    let (d, quants) = block.split_first_chunk::<2>()?;
+    let d = half_scale(d);
+    let mut values = [0.0; VALUES];
+    for (out, packed) in values
+        .as_chunks_mut::<32>()
+        .0
+        .iter_mut()
+        .zip(quants.as_chunks::<8>().0)
+    {
+        let [g0, g1, g2, g3, b0, b1, b2, b3] = *packed;
+        let word = u32::from_le_bytes([b0, b1, b2, b3]);
+        let scale = d * (0.5 + (word >> 28) as f32) * 0.25;
+        for (group, (out, index)) in out
+            .as_chunks_mut::<8>()
+            .0
+            .iter_mut()
+            .zip([g0, g1, g2, g3])
+            .enumerate()
+        {
+            signed_grid(
+                out,
+                at(&IQ2XXS_GRID, usize::from(index)),
+                packed_signs(word, group),
+                scale,
+            );
+        }
+    }
+    Some(values)
+}
+
+fn iq2_xs(block: &[u8]) -> Option<[f32; VALUES]> {
+    let (d, block) = block.split_first_chunk::<2>()?;
+    let (quants, scales) = block.split_first_chunk::<64>()?;
+    let d = half_scale(d);
+    let mut values = [0.0; VALUES];
+    for (group, (out, &packed)) in values
+        .as_chunks_mut::<8>()
+        .0
+        .iter_mut()
+        .zip(quants.as_chunks::<2>().0)
+        .enumerate()
+    {
+        let code = u16::from_le_bytes(packed);
+        let scale = d * (0.5 + scale_nibble(at(scales, group / 4), (group / 2) % 2)) * 0.25;
+        signed_grid(
+            out,
+            at(&IQ2XS_GRID, usize::from(code & 511)),
+            at(&KSIGNS_IQ2XS, usize::from(code >> 9)),
+            scale,
+        );
+    }
+    Some(values)
+}
+
+fn iq2_s(block: &[u8]) -> Option<[f32; VALUES]> {
+    let (d, block) = block.split_first_chunk::<2>()?;
+    let (low, block) = block.split_first_chunk::<32>()?;
+    let (signs, block) = block.split_first_chunk::<32>()?;
+    let (high, scales) = block.split_first_chunk::<8>()?;
+    let d = half_scale(d);
+    let mut values = [0.0; VALUES];
+    for (group, ((out, &low), &signs)) in values
+        .as_chunks_mut::<8>()
+        .0
+        .iter_mut()
+        .zip(low)
+        .zip(signs)
+        .enumerate()
+    {
+        let high = (at(high, group / 4) >> (2 * (group % 4))) & 3;
+        let index = usize::from(low) | (usize::from(high) << 8);
+        let scale = d * (0.5 + scale_nibble(at(scales, group / 4), (group / 2) % 2)) * 0.25;
+        signed_grid(out, at(&IQ2S_GRID, index), signs, scale);
+    }
+    Some(values)
+}
+
+fn iq3_xxs(block: &[u8]) -> Option<[f32; VALUES]> {
+    let (d, block) = block.split_first_chunk::<2>()?;
+    let (quants, scales_and_signs) = block.split_first_chunk::<64>()?;
+    let d = half_scale(d);
+    let mut values = [0.0; VALUES];
+    for ((out, quants), &packed) in values
+        .as_chunks_mut::<32>()
+        .0
+        .iter_mut()
+        .zip(quants.as_chunks::<8>().0)
+        .zip(scales_and_signs.as_chunks::<4>().0)
+    {
+        let word = u32::from_le_bytes(packed);
+        let scale = d * (0.5 + (word >> 28) as f32) * 0.5;
+        for (group, (out, &[first, second])) in out
+            .as_chunks_mut::<8>()
+            .0
+            .iter_mut()
+            .zip(quants.as_chunks::<2>().0)
+            .enumerate()
+        {
+            let first = at(&IQ3XXS_GRID, usize::from(first));
+            let second = at(&IQ3XXS_GRID, usize::from(second));
+            signed_grid(
+                out,
+                grid_pair(first, second),
+                packed_signs(word, group),
+                scale,
+            );
+        }
+    }
+    Some(values)
+}
+
+fn iq3_s(block: &[u8]) -> Option<[f32; VALUES]> {
+    let (d, block) = block.split_first_chunk::<2>()?;
+    let (low, block) = block.split_first_chunk::<64>()?;
+    let (high, block) = block.split_first_chunk::<8>()?;
+    let (signs, scales) = block.split_first_chunk::<32>()?;
+    let d = half_scale(d);
+    let mut values = [0.0; VALUES];
+    for (group, ((out, &[first, second]), &signs)) in values
+        .as_chunks_mut::<8>()
+        .0
+        .iter_mut()
+        .zip(low.as_chunks::<2>().0)
+        .zip(signs)
+        .enumerate()
+    {
+        let high_bits = at(high, group / 4) >> (2 * (group % 4));
+        let first = usize::from(first) | (usize::from(high_bits & 1) << 8);
+        let second = usize::from(second) | (usize::from(high_bits & 2) << 7);
+        let scale = d * (1.0 + 2.0 * scale_nibble(at(scales, group / 8), (group / 4) % 2));
+        signed_grid(
+            out,
+            grid_pair(at(&IQ3S_GRID, first), at(&IQ3S_GRID, second)),
+            signs,
+            scale,
+        );
+    }
+    Some(values)
+}

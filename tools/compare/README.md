@@ -56,6 +56,25 @@ dump helper and run it with the `trace` command. A small gap between the 8th
 and 9th score marks a routing near-tie, where a tiny numeric difference can
 change the selected experts.
 
+## GGML CPU dequantization fixtures
+
+`ggml_dequant.c` uses the reference `to_float` functions in `libggml-base`.
+Use the llama.cpp checkout at `671b25ad2d9df945af67d59d0131d5ad65bfd0ff`
+with the CPU shared-library build. From the workspace root:
+
+```sh
+cc -std=c11 -O2 -Wall -Wextra -Werror -Icompare-output/llama.cpp/ggml/include \
+  tools/compare/ggml_dequant.c -Lcompare-output/llama-cpu-build/bin \
+  -Wl,-rpath,"$PWD/compare-output/llama-cpu-build/bin" -lggml-base \
+  -o compare-output/ggml_dequant
+compare-output/ggml_dequant crates/bucle-engine/tests/fixtures/ggml-dequant
+cargo test -p bucle-engine ggml_dequant
+```
+
+Each fixture stores four deterministic packed blocks, followed by their 1,024
+little-endian FP32 outputs. The FP16 scales include finite normals, subnormals
+and signed zero. The Rust tests use the checked-in fixtures without linking ggml.
+
 ## Forced routing
 
 A router near-tie (two expert scores a few `1e-7` apart) can flip one expert

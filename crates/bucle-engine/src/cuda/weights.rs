@@ -434,6 +434,7 @@ impl Device {
                 anyhow::bail!("native expert formats are not dense CUDA matrices")
             }
             Kind::Iq4Nl => anyhow::bail!("IQ4_NL is not supported for dense CUDA matrices"),
+            other => anyhow::bail!("{other:?} is not supported for dense CUDA matrices yet"),
         };
         Ok(Matrix {
             data: self
