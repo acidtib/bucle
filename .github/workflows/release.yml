@@ -60,7 +60,8 @@ jobs:
           path: ${{ env.PACKAGE }}.tar.gz*
 
   windows:
-    runs-on: windows-latest
+    # CUDA 12.x nvcc accepts Visual Studio 2017 to 2022 only.
+    runs-on: windows-2022
     env:
       CARGO_TERM_COLOR: always
     steps:
