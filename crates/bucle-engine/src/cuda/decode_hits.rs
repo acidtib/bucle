@@ -10,8 +10,8 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use cudarc::driver::{
-    CudaEvent, CudaSlice, DevicePtr, DevicePtrMut, DeviceRepr, LaunchConfig, PinnedHostSlice,
-    PushKernelArg, sys,
+    CudaEvent, CudaSlice, CudaStream, DevicePtr, DevicePtrMut, DeviceRepr, LaunchConfig,
+    PinnedHostSlice, PushKernelArg, result, sys,
 };
 
 use crate::{Model, model::Config, tensor::Kind};
@@ -21,7 +21,7 @@ use super::{
     device::{Device, THREADS, grid, launch},
     expert_cache::{ExpertCache, Key},
     experts::ExpertWork,
-    pool::Pool,
+    pool::{PeerAccess, Pool},
     weights::{KIND_MX8_REPACKED, KIND_NL4_REPACKED, KIND_NV4_REPACKED, KIND_Q8_REPACKED},
 };
 
@@ -87,9 +87,29 @@ impl SlotTable {
     }
 }
 
+enum PeerRows {
+    Host(usize),
+    Device(u64),
+}
+
+impl PeerRows {
+    fn host_offset(cpu: usize, rows: usize, index: usize) -> usize {
+        cpu + (index + 1) * rows.div_ceil(2)
+    }
+
+    fn address(&self, mapped: u64, cpu: usize, rows: usize) -> u64 {
+        match *self {
+            Self::Host(index) => {
+                mapped + (Self::host_offset(cpu, rows, index) * size_of::<u64>()) as u64
+            }
+            Self::Device(address) => address,
+        }
+    }
+}
+
 /// One cacheable, portable pinned allocation, split into a bell, input, chosen
-/// IDs, CPU rows and independent peer output blocks. Raw pointers let us enqueue
-/// DMA without forming exclusive Rust slices over memory another thread uses.
+/// IDs, CPU rows and output blocks for peers without direct access. Raw pointers
+/// let us enqueue DMA without forming exclusive Rust slices over shared memory.
 pub(super) struct VisitRing {
     _allocation: PinnedHostSlice<u64>,
     base: NonNull<u64>,
@@ -100,10 +120,13 @@ pub(super) struct VisitRing {
     /// Word the GPU writes with the visit's sequence once its routes are on the host.
     signal: usize,
     peers: CudaSlice<u64>,
+    routes_ready: Option<CudaEvent>,
+    downloaded: Option<CudaEvent>,
 }
 
 // SAFETY: The pointer is stable and owned by the pinned allocation. Only the
-// primary DMA writes the input/IDs; the download event precedes all reads.
+// primary DMA writes the input/IDs; the download event orders fallback peer
+// reads, and the GPU's signal orders CPU reads.
 // Only the scoped miss thread writes CPU rows, before its Release bell store;
 // peer DMA writes disjoint blocks, each ordered before merge by a peer event.
 // The ring is not reused or freed until those streams complete.
@@ -115,14 +138,18 @@ impl VisitRing {
         device: &Device,
         width: usize,
         top: usize,
-        peers: &[usize],
+        peers: &[Peer],
         devices: usize,
     ) -> Result<Self> {
         let cpu = 1 + width.div_ceil(2) + top.div_ceil(2);
         let rows = width.checked_mul(top).context("decode ring row count")?;
+        let host_peers = peers
+            .iter()
+            .filter(|peer| matches!(peer.rows, PeerRows::Host(_)))
+            .count();
         let words = rows
             .div_ceil(2)
-            .checked_mul(peers.len() + 1)
+            .checked_mul(host_peers + 1)
             .and_then(|words| words.checked_add(cpu + 1))
             .filter(|&words| words <= isize::MAX as usize / size_of::<u64>())
             .context("decode ring size")?;
@@ -144,10 +171,10 @@ impl VisitRing {
             sys::cuMemHostGetDevicePointer_v2(&mut mapped, base.as_ptr().cast(), 0).result()?;
         }
         let mut addresses = vec![0u64; devices];
-        for (index, &ordinal) in peers.iter().enumerate() {
-            let offset = cpu + (index + 1) * rows.div_ceil(2);
-            *addresses.get_mut(ordinal).context("decode peer ordinal")? =
-                mapped + (offset * size_of::<u64>()) as u64;
+        for peer in peers {
+            *addresses
+                .get_mut(peer.hits.ordinal as usize)
+                .context("decode peer ordinal")? = peer.rows.address(mapped, cpu, rows);
         }
         Ok(Self {
             _allocation: allocation,
@@ -158,6 +185,12 @@ impl VisitRing {
             cpu,
             signal: words - 1,
             peers: stream.clone_htod(&addresses)?,
+            routes_ready: (host_peers < peers.len())
+                .then(|| stream.context().new_event(None))
+                .transpose()?,
+            downloaded: (host_peers != 0)
+                .then(|| stream.context().new_event(None))
+                .transpose()?,
         })
     }
 
@@ -182,37 +215,78 @@ impl VisitRing {
         input: &Vector,
         chosen: &CudaSlice<u32>,
     ) -> Result<()> {
-        device.stream.context().bind_to_thread()?;
+        let stream = &device.stream;
+        if let Some(ready) = &self.routes_ready {
+            ready.record(stream)?;
+        }
+        stream.context().bind_to_thread()?;
         // SAFETY: These disjoint ranges belong to the visit's pinned entry,
-        // with exactly one input row and `top` choices. No readers until the
-        // event the caller records after these copies.
+        // with exactly one input row and `top` choices. Readers wait for the
+        // download event (fallback peers) or the sequence signal (CPU).
         unsafe {
             download(device, self.at(1), input, self.width)?;
             download(device, self.chosen(), chosen, self.top)?;
         }
-        Ok(())
-    }
-
-    fn peer_input(&self, peer: &mut Peer, ready: &CudaEvent) -> Result<()> {
-        let device = &peer.hits.device;
-        device.stream.wait(ready)?;
-        // SAFETY: The wait precedes DMA reads of the immutable input and IDs;
-        // their ranges remain live through the peer's completion event.
-        unsafe {
-            upload(device, self.at(1), &mut peer.input, self.width)?;
-            upload(device, self.chosen(), &mut peer.chosen, self.top)?;
+        if let Some(downloaded) = &self.downloaded {
+            downloaded.record(stream)?;
         }
         Ok(())
     }
 
-    fn peer_output(&self, peer: &DecodeDevice, index: usize) -> Result<CudaEvent> {
-        let rows = self.width * self.top;
-        let offset = self.cpu + (index + 1) * rows.div_ceil(2);
-        peer.device.stream.context().bind_to_thread()?;
-        // SAFETY: Each peer has its own block and the primary only reads it
-        // after waiting on the returned event.
-        unsafe { download(&peer.device, self.at(offset), &peer.values, rows)? };
-        Ok(peer.device.stream.record_event(None)?)
+    fn peer_input(
+        &self,
+        peer: &mut Peer,
+        (input, chosen): (&Vector, &CudaSlice<u32>),
+    ) -> Result<()> {
+        let device = &peer.hits.device;
+        // Both paths copy the same input bytes and IDs. Merge reads the same
+        // FP32 values in the same rank order regardless of where they reside.
+        match peer.rows {
+            PeerRows::Device(_) => {
+                device.stream.wait(
+                    self.routes_ready
+                        .as_ref()
+                        .context("missing peer route event")?,
+                )?;
+                // SAFETY: The event orders reads after GPU 0's writes. The
+                // destination buffers fit these slices and the caller keeps the
+                // sources live until the peer finishes, even on enqueue errors.
+                unsafe {
+                    copy_peer(&device.stream, input, &mut peer.input)?;
+                    copy_peer(&device.stream, chosen, &mut peer.chosen)?;
+                }
+            }
+            PeerRows::Host(_) => {
+                device.stream.wait(
+                    self.downloaded
+                        .as_ref()
+                        .context("missing route download event")?,
+                )?;
+                // SAFETY: The wait precedes reads of the pinned input and
+                // IDs, which remain live through peer completion.
+                unsafe {
+                    upload(device, self.at(1), &mut peer.input, self.width)?;
+                    upload(device, self.chosen(), &mut peer.chosen, self.top)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn peer_output(&self, peer: &Peer) -> Result<CudaEvent> {
+        let hits = &peer.hits;
+        if let PeerRows::Host(index) = peer.rows {
+            let rows = self.width * self.top;
+            let offset = PeerRows::host_offset(self.cpu, rows, index);
+            hits.device.stream.context().bind_to_thread()?;
+            // SAFETY: Each fallback peer has a disjoint block. The primary
+            // waits on the returned event before reading it.
+            unsafe { download(&hits.device, self.at(offset), &hits.values, rows)? };
+        }
+        // With direct access, the same volatile global load reads peer VRAM
+        // after this event. The next visit's route event follows this merge,
+        // so the peer cannot overwrite its values while the merge reads them.
+        Ok(hits.device.stream.record_event(None)?)
     }
 
     fn serve(
@@ -244,6 +318,32 @@ impl VisitRing {
         }
         Ok(())
     }
+}
+
+unsafe fn copy_peer<T: DeviceRepr>(
+    dest_stream: &CudaStream,
+    source: &CudaSlice<T>,
+    dest: &mut CudaSlice<T>,
+) -> Result<()> {
+    let source_stream = source.stream();
+    let bytes = source.num_bytes();
+    let (source, _read) = source.device_ptr(source_stream);
+    let (dest, _write) = dest.device_ptr_mut(dest_stream);
+    // SAFETY: The caller ensures both allocations are live and sized for the
+    // copy, peer access is enabled, and the destination stream waited on the
+    // producer. Unlike cudarc's cross-context memcpy_dtod, this does not record
+    // a fresh source event after the pinned downloads already in that stream.
+    unsafe {
+        result::memcpy_peer_async(
+            dest_stream.context().cu_ctx(),
+            dest,
+            source_stream.context().cu_ctx(),
+            source,
+            bytes,
+            dest_stream.cu_stream(),
+        )?;
+    }
+    Ok(())
 }
 
 // Caller binds the stream's context, bounds `len` by both allocations and
@@ -511,6 +611,7 @@ struct Peer {
     hits: DecodeDevice,
     input: Vector,
     chosen: CudaSlice<u32>,
+    rows: PeerRows,
 }
 
 pub(super) struct DecodeGpu {
@@ -550,7 +651,7 @@ impl DecodeGpu {
 
     pub(super) fn launch(
         &mut self,
-        (entry, downloaded): (&VisitRing, &CudaEvent),
+        entry: &VisitRing,
         (input, chosen, scales): (&Vector, &CudaSlice<u32>, &Vector),
         (table, layer, sequence): (&SlotTable, usize, u64),
         output: &mut Vector,
@@ -575,15 +676,15 @@ impl DecodeGpu {
         self.primary
             .launch((input, chosen), (row.clone(), top), layer_shape, config)?;
         let device = &self.primary.device;
-        for (index, peer) in self.peers.iter_mut().enumerate() {
-            entry.peer_input(peer, downloaded)?;
+        for peer in &mut self.peers {
+            entry.peer_input(peer, (input, chosen))?;
             peer.hits.launch(
                 (&peer.input, &peer.chosen),
                 (row.clone(), top),
                 layer_shape,
                 config,
             )?;
-            let ready = entry.peer_output(&peer.hits, index)?;
+            let ready = entry.peer_output(peer)?;
             device.stream.wait(&ready)?;
         }
         let width = entry.width as u32;
@@ -676,17 +777,29 @@ impl DecodeHits {
         let device = pool.primary();
         let primary = DecodeDevice::new(device, 0, slots, table.entries.len(), shape)?;
         let mut peers = Vec::new();
-        let mut ordinals = Vec::new();
-        let peer_devices = pool.peers();
+        let mut host_index = 0;
+        let peer_devices = pool.decode_peers();
         let device_count = 1 + peer_devices.len();
-        for (ordinal, peer) in peer_devices {
+        for (ordinal, peer, access) in peer_devices {
             if slots.iter().any(|&(target, _)| target as usize == ordinal) {
+                let hits = DecodeDevice::new(peer, ordinal, slots, table.entries.len(), shape)?;
+                let rows = match access {
+                    PeerAccess::Direct => {
+                        let (address, _read) = hits.values.device_ptr(&peer.stream);
+                        PeerRows::Device(address)
+                    }
+                    PeerAccess::Host => {
+                        let rows = PeerRows::Host(host_index);
+                        host_index += 1;
+                        rows
+                    }
+                };
                 peers.push(Peer {
-                    hits: DecodeDevice::new(peer, ordinal, slots, table.entries.len(), shape)?,
+                    hits,
                     input: peer.buffer(width)?,
                     chosen: peer.buffer(top)?,
+                    rows,
                 });
-                ordinals.push(ordinal);
             }
         }
         let kind = |kind| match kind {
@@ -724,7 +837,7 @@ impl DecodeHits {
                     .get(visit.layer)
                     .context("decode ring layer")?
                     .experts_used;
-                VisitRing::new(device, width, top, &ordinals, device_count)
+                VisitRing::new(device, width, top, &peers, device_count)
             })
             .collect::<Result<_>>()?;
         Ok(Self {
@@ -784,6 +897,13 @@ impl Drop for DecodeHits {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn peer_rows_choose_pinned_block_or_device_address() {
+        assert_eq!(PeerRows::Host(0).address(0x1000, 5, 9), 0x1050);
+        assert_eq!(PeerRows::Host(1).address(0x1000, 5, 9), 0x1078);
+        assert_eq!(PeerRows::Device(0x2000).address(0x1000, 5, 9), 0x2000);
+    }
 
     #[test]
     fn slot_table_requires_current_ready_content() -> Result<()> {

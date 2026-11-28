@@ -846,7 +846,7 @@ impl AsRef<Vector> for ExpertInput {
 struct Handoff {
     /// The MoE input on the device, for cache hits.
     mlp: ExpertInput,
-    downloaded: Arc<CudaEvent>,
+    downloaded: Option<CudaEvent>,
     /// The fast decode path keeps the chosen IDs and scales in VRAM.
     device_routes: Option<(CudaSlice<u32>, Vector)>,
     events: VisitEvents,
@@ -3043,6 +3043,9 @@ impl<'a> CudaState<'a> {
             .take()
             .context("missing decode pipeline")?;
         let mut work = std::mem::take(&mut self.stage.expert_work);
+        // If enqueueing a peer copy or its merge fails, keep the source
+        // allocations alive until the miss worker exits and poison drains.
+        let mut in_flight = None;
         let result = (|| {
             let first = decode.next_sequence()?;
             cache.snapshot_decode(&mut decode.table, |ordinal, uploaded| {
@@ -3098,21 +3101,25 @@ impl<'a> CudaState<'a> {
                         })?;
                         let entry = ring.visit(index)?;
                         self.visit_dense(&mut run, index, Some(entry))?;
-                        let handoff = run.handoff.take().context("decode visit without router")?;
-                        let (chosen, scales) =
-                            handoff.device_routes.context("missing decode routes")?;
-                        // Send the already-recorded producer event before the consumer
-                        // can spin. The unbounded channel never waits for the worker.
+                        in_flight = run.handoff.take();
+                        let handoff = in_flight.as_ref().context("decode visit without router")?;
+                        let (chosen, scales) = handoff
+                            .device_routes
+                            .as_ref()
+                            .context("missing decode routes")?;
+                        // Notify the miss worker before the merge can spin.
+                        // The unbounded channel never waits for the worker.
                         send.send(DecodeMessage::Visit(index))
                             .map_err(|_| anyhow::anyhow!("decode miss thread exited"))?;
                         decode.gpu.launch(
-                            (entry, &handoff.downloaded),
-                            (handoff.mlp.as_ref(), &chosen, &scales),
+                            entry,
+                            (handoff.mlp.as_ref(), chosen, scales),
                             (table, visit.layer, first + index as u64),
                             &mut run.buffers.device_output,
                             &model.config,
                         )?;
-                        let mut events = handoff.events;
+                        let Handoff { mut events, .. } =
+                            in_flight.take().context("decode visit without router")?;
                         events.post_begin = self.timing.event(self.stage.pool.primary())?;
                         self.visit_finish(&mut run, index, events)?;
                     }
@@ -3628,7 +3635,11 @@ impl<'a> CudaState<'a> {
         // path. A blocking-sync event put the thread to sleep and the driver
         // woke it 100 us or more late per visit; spinning while waiting (the
         // default event) gained about 32% decode speed (#36).
-        let downloaded = Arc::new(device.stream.record_event(None)?);
+        let downloaded = if ring.is_none() {
+            Some(device.stream.record_event(None)?)
+        } else {
+            None
+        };
         let transfer_end = if ring.is_none() {
             timing.event(device)?
         } else {
@@ -3689,7 +3700,11 @@ impl<'a> CudaState<'a> {
         let handoff = run.handoff.as_mut().context("visit without dense phase")?;
         let buffers = &mut run.buffers;
         let wait_begin = Instant::now();
-        handoff.downloaded.synchronize()?;
+        handoff
+            .downloaded
+            .as_ref()
+            .context("missing route download event")?
+            .synchronize()?;
         handoff.expert_begin = Instant::now();
         let choices = buffers
             .chosen
