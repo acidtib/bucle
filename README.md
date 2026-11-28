@@ -51,13 +51,13 @@ the second card. The chart comes from `tools/compare/bench_chart.py`; details ar
 ## Install
 
 Download a build from the [releases](https://github.com/acidtib/bucle/releases) page and unpack
-it. `x86_64-linux-avx2` is for CPUs with AVX2 (most from 2013 on); `x86_64-linux` runs on any
-x86-64 CPU. Both need Linux with glibc 2.31 or newer and an NVIDIA driver for CUDA 12 (525 or
-newer), and target Pascal (GTX 10-series) and newer GPUs.
+it. The `x86_64-linux` build runs on any x86-64 CPU and picks its AVX2 kernels at run time. It
+needs Linux with glibc 2.31 or newer and an NVIDIA driver for CUDA 12 (525 or
+newer), and targets Pascal (GTX 10-series) and newer GPUs.
 
 ```sh
-tar xzf bucle-v0.1.3-x86_64-linux-avx2.tar.gz
-./bucle-v0.1.3-x86_64-linux-avx2/bucle serve unsloth/Inkling-2-Mini-GGUF
+tar xzf bucle-v0.1.3-x86_64-linux.tar.gz
+./bucle-v0.1.3-x86_64-linux/bucle serve unsloth/Inkling-2-Mini-GGUF
 ```
 
 `serve` takes a GGUF path or a Hugging Face model, and downloads the model on first use:

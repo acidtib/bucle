@@ -17,16 +17,6 @@ jobs:
     # still targets Pascal (sm_61); the kernels are embedded as a cubin and the
     # driver library is loaded at run time, so the binary links only libc.
     container: nvidia/cuda:12.4.1-devel-ubuntu20.04
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          # AVX2 CPUs (Haswell, 2013, and later). The AVX2 kernels are picked at run
-          # time either way; this build also lets the compiler use AVX2 elsewhere.
-          - name: x86_64-linux-avx2
-            cpu: x86-64-v3
-          - name: x86_64-linux
-            cpu: x86-64
     env:
       CARGO_TERM_COLOR: always
       DEBIAN_FRONTEND: noninteractive
@@ -44,19 +34,21 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ matrix.name }}-${{ hashFiles('Cargo.lock') }}
+          key: x86_64-linux-${{ hashFiles('Cargo.lock') }}
       - name: Test
         run: cargo test --release
       - name: Build
+        # Baseline x86-64: the AVX2 kernels are picked at run time, and an x86-64-v3 build
+        # measured no faster (#59).
         env:
-          RUSTFLAGS: -C target-cpu=${{ matrix.cpu }}
+          RUSTFLAGS: -C target-cpu=x86-64
         run: cargo build --release --features cuda
       - name: Package
         shell: bash
         run: |
           version="${GITHUB_REF_NAME}"
           [ "${GITHUB_REF_TYPE}" = tag ] || version="${GITHUB_SHA:0:7}"
-          dir="bucle-${version}-${{ matrix.name }}"
+          dir="bucle-${version}-x86_64-linux"
           mkdir "$dir"
           cp target/release/bucle README.md LICENSE "$dir/"
           tar czf "$dir.tar.gz" "$dir"
@@ -64,7 +56,7 @@ jobs:
           echo "PACKAGE=$dir" >> "$GITHUB_ENV"
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.name }}
+          name: x86_64-linux
           path: ${{ env.PACKAGE }}.tar.gz*
 
   windows:
