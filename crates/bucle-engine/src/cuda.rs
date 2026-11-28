@@ -53,6 +53,7 @@ struct ContextCapacity<'a> {
     // Set only while constructing a full-attention slot and its distributed pages.
     // Each page owner keeps its own dispatch for subsequent growth and attention.
     q4: Option<Q4Allocation<'a>>,
+    full_prefill: &'a [(usize, CudaFunction)],
 }
 
 impl ContextCapacity<'_> {
@@ -63,6 +64,7 @@ impl ContextCapacity<'_> {
             page_rows: KV_PAGE,
             pages,
             q4: None,
+            full_prefill: &[],
         }
     }
 
@@ -289,6 +291,7 @@ struct Q4Kernels {
     attend_q4: CudaFunction,
     attend_split_q4: CudaFunction,
     attend_tiled_q4: CudaFunction,
+    attend_tiled_full_q4: CudaFunction,
     rotate_q4: CudaFunction,
     #[cfg(test)]
     read_kv_q4: CudaFunction,
@@ -308,11 +311,29 @@ impl Q4Kernels {
             attend_q4: module.load_function("attend_q4")?,
             attend_split_q4: module.load_function("attend_split_q4")?,
             attend_tiled_q4: module.load_function("attend_tiled_q4")?,
+            attend_tiled_full_q4: module.load_function("attend_tiled_full_q4")?,
             rotate_q4: module.load_function("rotate_q4")?,
             #[cfg(test)]
             read_kv_q4: module.load_function("read_kv_q4")?,
         })
     }
+}
+
+fn load_full_prefill(device: &Device, format: KvFormat) -> Result<CudaFunction> {
+    let name = match format {
+        KvFormat::F32 => "attend_tiled_full_f32",
+        KvFormat::F16 => "attend_tiled_full_f16",
+        KvFormat::Q8 => "attend_tiled_full_q8",
+        KvFormat::Q4 => "attend_tiled_full_q4",
+    };
+    let module = device
+        .stream
+        .context()
+        .load_module(Ptx::from_binary(
+            include_bytes!(concat!(env!("OUT_DIR"), "/inference.cubin")).to_vec(),
+        ))
+        .context("could not load full-attention prefill CUDA kernels")?;
+    Ok(module.load_function(name)?)
 }
 
 #[derive(Clone, Copy)]
@@ -519,6 +540,7 @@ struct KvPages {
     capacity: u32,
     width: usize,
     q4: Option<(u32, Arc<Q4Kernels>)>,
+    full_prefill: Option<CudaFunction>,
     mapped: bool,
 }
 
@@ -532,6 +554,10 @@ impl KvPages {
         page_rows: usize,
         pages: usize,
     ) -> Result<Self> {
+        let full_prefill = [(
+            device.stream.context().ordinal(),
+            load_full_prefill(device, format)?,
+        )];
         Self::planned(
             device,
             format,
@@ -541,6 +567,7 @@ impl KvPages {
                 page_rows,
                 pages,
                 q4: None,
+                full_prefill: &full_prefill,
             },
             None,
         )
@@ -571,9 +598,9 @@ impl KvPages {
         let index_address = device_indices
             .as_ref()
             .map_or(0, |indices| indices.device_ptr(&device.stream).0);
+        let ordinal = device.stream.context().ordinal();
         let q4 = if format == KvFormat::Q4 {
             let q4 = context.q4.context("missing Q4 page layout")?;
-            let ordinal = device.stream.context().ordinal();
             let (_, kernels) = q4
                 .kernels
                 .iter()
@@ -583,6 +610,11 @@ impl KvPages {
         } else {
             None
         };
+        let full_prefill = context
+            .full_prefill
+            .iter()
+            .find(|(device, _)| *device == ordinal)
+            .map(|(_, function)| function.clone());
         let mut kv = Self {
             pages: Vec::new(),
             table: device.buffer(indices.map_or_else(|| context.max_pages(), <[u32]>::len))?,
@@ -594,6 +626,7 @@ impl KvPages {
             capacity: u32::try_from(context.limit)?,
             width,
             q4,
+            full_prefill,
             mapped,
         };
         kv.add_pages(device, context.pages)?;
@@ -1117,6 +1150,7 @@ impl Device {
                 page_rows: ring,
                 pages: 1,
                 q4: None,
+                full_prefill: &[],
             }
         } else {
             context
@@ -1906,23 +1940,53 @@ impl Device {
             let mut grid = grid(kv_heads, batch.div_ceil(tokens), 0);
             grid.grid_dim.2 = pages;
             grid.block_dim.0 = scale * THREADS;
-            let sliding = u32::from(sliding);
-            launch_kv!(
-                self,
-                [
-                    attend_tiled,
-                    attend_tiled_f16,
-                    attend_tiled_q8,
-                    attend_tiled_q4
-                ],
-                grid,
-                [q, relative, sinks, table],
-                kv,
-                [
-                    partial, &width, &heads, &kv_heads, &rel_width, &extent, &window, &position,
-                    &batch, &tokens, &sliding,
-                ]
-            );
+            if sliding {
+                launch_kv!(
+                    self,
+                    [
+                        attend_tiled,
+                        attend_tiled_f16,
+                        attend_tiled_q8,
+                        attend_tiled_q4
+                    ],
+                    grid,
+                    [q, relative, sinks, table],
+                    kv,
+                    [
+                        partial, &width, &heads, &kv_heads, &rel_width, &extent, &window,
+                        &position, &batch, &tokens, &1u32,
+                    ]
+                );
+            } else {
+                let kernel = kv
+                    .q4
+                    .as_ref()
+                    .map(|(_, kernels)| &kernels.attend_tiled_full_q4)
+                    .or(kv.full_prefill.as_ref())
+                    .context("missing full-attention prefill kernel on page device")?;
+                let mut args = self.stream.launch_builder(kernel);
+                args.arg(q)
+                    .arg(relative)
+                    .arg(sinks)
+                    .arg(table)
+                    .arg(&kv.table)
+                    .arg(&kv.page_rows)
+                    .arg(&kv.capacity)
+                    .arg(&kv.index_address)
+                    .arg(partial)
+                    .arg(&width)
+                    .arg(&heads)
+                    .arg(&kv_heads)
+                    .arg(&rel_width)
+                    .arg(&extent)
+                    .arg(&window)
+                    .arg(&position)
+                    .arg(&batch)
+                    .arg(&tokens);
+                // SAFETY: Arguments match the full-attention CUDA signature and all buffers
+                // are live on this stream with the same layout as the sliding launch.
+                unsafe { args.launch(grid) }.context("attend_tiled_full")?;
+            }
         } else {
             // Larger chunks already fill the GPU with query heads. Keep the fallback
             // block as wide as the window for a ring or one full page otherwise.
@@ -2236,6 +2300,7 @@ impl<'a> CudaState<'a> {
             page_rows: plan.page_rows,
             pages: initial_pages,
             q4: None,
+            full_prefill: &[],
         };
         ensure!(
             context.page_rows.is_multiple_of(ATTEND_SPLIT as usize)
@@ -2293,6 +2358,16 @@ impl<'a> CudaState<'a> {
         } else {
             Vec::new()
         };
+        let full_prefill = if format == KvFormat::Q4 {
+            Vec::new()
+        } else {
+            // Resolve the selected format once for each GPU that owns full-attention pages.
+            std::iter::once((0, pool.primary()))
+                .chain(pool.peers())
+                .filter(|(ordinal, _)| !placement.indices(*ordinal).is_empty())
+                .map(|(ordinal, device)| Ok((ordinal, load_full_prefill(device, format)?)))
+                .collect::<Result<Vec<_>>>()?
+        };
         let peer_attention = PeerAttention::new(&pool, &placement, model)?;
         // Dense weights and convolution histories live on GPU 0.
         let device = pool.primary();
@@ -2336,6 +2411,7 @@ impl<'a> CudaState<'a> {
                             head_width: layer.head_width as u32,
                             kernels: &q4_kernels,
                         }),
+                        full_prefill: &full_prefill,
                         ..context
                     };
                     let host = (!layer.sliding && !placement.host_indices().is_empty())
@@ -4999,6 +5075,7 @@ mod tests {
                     head_width: width as u32,
                     kernels: &kernels,
                 }),
+                full_prefill: &[],
             },
             None,
         )

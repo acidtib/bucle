@@ -1922,8 +1922,7 @@ extern "C" __global__ void attend_split_q4(const float *q, const float *relative
 // swizzled load of a key serves six queries and the queries are shared-memory
 // broadcasts. The previous kernel took 12 rows (4 tokens) per block, reloaded the whole
 // window for every four tokens and scored one (query, key) pair per thread from padded
-// rows; sliding visits ran at about 3% of FP32 peak (issue #38). The relative-bias rows
-// a tile pair needs are staged in shared memory too.
+// rows; sliding visits ran at about 3% of FP32 peak (issue #38).
 // Each query keeps its own online softmax for this page, with no sink. Tile boundaries
 // for a full slot start at the page boundary, and for a ring at the block's lowest key.
 // Requires width == 128, blockDim.x of 128 or 256, rel_width == tiled_relative and
@@ -1932,13 +1931,11 @@ constexpr uint warp_queries = 6;
 constexpr uint tiled_queries = 8 * warp_queries;
 constexpr uint tiled_keys = 32;
 constexpr uint tiled_relative = 16;
-// Distances one (query block, key tile) pair spans: tokens - 1 + tiled_keys.
-constexpr uint tiled_distances = tiled_queries + tiled_keys - 1;
 // One key per lane, and a 128-wide head is one float4 per lane. The host requires
 // full pages to be multiples of ATTEND_SPLIT (one warp), so no full-slot tile crosses a page.
 static_assert(tiled_keys == warp, "one key per lane");
 
-template <typename KV>
+template <typename KV, bool Full>
 __device__ void attend_tiled_impl(const float *q, const float *relative, const float *sinks,
                                   const float *table, kv_slot slot,
                                   float *partial, uint width, uint heads,
@@ -1949,11 +1946,11 @@ __device__ void attend_tiled_impl(const float *q, const float *relative, const f
     // so the eight lanes of a quarter warp read eight different bank groups.
     __shared__ float4 kv_tile[tiled_keys * 32];
     __shared__ float4 q_tile[tiled_queries * 32];
-    __shared__ float4 r_tile[tiled_queries * (tiled_relative / 4)];
-    // Bias table rows by distance, swizzled by float4 (column ^ (row / 2) % 4): lanes read
-    // consecutive rows, and 16-float rows put every other row on the same banks.
-    __shared__ float4 t_tile[tiled_distances * (tiled_relative / 4)];
+    // [warp][query][key]: each lane stores one key, then the warp broadcasts four at once.
+    __shared__ __align__(16) float weight_tile[tiled_queries / warp_queries][warp_queries][tiled_keys];
     __shared__ kv_page page;
+    static_assert(sizeof(kv_tile) + sizeof(q_tile) + sizeof(weight_tile) + sizeof(page) <= 48 * 1024,
+                  "prefill attention must fit Pascal's per-block shared memory");
     // All full-slot tiles in this block start at or within the same page. A ring
     // uses page zero (gridDim.z == 1), even if a tile wraps within it.
     if (threadIdx.x == 0) page = slot.pages[blockIdx.z];
@@ -1964,16 +1961,16 @@ __device__ void attend_tiled_impl(const float *q, const float *relative, const f
     const uint count = here * group;
     const float scale = 1.0f / sqrtf(float(width));
     const uint lane = threadIdx.x % warp;
-    const uint base_query = threadIdx.x / warp * warp_queries;
+    const uint warp_id = threadIdx.x / warp;
+    const uint base_query = warp_id * warp_queries;
+    auto &weights = weight_tile[warp_id];
     // Query n of the block: token first + n / group, head kv_head * group + n % group.
 #define query_row(n) (size_t(first + (n) / group) * heads + kv_head * group + (n) % group)
     const float4 *q4 = reinterpret_cast<const float4 *>(q);
+    const float4 *relative4 = reinterpret_cast<const float4 *>(relative);
     const float4 *table4 = reinterpret_cast<const float4 *>(table);
     for (uint i = threadIdx.x; i < count * 32; i += blockDim.x)
         q_tile[i] = q4[query_row(i / 32) * 32 + i % 32];
-    for (uint i = threadIdx.x; i < count * tiled_relative; i += blockDim.x)
-        reinterpret_cast<float *>(r_tile)[i] =
-            relative[query_row(i / tiled_relative) * rel_width + i % tiled_relative];
     float maximum[warp_queries], sum[warp_queries], sink[warp_queries];
     float4 result[warp_queries];
     #pragma unroll
@@ -2003,19 +2000,9 @@ __device__ void attend_tiled_impl(const float *q, const float *relative, const f
             const kv4 key = kv_load4(page.keys.view<KV>(), kv + c);
             kv_tile[k * 32 + (c ^ (k % 8))] = make_float4(key.x, key.y, key.z, key.w);
         }
-        // Row t holds distance first_pos + t - (start + tiled_keys - 1); rows outside
-        // [0, extent) only meet masked or zero-bias pairs.
-        const int base = int(first_pos) - int(start) - int(tiled_keys - 1);
-        for (uint i = threadIdx.x; i < (here + tiled_keys - 1) * 4; i += blockDim.x) {
-            const uint t = i / 4, c = i % 4;
-            const int distance = base + int(t);
-            t_tile[t * 4 + (c ^ (t / 2 % 4))] = distance >= 0 && uint(distance) < extent
-                                                    ? table4[size_t(distance) * 4 + c]
-                                                    : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-        }
         __syncthreads();
         float dot[warp_queries] = {};
-        for (uint c = 0; c < 32; ++c) {
+        const auto score_column = [&](uint c) {
             const float4 k = kv_tile[lane * 32 + (c ^ (lane % 8))];
             #pragma unroll
             for (uint j = 0; j < warp_queries; ++j) {
@@ -2025,9 +2012,21 @@ __device__ void attend_tiled_impl(const float *q, const float *relative, const f
                 dot[j] += query.z * k.z;
                 dot[j] += query.w * k.w;
             }
+        };
+        // Unroll QK by 4 and grouped PV by 2 without changing accumulation order.
+        // GTX 1080, ms/launch (full 8192, full 32768, sliding 1024):
+        // baseline 115.7/495.5/21.96, unrolled 77.0/333.0/25.05, other factors about
+        // 129/582/24.7. Keep the original loops for sliding visits.
+        if (Full) {
+            #pragma unroll 4
+            for (uint c = 0; c < 32; ++c)
+                score_column(c);
+        } else {
+            for (uint c = 0; c < 32; ++c)
+                score_column(c);
         }
         const uint key = start + lane;
-        float weight[warp_queries], carry[warp_queries];
+        float carry[warp_queries];
         #pragma unroll
         for (uint j = 0; j < warp_queries; ++j) {
             const uint n = base_query + j;
@@ -2036,13 +2035,14 @@ __device__ void attend_tiled_impl(const float *q, const float *relative, const f
             float logit = -INFINITY;
             if (n < count && lane < keys_here && key <= pos && pos - key < min(pos + 1, window)) {
                 const uint distance = pos - key;
-                float bias = 0;
+                float bias = 0.0f;
                 if (distance < extent) {
-                    const uint t = token + tiled_keys - 1 - lane;
+                    const float4 *relative_row = relative4 + query_row(n) * (rel_width / 4);
+                    const float4 *table_row = table4 + size_t(distance) * (tiled_relative / 4);
                     #pragma unroll
                     for (uint c = 0; c < tiled_relative / 4; ++c) {
-                        const float4 r = r_tile[n * (tiled_relative / 4) + c];
-                        const float4 row = t_tile[t * 4 + (c ^ (t / 2 % 4))];
+                        const float4 r = __ldg(relative_row + c);
+                        const float4 row = __ldg(table_row + c);
                         bias += r.x * row.x;
                         bias += r.y * row.y;
                         bias += r.z * row.z;
@@ -2055,14 +2055,16 @@ __device__ void attend_tiled_impl(const float *q, const float *relative, const f
             for (uint offset = warp / 2; offset; offset /= 2)
                 next = fmaxf(next, __shfl_xor_sync(0xffffffff, next, offset));
             next = fmaxf(next, maximum[j]);
-            weight[j] = logit == -INFINITY ? 0.0f : expf(logit - next);
-            float total = weight[j];
+            const float weight = logit == -INFINITY ? 0.0f : expf(logit - next);
+            weights[j][lane] = weight;
+            float total = weight;
             for (uint offset = warp / 2; offset; offset /= 2)
                 total += __shfl_xor_sync(0xffffffff, total, offset);
             carry[j] = maximum[j] == -INFINITY ? 0.0f : expf(maximum[j] - next);
             sum[j] = sum[j] * carry[j] + total;
             maximum[j] = next;
         }
+        __syncwarp();
         __syncthreads();
         for (uint i = threadIdx.x; i < keys_here * 32; i += blockDim.x) {
             const uint k = i / 32, c = i % 32;
@@ -2073,6 +2075,8 @@ __device__ void attend_tiled_impl(const float *q, const float *relative, const f
             kv_tile[k * 32 + c] = make_float4(value.x, value.y, value.z, value.w);
         }
         __syncthreads();
+        // Keep the per-query accumulation order byte-identical: scale by carry first,
+        // then accumulate keys in ascending order and components in x, y, z, w order.
         #pragma unroll
         for (uint j = 0; j < warp_queries; ++j) {
             result[j].x *= carry[j];
@@ -2080,11 +2084,41 @@ __device__ void attend_tiled_impl(const float *q, const float *relative, const f
             result[j].z *= carry[j];
             result[j].w *= carry[j];
         }
-        for (uint k = 0; k < keys_here; ++k) {
+        const uint grouped_keys = keys_here / 4 * 4;
+        const auto accumulate_four_keys = [&](uint k) {
+            float4 values[4];
+            #pragma unroll
+            for (uint i = 0; i < 4; ++i)
+                values[i] = kv_tile[(k + i) * 32 + lane];
+            #pragma unroll
+            for (uint j = 0; j < warp_queries; ++j) {
+                const float4 p = *reinterpret_cast<const float4 *>(&weights[j][k]);
+                const float probabilities[4] = {p.x, p.y, p.z, p.w};
+                #pragma unroll
+                for (uint i = 0; i < 4; ++i) {
+                    const float weight = probabilities[i];
+                    const float4 v = values[i];
+                    result[j].x += weight * v.x;
+                    result[j].y += weight * v.y;
+                    result[j].z += weight * v.z;
+                    result[j].w += weight * v.w;
+                }
+            }
+        };
+        if (Full) {
+            #pragma unroll 2
+            for (uint k = 0; k < grouped_keys; k += 4)
+                accumulate_four_keys(k);
+        } else {
+            for (uint k = 0; k < grouped_keys; k += 4)
+                accumulate_four_keys(k);
+        }
+        // Skip absent value rows, even though their weights are zero.
+        for (uint k = grouped_keys; k < keys_here; ++k) {
             const float4 v = kv_tile[k * 32 + lane];
             #pragma unroll
             for (uint j = 0; j < warp_queries; ++j) {
-                const float p = __shfl_sync(0xffffffff, weight[j], k);
+                const float p = weights[j][k];
                 result[j].x += p * v.x;
                 result[j].y += p * v.y;
                 result[j].z += p * v.z;
@@ -2119,7 +2153,7 @@ extern "C" __global__ void attend_tiled(const float *q, const float *relative, c
                                         uint kv_heads, uint rel_width, uint extent,
                                         uint window, uint position, uint batch, uint tokens,
                                         uint sliding) {
-    attend_tiled_impl<const float *>(q, relative, sinks, table, {pages, page_rows, capacity, indices},
+    attend_tiled_impl<const float *, false>(q, relative, sinks, table, {pages, page_rows, capacity, indices},
                                     partial, width, heads, kv_heads, rel_width, extent,
                                     window, position, batch, tokens, sliding);
 }
@@ -2132,7 +2166,7 @@ extern "C" __global__ void attend_tiled_f16(const float *q, const float *relativ
                                             uint rel_width, uint extent,
                                             uint window, uint position, uint batch,
                                             uint tokens, uint sliding) {
-    attend_tiled_impl<const __half *>(q, relative, sinks, table, {pages, page_rows, capacity, indices},
+    attend_tiled_impl<const __half *, false>(q, relative, sinks, table, {pages, page_rows, capacity, indices},
                                      partial, width, heads, kv_heads, rel_width, extent,
                                      window, position, batch, tokens, sliding);
 }
@@ -2145,7 +2179,7 @@ extern "C" __global__ void attend_tiled_q8(const float *q, const float *relative
                                             uint rel_width, uint extent,
                                             uint window, uint position, uint batch,
                                             uint tokens, uint sliding) {
-    attend_tiled_impl<q8_kv>(q, relative, sinks, table, {pages, page_rows, capacity, indices},
+    attend_tiled_impl<q8_kv, false>(q, relative, sinks, table, {pages, page_rows, capacity, indices},
                              partial, width, heads, kv_heads, rel_width, extent,
                              window, position, batch, tokens, sliding);
 }
@@ -2157,10 +2191,26 @@ extern "C" __global__ void attend_tiled_q4(const float *q, const float *relative
                                            uint kv_heads, uint rel_width, uint extent,
                                            uint window, uint position, uint batch,
                                            uint tokens, uint sliding) {
-    attend_tiled_impl<q4_kv>(q, relative, sinks, table, {pages, page_rows, capacity, indices},
+    attend_tiled_impl<q4_kv, false>(q, relative, sinks, table, {pages, page_rows, capacity, indices},
                              partial, width, heads, kv_heads, rel_width, extent,
                              window, position, batch, tokens, sliding);
 }
+
+#define ATTEND_TILED_FULL(name, KV) \
+    extern "C" __global__ void name(const float *q, const float *relative, const float *sinks, \
+                                    const float *table, const kv_page *pages, uint page_rows, \
+                                    uint capacity, const uint *indices, float *partial, \
+                                    uint width, uint heads, uint kv_heads, uint rel_width, uint extent, \
+                                    uint window, uint position, uint batch, uint tokens) { \
+        attend_tiled_impl<KV, true>(q, relative, sinks, table, {pages, page_rows, capacity, indices}, \
+                                    partial, width, heads, kv_heads, rel_width, extent, \
+                                    window, position, batch, tokens, 0); \
+    }
+ATTEND_TILED_FULL(attend_tiled_full_f32, const float *)
+ATTEND_TILED_FULL(attend_tiled_full_f16, const __half *)
+ATTEND_TILED_FULL(attend_tiled_full_q8, q8_kv)
+ATTEND_TILED_FULL(attend_tiled_full_q4, q4_kv)
+#undef ATTEND_TILED_FULL
 
 // Merge the blocks of one page in absolute row order. Masked blocks have no mass.
 extern "C" __global__ void attend_page(const float *partial, float *page, uint width,
