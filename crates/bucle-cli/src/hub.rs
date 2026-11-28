@@ -1090,11 +1090,15 @@ mod tests {
             model,
             repo.join("snapshots").join(commit).join("m-Q4_K_M.gguf")
         );
-        assert_eq!(fs::read_link(&model)?, PathBuf::from("../../blobs/abc123"));
-        assert_eq!(
-            fs::read_link(&nested)?,
-            PathBuf::from("../../../blobs/abc123")
-        );
+        // Elsewhere the snapshot holds a hard link, which has no target to read.
+        #[cfg(unix)]
+        {
+            assert_eq!(fs::read_link(&model)?, PathBuf::from("../../blobs/abc123"));
+            assert_eq!(
+                fs::read_link(&nested)?,
+                PathBuf::from("../../../blobs/abc123")
+            );
+        }
         assert_eq!(fs::read(&model)?, b"gguf");
         assert_eq!(fs::read(&nested)?, b"gguf");
         assert_eq!(fs::read_to_string(repo.join("refs/main"))?, commit);
