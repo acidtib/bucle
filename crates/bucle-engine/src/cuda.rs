@@ -2771,10 +2771,19 @@ impl<'a> CudaState<'a> {
     }
 
     pub fn decode(&mut self, id: usize) -> Result<Vec<f32>> {
-        self.run(&[id], false, Logits::All, true)?
-            .logits
-            .pop()
-            .context("missing decoded token")
+        let mut output = self.run(&[id], false, Logits::All, true)?;
+        // The decode worker has joined after issuing this token's uploads. The
+        // per-visit decode path has also issued all its admissions by this point.
+        if self.pending.is_none()
+            && let Some(cache) = &mut self.stage.expert_cache
+            && let Err(error) = cache.refill_step(self.model)
+        {
+            if let Some(decode) = &mut self.stage.decode_hits {
+                decode.poison();
+            }
+            return Err(error);
+        }
+        output.logits.pop().context("missing decoded token")
     }
 
     pub fn trace(&mut self, ids: &[usize]) -> Result<Vec<Vec<Vec<f32>>>> {
