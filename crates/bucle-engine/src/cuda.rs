@@ -136,6 +136,11 @@ const ATTEND_RELATIVE: u32 = 32;
 const TILED_QUERIES: u32 = 24;
 /// `tiled_relative` in the kernel: the relative-bias width the tiled kernel stages.
 const TILED_RELATIVE: u32 = 16;
+/// Query-token × key pairs per full-attention tiled launch. On a GTX 1080, a single
+/// 2,048-token launch took 329 ms at 32,768 keys, 1,346 ms at 131,072 keys, and
+/// 2,702 ms at 262,144 keys (~4.9 ns per pair). This budget targets ~165 ms,
+/// leaving room below the Windows 2 s watchdog for slower or display-driving GPUs.
+const FULL_PREFILL_PAIR_BUDGET: u64 = 1 << 25;
 /// Chunks up to this many tokens (decode, speculative verification) split attention by
 /// key range instead of tiling queries: a 4-token chunk would give the tiled kernel only
 /// one block per KV head.
@@ -1964,28 +1969,46 @@ impl Device {
                     .map(|(_, kernels)| &kernels.attend_tiled_full_q4)
                     .or(kv.full_prefill.as_ref())
                     .context("missing full-attention prefill kernel on page device")?;
-                let mut args = self.stream.launch_builder(kernel);
-                args.arg(q)
-                    .arg(relative)
-                    .arg(sinks)
-                    .arg(table)
-                    .arg(&kv.table)
-                    .arg(&kv.page_rows)
-                    .arg(&kv.capacity)
-                    .arg(&kv.index_address)
-                    .arg(partial)
-                    .arg(&width)
-                    .arg(&heads)
-                    .arg(&kv_heads)
-                    .arg(&rel_width)
-                    .arg(&extent)
-                    .arg(&window)
-                    .arg(&position)
-                    .arg(&batch)
-                    .arg(&tokens);
-                // SAFETY: Arguments match the full-attention CUDA signature and all buffers
-                // are live on this stream with the same layout as the sliding launch.
-                unsafe { args.launch(grid) }.context("attend_tiled_full")?;
+                let blocks = grid.grid_dim.1;
+                let mut first_block = 0;
+                while first_block < blocks {
+                    // Use the last query's exclusive key end for every query in this
+                    // launch, even when the device owns only some of those pages.
+                    let first_token = first_block * tokens;
+                    let next_block = (first_block + 1..=blocks)
+                        .take_while(|&block| {
+                            let end_token = block.saturating_mul(tokens).min(batch);
+                            u64::from(end_token - first_token) * u64::from(position + end_token)
+                                <= FULL_PREFILL_PAIR_BUDGET
+                        })
+                        .last()
+                        .context("one full-attention query block exceeds the launch budget")?;
+                    grid.grid_dim.1 = next_block - first_block;
+                    let mut args = self.stream.launch_builder(kernel);
+                    args.arg(q)
+                        .arg(relative)
+                        .arg(sinks)
+                        .arg(table)
+                        .arg(&kv.table)
+                        .arg(&kv.page_rows)
+                        .arg(&kv.capacity)
+                        .arg(&kv.index_address)
+                        .arg(&mut *partial)
+                        .arg(&width)
+                        .arg(&heads)
+                        .arg(&kv_heads)
+                        .arg(&rel_width)
+                        .arg(&extent)
+                        .arg(&window)
+                        .arg(&position)
+                        .arg(&batch)
+                        .arg(&tokens)
+                        .arg(&first_block);
+                    // SAFETY: Arguments match the full-attention CUDA signature. The
+                    // blocks write disjoint query rows in the original partial buffer.
+                    unsafe { args.launch(grid) }.context("attend_tiled_full")?;
+                    first_block = next_block;
+                }
             }
         } else {
             // Larger chunks already fill the GPU with query heads. Keep the fallback

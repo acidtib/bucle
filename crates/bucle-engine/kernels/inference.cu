@@ -1941,7 +1941,7 @@ __device__ void attend_tiled_impl(const float *q, const float *relative, const f
                                   float *partial, uint width, uint heads,
                                   uint kv_heads, uint rel_width, uint extent,
                                   uint window, uint position, uint batch, uint tokens,
-                                  uint sliding) {
+                                  uint sliding, uint first_block = 0) {
     // Keys, then the same tile's values. Key rows are swizzled by float4 (column ^ row % 8)
     // so the eight lanes of a quarter warp read eight different bank groups.
     __shared__ float4 kv_tile[tiled_keys * 32];
@@ -1956,7 +1956,7 @@ __device__ void attend_tiled_impl(const float *q, const float *relative, const f
     if (threadIdx.x == 0) page = slot.pages[blockIdx.z];
     const uint kv_head = blockIdx.x;
     const uint group = heads / kv_heads;
-    const uint first = blockIdx.y * tokens;
+    const uint first = (first_block + blockIdx.y) * tokens;
     const uint here = min(tokens, batch - first);
     const uint count = here * group;
     const float scale = 1.0f / sqrtf(float(width));
@@ -2201,10 +2201,10 @@ extern "C" __global__ void attend_tiled_q4(const float *q, const float *relative
                                     const float *table, const kv_page *pages, uint page_rows, \
                                     uint capacity, const uint *indices, float *partial, \
                                     uint width, uint heads, uint kv_heads, uint rel_width, uint extent, \
-                                    uint window, uint position, uint batch, uint tokens) { \
+                                    uint window, uint position, uint batch, uint tokens, uint first_block) { \
         attend_tiled_impl<KV, true>(q, relative, sinks, table, {pages, page_rows, capacity, indices}, \
                                     partial, width, heads, kv_heads, rel_width, extent, \
-                                    window, position, batch, tokens, 0); \
+                                    window, position, batch, tokens, 0, first_block); \
     }
 ATTEND_TILED_FULL(attend_tiled_full_f32, const float *)
 ATTEND_TILED_FULL(attend_tiled_full_f16, const __half *)

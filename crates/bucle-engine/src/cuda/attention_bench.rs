@@ -1,4 +1,4 @@
-use std::{env, fs, num::NonZeroU32, path::PathBuf};
+use std::{env, fs, io::ErrorKind, num::NonZeroU32, path::PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
 use half::f16;
@@ -29,21 +29,31 @@ fn attention_bench() -> Result<()> {
     let save = env::var_os("BUCLE_ATTN_SAVE").map(PathBuf::from);
     let compare = env::var_os("BUCLE_ATTN_CMP").map(PathBuf::from);
     let device = Device::new(0)?;
-    for (name, end, sliding) in [
-        ("full-8192", 8192, false),
-        ("full-32768", 32768, false),
-        ("sliding-1024", 8192, true),
+    for (name, end, sliding, compare_required) in [
+        ("full-8192", 8192, false, true),
+        ("full-32768", 32768, false, true),
+        ("full-131072", 131_072, false, false),
+        ("full-262144", 262_144, false, false),
+        ("sliding-1024", 8192, true, true),
     ] {
         let bytes = benchmark(&device, name, end, sliding, iterations)
             .with_context(|| format!("benchmarking {name}"))?;
         let filename = format!("{name}.bin");
         if let Some(dir) = &compare {
             let path = dir.join(&filename);
-            let expected =
-                fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
-            compare_bytes(&bytes, &expected)
-                .with_context(|| format!("{name} against {}", path.display()))?;
-            println!("{name}: byte-identical to {}", path.display());
+            match fs::read(&path) {
+                Ok(expected) => {
+                    compare_bytes(&bytes, &expected)
+                        .with_context(|| format!("{name} against {}", path.display()))?;
+                    println!("{name}: byte-identical to {}", path.display());
+                }
+                Err(error) if !compare_required && error.kind() == ErrorKind::NotFound => {
+                    println!("{name}: no saved baseline at {}", path.display());
+                }
+                Err(error) => {
+                    return Err(error).with_context(|| format!("reading {}", path.display()));
+                }
+            }
         }
         if let Some(dir) = &save {
             fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
@@ -134,7 +144,7 @@ fn benchmark(
     });
     println!(
         "{name}: {BATCH} queries ending at {end} keys, window {window}, \
-         {iterations} launches, {ms:.3} ms/launch, \
+         {iterations} iterations, {ms:.3} ms/chunk, \
          {gflops:.1} GFLOP/s, FNV-1a={hash:016x}"
     );
     Ok(bytes)
