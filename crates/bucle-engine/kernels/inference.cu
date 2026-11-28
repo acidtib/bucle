@@ -41,30 +41,90 @@ __device__ float q8_scale(const char *block) {
     return __half2float(*reinterpret_cast<const __half *>(block));
 }
 
+// GGUF super-block layouts, matching KIND_Q{4,5,6}_K in weights.rs.
+enum : uint { kind_q4k = 10, kind_q5k = 11, kind_q6k = 12 };
+constexpr uint k_values = 256;
+
+template <uint kind>
+constexpr uint k_block_bytes = kind == kind_q4k ? 144 : kind == kind_q5k ? 176 : 210;
+
+template <uint kind>
+__device__ const char *k_row(const char *weights, uint width, uint row) {
+    return weights + size_t(row) * (width / k_values) * k_block_bytes<kind>;
+}
+
+// Mirror tensor/super_blocks.rs and ggml's dequantize_row_*: round the weight
+// in FP32 before using it in a dot product. The build disables FMA contraction.
+template <uint kind>
+__device__ __forceinline__ float k_weight(const char *row, uint column) {
+    const auto *block = reinterpret_cast<const unsigned char *>(row)
+                        + size_t(column / k_values) * k_block_bytes<kind>;
+    const uint index = column % k_values;
+    const uint lane = index % warp;
+    if (kind == kind_q6k) {
+        const uint half = index / 128;
+        const uint plane = (index % 128) / warp;
+        const uint low = (block[half * 64 + index % 64] >> (4 * (plane / 2))) & 15;
+        const uint high = (block[128 + half * 32 + lane] >> (2 * plane)) & 3;
+        const float d = __half2float(*reinterpret_cast<const __half *>(block + 208));
+        const float scale = d * static_cast<signed char>(block[192 + index / 16]);
+        return scale * (static_cast<int>(low | (high << 4)) - 32);
+    }
+    const uint group = index / warp;
+    const auto *scales = block + 4;
+    uint scale_code, min_code;
+    if (group < 4) {
+        scale_code = scales[group] & 63;
+        min_code = scales[group + 4] & 63;
+    } else {
+        const uint packed = scales[group + 4];
+        scale_code = (packed & 15) | ((scales[group - 4] >> 6) << 4);
+        min_code = (packed >> 4) | ((scales[group] >> 6) << 4);
+    }
+    const auto *d = reinterpret_cast<const __half *>(block);
+    const float scale = __half2float(d[0]) * scale_code;
+    const float minimum = __half2float(d[1]) * min_code;
+    constexpr uint high_bytes = kind == kind_q5k ? 32 : 0;
+    const uint low = (block[16 + high_bytes + (group / 2) * warp + lane] >> (4 * (group % 2))) & 15;
+    const uint high = kind == kind_q5k ? ((block[16 + lane] >> group) & 1) << 4 : 0;
+    return scale * (low | high) - minimum;
+}
+
 extern "C" __global__ void embedding(const char *weights, const uint *ids, float *out,
                                      uint kind, uint width) {
     const uint channel = blockIdx.x * blockDim.x + threadIdx.x;
     if (channel >= width) return;
-    const char *row = weights + size_t(ids[blockIdx.y]) * row_bytes(kind, width);
-    const char *block = row + size_t(channel / warp) * 34;
-    out[size_t(blockIdx.y) * width + channel] =
-        kind == 3 ? q8_scale(block) * static_cast<signed char>(block[2 + channel % warp])
-                  : scalar(row, kind, channel);
+    const uint id = ids[blockIdx.y];
+    float weight;
+    switch (kind) {
+    case kind_q4k: weight = k_weight<kind_q4k>(k_row<kind_q4k>(weights, width, id), channel); break;
+    case kind_q5k: weight = k_weight<kind_q5k>(k_row<kind_q5k>(weights, width, id), channel); break;
+    case kind_q6k: weight = k_weight<kind_q6k>(k_row<kind_q6k>(weights, width, id), channel); break;
+    default:
+        const char *row = weights + size_t(id) * row_bytes(kind, width);
+        const char *block = row + size_t(channel / warp) * 34;
+        weight = kind == 3 ? q8_scale(block) * static_cast<signed char>(block[2 + channel % warp])
+                           : scalar(row, kind, channel);
+    }
+    out[size_t(blockIdx.y) * width + channel] = weight;
 }
 
 // One warp per row, reusing each loaded weight for up to four prefill tokens.
-template <uint tile>
+template <uint tile, uint k_kind = 0>
 __device__ void project(const char *weights, const float *input, float *out,
                         uint kind, uint width, uint rows, uint batch, float cap) {
     const uint row_id = (blockIdx.x * blockDim.x + threadIdx.x) / warp;
     if (row_id >= rows) return;
     const uint lane = threadIdx.x % warp;
     const uint token = blockIdx.y * tile;
-    const char *row = weights + size_t(row_id) * row_bytes(kind, width);
+    const char *row = k_kind ? k_row<k_kind>(weights, width, row_id)
+                             : weights + size_t(row_id) * row_bytes(kind, width);
     float sums[tile] = {};
     for (uint column = lane; column < width; column += warp) {
         float weight;
-        if (kind == 3) {
+        if (k_kind) {
+            weight = k_weight<k_kind>(row, column);
+        } else if (kind == 3) {
             const char *block = row + size_t(column / warp) * 34;
             const float scale = __shfl_sync(0xffffffff, lane == 0 ? q8_scale(block) : 0.0f, 0);
             weight = scale * static_cast<signed char>(block[2 + lane]);
@@ -92,6 +152,18 @@ extern "C" __global__ void matbatch(const char *weights, const float *input, flo
                                     uint kind, uint width, uint rows, uint batch, float cap) {
     project<4>(weights, input, out, kind, width, rows, batch, cap);
 }
+
+#define K_ENTRY(name, kind, tile)                                                            \
+    extern "C" __global__ void name(const char *weights, const float *input, float *out,       \
+                                    uint width, uint, uint rows, uint batch, float cap) {     \
+        project<tile, kind>(weights, input, out, kind, width, rows, batch, cap);               \
+    }
+K_ENTRY(matvec_q4k, kind_q4k, 1)
+K_ENTRY(matbatch_q4k, kind_q4k, 4)
+K_ENTRY(matvec_q5k, kind_q5k, 1)
+K_ENTRY(matbatch_q5k, kind_q5k, 4)
+K_ENTRY(matvec_q6k, kind_q6k, 1)
+K_ENTRY(matbatch_q6k, kind_q6k, 4)
 
 // One block per row for unquantized matrices with few rows (the router has 128, the
 // loop controllers' down projection 64). With one warp per row, those launch too few
@@ -690,6 +762,10 @@ __device__ void tile_weights(const char *weights, uint width, uint stored, uint 
         nl4_unpack(packed, w);
     } else if (format == format_q5) {
         q5_unpack(weights, width, stored, row, column / 8, w);
+    } else if (format == kind_q4k || format == kind_q5k || format == kind_q6k) {
+        const char *source = k_row<format>(weights, width, row);
+        #pragma unroll
+        for (uint j = 0; j < 8; ++j) w[j] = k_weight<format>(source, column + j);
     } else {
         const uint2 packed = __ldg(reinterpret_cast<const uint2 *>(weights + size_t(row) * width + column));
         const unsigned char *scales = reinterpret_cast<const unsigned char *>(weights) + size_t(stored) * width;
@@ -794,6 +870,9 @@ TILED_ENTRY(tiled_nv4r, format_nv4)
 TILED_ENTRY(tiled_nl4r, format_nl4)
 TILED_ENTRY(tiled_mx8r, format_mx8)
 TILED_ENTRY(tiled_q5r, format_q5)
+TILED_ENTRY(tiled_q4k, kind_q4k)
+TILED_ENTRY(tiled_q5k, kind_q5k)
+TILED_ENTRY(tiled_q6k, kind_q6k)
 
 // One warp per activation block. Scales stay in FP32; unlike the K/V quantizer,
 // use division by the scale itself so the codes follow round(x / scale).

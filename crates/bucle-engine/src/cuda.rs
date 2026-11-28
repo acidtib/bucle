@@ -187,7 +187,7 @@ pub use kv_plan::{KvDevice, KvLocation, KvPlan, plan_kv};
 use pool::Pool;
 use weights::{
     Controller, KIND_F32_COLUMNS, KIND_MX8_REPACKED, KIND_NL4_REPACKED, KIND_NV4_REPACKED,
-    KIND_Q5_REPACKED, KIND_Q8_REPACKED, LayerWeights, Matrix,
+    KIND_Q4_K, KIND_Q5_K, KIND_Q5_REPACKED, KIND_Q6_K, KIND_Q8_REPACKED, LayerWeights, Matrix,
 };
 
 /// GPU storage for attention projections sourced from Q8_0. Other formats are unchanged.
@@ -1244,6 +1244,9 @@ impl Device {
         let tiled_kernel = match matrix.kind {
             KIND_Q8_REPACKED => Some(&self.tiled_q8r),
             KIND_Q5_REPACKED => Some(&self.tiled_q5r),
+            KIND_Q4_K => Some(&self.tiled_q4k),
+            KIND_Q5_K => Some(&self.tiled_q5k),
+            KIND_Q6_K => Some(&self.tiled_q6k),
             KIND_NV4_REPACKED => Some(&self.tiled_nv4r),
             KIND_NL4_REPACKED => Some(&self.tiled_nl4r),
             KIND_MX8_REPACKED => Some(&self.tiled_mx8r),
@@ -1256,6 +1259,7 @@ impl Device {
                 block_dim: (TILE_THREADS, 1, 1),
                 shared_mem_bytes: 0,
             };
+            // Q4_K/Q5_K/Q6_K use the FP32 tiles even with Q8 prefill activations.
             if self.prefill_activations == PrefillActivations::Q8 && matrix.kind == KIND_Q8_REPACKED
             {
                 let Q8Activations { codes, scales } = self.quantize_prefill(&input.as_view())?;
@@ -1284,20 +1288,23 @@ impl Device {
                 .arg(&rows)
                 .arg(&batch)
                 .arg(&cap);
-            // SAFETY: matches the tiled kernels' signature (the repacked projections'),
-            // with live buffers sized for `rows` outputs per token and width % 32 == 0.
+            // SAFETY: matches the tiled kernels' signature, with live buffers sized
+            // for `rows` outputs per token and width % 32 == 0.
             unsafe { args.launch(config) }.context("tiled projection")?;
             return Ok(out);
         }
-        let repacked = match matrix.kind {
+        let specialized = match matrix.kind {
             KIND_Q8_REPACKED => Some((&self.matvec_q8r, &self.matbatch_q8r)),
             KIND_Q5_REPACKED => Some((&self.matvec_q5r, &self.matbatch_q5r)),
+            KIND_Q4_K => Some((&self.matvec_q4k, &self.matbatch_q4k)),
+            KIND_Q5_K => Some((&self.matvec_q5k, &self.matbatch_q5k)),
+            KIND_Q6_K => Some((&self.matvec_q6k, &self.matbatch_q6k)),
             KIND_NV4_REPACKED => Some((&self.matvec_nv4r, &self.matbatch_nv4r)),
             KIND_NL4_REPACKED => Some((&self.matvec_nl4r, &self.matbatch_nl4r)),
             KIND_MX8_REPACKED => Some((&self.matvec_mx8r, &self.matbatch_mx8r)),
             _ => None,
         };
-        if let Some((single, batched)) = repacked {
+        if let Some((single, batched)) = specialized {
             // The batched Q8_0 kernel gives each warp two rows and reuses each input
             // load across them, so its blocks cover 8 rows instead of 4.
             let (kernel, tile, row_blocks) = if batch == 1 {
@@ -1316,10 +1323,10 @@ impl Device {
                 .arg(&rows)
                 .arg(&batch)
                 .arg(&cap);
-            // SAFETY: matches the shared signature of the repacked projection kernels,
+            // SAFETY: matches the shared signature of the specialized projection kernels,
             // with live buffers sized for `rows` outputs per token.
             unsafe { args.launch(grid(row_blocks, batch.div_ceil(tile), 0)) }
-                .context("repacked projection")?;
+                .context("specialized projection")?;
         } else if matrix.kind <= 2 && rows <= WIDE_ROWS {
             // Prefill blocks take WIDE_ROW_TILE rows (`matbatch_wide_tiles`, bit-identical).
             let (kernel, row_tile) = if batch == 1 {
@@ -5949,6 +5956,94 @@ mod tests {
         repack_expert(Kind::GgmlNv4, &ggml, (width, rows), &mut actual, factor)?;
         assert_eq!(actual, expected);
         Ok(())
+    }
+
+    fn check_k_dense(kind: Kind, block_bytes: usize, scale_offsets: &[usize]) -> Result<()> {
+        let Some(mut device) = device()? else {
+            return Ok(());
+        };
+        // Two super-blocks per row, with partial row and token tiles.
+        let (width, rows, batch) = (512, 69, 67);
+        let mut bytes: Vec<_> = samples(49, rows * (width / 256) * block_bytes)
+            .into_iter()
+            .map(|x| ((x + 1.0) * 128.0) as u8)
+            .collect();
+        for block in bytes.chunks_exact_mut(block_bytes) {
+            for &offset in scale_offsets {
+                // Keep the random signs, but make the half scales finite and small.
+                // This exercises both normal and subnormal scales.
+                let sample = i16::from_le_bytes([block[offset], block[offset + 1]]);
+                let scale = f16::from_f32(f32::from(sample) * 2.0f32.powi(-28));
+                block[offset..offset + 2].copy_from_slice(&scale.to_le_bytes());
+            }
+        }
+        let tensor = Tensor::new(kind, &[width, rows], 0)?;
+        let matrix = device.matrix(&bytes, tensor)?;
+        assert_eq!(matrix.data.len(), bytes.len());
+        let input = samples(51, batch * width);
+        let gpu = device.stream.clone_htod(&input)?;
+        let expected = input
+            .chunks_exact(width)
+            .map(|token| tensor.matvec(&bytes, token))
+            .collect::<Result<Vec<_>>>()?
+            .concat();
+
+        let single = device.stream.clone_htod(&input[..width])?;
+        let projected = device.mat(&matrix, &single, (1, false))?;
+        near(&device.stream.clone_dtoh(&projected)?, &expected[..rows]);
+        let projected = device.mat(&matrix, &gpu, (batch as u32, false))?;
+        near(&device.stream.clone_dtoh(&projected)?, &expected);
+
+        // The output head also uses untiled projection, with a soft cap.
+        let cap = 0.75;
+        let projected = device.project(&matrix, &gpu, (batch as u32, false), rows as u32, cap)?;
+        let capped: Vec<_> = expected.iter().map(|x| cap * (x / cap).tanh()).collect();
+        near(&device.stream.clone_dtoh(&projected)?, &capped);
+
+        let split = 31;
+        let first = Tensor::new(kind, &[width, split], 0)?;
+        let second = Tensor::new(kind, &[width, rows - split], split * bytes.len() / rows)?;
+        let stacked = device.stacked(&bytes, first, second)?;
+        for activations in [PrefillActivations::Q8, PrefillActivations::F32] {
+            device.prefill_activations = activations;
+            let projected = device.mat(&stacked, &gpu, (batch as u32, true))?;
+            near(&device.stream.clone_dtoh(&projected)?, &expected);
+        }
+
+        // Gather checks the decoded weights before multiplications or reductions.
+        let embedding = device.matrix_raw(&bytes, tensor)?;
+        let ids: Vec<_> = (0..rows).rev().collect();
+        let gathered = device.gather(&embedding, &ids)?;
+        let gathered = device.stream.clone_dtoh(&gathered)?;
+        for (&id, actual) in ids.iter().zip(gathered.chunks_exact(width)) {
+            let expected = tensor.row(&bytes, id)?;
+            assert!(
+                actual
+                    .iter()
+                    .map(|x| x.to_bits())
+                    .eq(expected.iter().map(|x| x.to_bits())),
+                "{kind:?} embedding row {id} differs from CPU decoding"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a CUDA device"]
+    fn q4_k_dense_projections_and_embedding_match_cpu() -> Result<()> {
+        check_k_dense(Kind::Q4K, 144, &[0, 2])
+    }
+
+    #[test]
+    #[ignore = "requires a CUDA device"]
+    fn q5_k_dense_projections_and_embedding_match_cpu() -> Result<()> {
+        check_k_dense(Kind::Q5K, 176, &[0, 2])
+    }
+
+    #[test]
+    #[ignore = "requires a CUDA device"]
+    fn q6_k_dense_projections_and_embedding_match_cpu() -> Result<()> {
+        check_k_dense(Kind::Q6K, 210, &[208])
     }
 
     #[test]

@@ -31,6 +31,15 @@ pub(super) const KIND_NL4_REPACKED: u32 = 8;
 /// then fifth-bit masks (one LE u32 per 32 values, first value in bit 0),
 /// then one FP16 scale per 32 values. Codes decode as (code - 16) * scale.
 pub(super) const KIND_Q5_REPACKED: u32 = 9;
+/// Q4_K in GGUF row-major order: 144 bytes per 256 values, with FP16 scale
+/// and minimum, 12 packed scale/min bytes, then 128 nibble bytes.
+pub(super) const KIND_Q4_K: u32 = 10;
+/// Q5_K: the Q4_K layout with 32 high-bit bytes before the nibble bytes
+/// (176 bytes per block).
+pub(super) const KIND_Q5_K: u32 = 11;
+/// Q6_K in GGUF row-major order: 210 bytes per 256 values, with 128 low-bit
+/// bytes, 64 high-bit bytes, 16 signed scale codes, then the FP16 scale.
+pub(super) const KIND_Q6_K: u32 = 12;
 /// Widest F32 matrix that `Device::stacked` stores column-major.
 const NARROW_WIDTH: usize = 128;
 const Q8_BLOCK: usize = 32;
@@ -430,6 +439,9 @@ impl Device {
             Kind::F16 => 1,
             Kind::BF16 => 2,
             Kind::Q8 => 3,
+            Kind::Q4K => KIND_Q4_K,
+            Kind::Q5K => KIND_Q5_K,
+            Kind::Q6K => KIND_Q6_K,
             Kind::Nv4 | Kind::Mx8 | Kind::GgmlNv4 => {
                 anyhow::bail!("native expert formats are not dense CUDA matrices")
             }
