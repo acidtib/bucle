@@ -1,7 +1,28 @@
-use anyhow::Result;
+use std::{env, ffi::OsStr};
+
+use anyhow::{Result, bail};
 use cudarc::driver::{CudaContext, result, sys};
 
 use super::{PrefillActivations, device::Device};
+
+const PEER_ACCESS_ENV: &str = "BUCLE_PEER_ACCESS";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PeerAccessMode {
+    Auto,
+    Host,
+}
+
+fn parse_peer_access(value: Option<&OsStr>) -> Result<PeerAccessMode> {
+    match value {
+        None => Ok(PeerAccessMode::Auto),
+        Some(value) if value == "auto" => Ok(PeerAccessMode::Auto),
+        Some(value) if value == "host" => Ok(PeerAccessMode::Host),
+        Some(value) => {
+            bail!("invalid {PEER_ACCESS_ENV} value {value:?}: expected \"auto\" or \"host\"")
+        }
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(super) enum PeerAccess {
@@ -74,6 +95,7 @@ impl Pool {
         device_count: usize,
         prefill_activations: PrefillActivations,
     ) -> Result<Self> {
+        let mode = parse_peer_access(env::var_os(PEER_ACCESS_ENV).as_deref())?;
         let open = |ordinal| -> Result<Device> {
             let mut device = Device::new(ordinal)?;
             device.prefill_activations = prefill_activations;
@@ -84,7 +106,16 @@ impl Pool {
         let peers = (1..device_count)
             .map(|ordinal| {
                 let device = open(ordinal)?;
-                let access = PeerAccess::detect(primary.stream.context(), device.stream.context());
+                let (access, reason) = match mode {
+                    PeerAccessMode::Auto => (
+                        PeerAccess::detect(primary.stream.context(), device.stream.context()),
+                        "detected",
+                    ),
+                    PeerAccessMode::Host => (PeerAccess::Host, "forced"),
+                };
+                if matches!(access, PeerAccess::Host) {
+                    eprintln!("warning: GPU {ordinal} peer copies use the host route ({reason})");
+                }
                 Ok((device, access))
             })
             .collect::<Result<_>>()?;
@@ -118,5 +149,29 @@ impl Pool {
             .iter()
             .enumerate()
             .map(|(index, (device, access))| (index + 1, device, *access))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_peer_access_mode() {
+        assert_eq!(parse_peer_access(None).unwrap(), PeerAccessMode::Auto);
+        assert_eq!(
+            parse_peer_access(Some(OsStr::new("auto"))).unwrap(),
+            PeerAccessMode::Auto
+        );
+        assert_eq!(
+            parse_peer_access(Some(OsStr::new("host"))).unwrap(),
+            PeerAccessMode::Host
+        );
+        assert_eq!(
+            parse_peer_access(Some(OsStr::new("direct")))
+                .unwrap_err()
+                .to_string(),
+            "invalid BUCLE_PEER_ACCESS value \"direct\": expected \"auto\" or \"host\""
+        );
     }
 }
