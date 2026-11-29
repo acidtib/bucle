@@ -14,6 +14,7 @@ use cudarc::driver::{CudaContext, sys::CUdevice_attribute};
 
 use crate::{
     hub::{self, Role},
+    prefix_cache::PrefixCache,
     session::Session,
 };
 
@@ -78,8 +79,38 @@ pub(crate) struct ModelArgs {
     tail_skip: Option<usize>,
 }
 
+/// Saved system and tools prefixes (#71).
+#[derive(Args)]
+pub(crate) struct PrefixCacheArgs {
+    /// Keep no saved prefixes: every new conversation prefills its system prompt and tools.
+    #[arg(long)]
+    no_prefix_cache: bool,
+    /// Directory for saved prefix states. By default `$XDG_CACHE_HOME/bucle/prefix`
+    /// (`~/.cache/bucle/prefix`), or `%LOCALAPPDATA%\bucle\prefix` on Windows.
+    #[arg(long, value_name = "DIR")]
+    prefix_cache_dir: Option<PathBuf>,
+    /// Disk space for saved prefixes, in MiB; the least recently used go first.
+    #[arg(long, value_name = "MIB", default_value_t = 8192)]
+    prefix_cache_mib: u64,
+}
+
+fn default_prefix_dir() -> Result<PathBuf> {
+    let var = |name| std::env::var_os(name).filter(|value| !value.is_empty());
+    let root = if let Some(cache) = var("XDG_CACHE_HOME") {
+        PathBuf::from(cache)
+    } else if let Some(home) = var("HOME") {
+        PathBuf::from(home).join(".cache")
+    } else if let Some(local) = var("LOCALAPPDATA") {
+        PathBuf::from(local)
+    } else {
+        anyhow::bail!("set --prefix-cache-dir, XDG_CACHE_HOME or HOME for saved prefixes");
+    };
+    Ok(root.join("bucle").join("prefix"))
+}
+
 pub(crate) fn with_session(
     args: &ModelArgs,
+    prefix_args: &PrefixCacheArgs,
     run: impl FnOnce(&mut Session<'_>, &[usize]) -> Result<()>,
 ) -> Result<()> {
     let model_path = hub::local_or_pull(&args.model, Role::Model)?;
@@ -126,10 +157,32 @@ pub(crate) fn with_session(
             .context("load DSpark drafter; reduce the first GPU cache if VRAM is low")?;
     }
     print_expert_pool(&state, &model, args.attn_format, args.prefill_activations)?;
-    run(
-        &mut Session::new(state, tokenizer, template, context, draft.is_some()),
-        &budgets,
-    )
+    let mut session = Session::new(state, tokenizer, template, context, draft.is_some());
+    if !prefix_args.no_prefix_cache {
+        let dir = match &prefix_args.prefix_cache_dir {
+            Some(dir) => dir.clone(),
+            None => default_prefix_dir()?,
+        };
+        let files: Vec<&std::path::Path> = std::iter::once(model_path.as_path())
+            .chain(args.experts.as_deref())
+            .chain(draft.as_deref())
+            .collect();
+        // Everything else the stored rows depend on. Tail skip is decode-only and the
+        // engine checks the context-dependent ring sizes itself.
+        let settings = format!(
+            "kv {format:?} attention {:?} prefill {:?}",
+            args.attn_format, args.prefill_activations
+        );
+        let cache = PrefixCache::new(dir.clone(), prefix_args.prefix_cache_mib, &files, &settings)
+            .context("open the prefix cache; --no-prefix-cache turns it off")?;
+        eprintln!(
+            "Prefix cache: {} (up to {} MiB)",
+            dir.display(),
+            prefix_args.prefix_cache_mib
+        );
+        session.set_prefix_cache(cache);
+    }
+    run(&mut session, &budgets)
 }
 
 // Engine VRAM on the first GPU besides the full-attention K/V rows and the expert

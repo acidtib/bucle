@@ -18,6 +18,7 @@ use memmap2::Mmap;
 use super::{
     Vector,
     device::{Device, THREADS, grid},
+    prefix::Plain,
     weights::{KIND_Q8_REPACKED, Matrix},
 };
 use crate::{
@@ -316,6 +317,68 @@ impl Dspark {
     /// Context keys and values are positional, so rows below the length stay valid.
     pub(super) fn saved(&self) -> (usize, Vec<f32>) {
         (self.context, self.feature.clone())
+    }
+
+    /// What a saved prefix's drafter blobs depend on: layers, K/V width, K/V rows and
+    /// feature width.
+    pub(super) fn prefix_shape(&self) -> [u64; 4] {
+        [
+            self.layers.len() as u64,
+            u64::from(self.kv_heads * self.head_width),
+            self.capacity as u64,
+            self.width as u64,
+        ]
+    }
+
+    /// The context count and feature, then each layer's cached keys and values (FP32,
+    /// little-endian), for a prefix saved to disk. Unlike `saved`, which only marks a
+    /// rewind point, this includes the K/V rows.
+    pub(super) fn save_prefix(&self, device: &Device) -> Result<Vec<Vec<u8>>> {
+        let rows = self.context.min(self.capacity);
+        let len = rows * (self.kv_heads * self.head_width) as usize;
+        let mut head = (self.context as u64).to_le_bytes().to_vec();
+        head.extend(Plain::encode(&self.feature));
+        let mut blobs = vec![head];
+        for layer in &self.layers {
+            for cache in [&layer.keys, &layer.values] {
+                let view = cache.try_slice(0..len).context("DSpark prefix rows")?;
+                let values = device.stream.clone_dtoh(&view)?;
+                blobs.push(Plain::encode(&values));
+            }
+        }
+        Ok(blobs)
+    }
+
+    /// Restores what `save_prefix` wrote. The caller has checked `prefix_shape`.
+    pub(super) fn load_prefix(&mut self, device: &Device, blobs: &[Vec<u8>]) -> Result<()> {
+        ensure!(
+            blobs.len() == 1 + 2 * self.layers.len(),
+            "saved prefix: wrong DSpark blob count"
+        );
+        let (head, caches) = blobs.split_first().context("saved prefix: DSpark state")?;
+        ensure!(
+            head.len() == 8 + 4 * self.width,
+            "saved prefix: wrong DSpark feature size"
+        );
+        let (context, feature) = head.split_at(8);
+        let context = usize::try_from(u64::from_le_bytes(context.try_into()?))?;
+        let len = context.min(self.capacity) * (self.kv_heads * self.head_width) as usize;
+        for (layer, pair) in self.layers.iter_mut().zip(caches.as_chunks::<2>().0) {
+            for (cache, bytes) in [&mut layer.keys, &mut layer.values].into_iter().zip(pair) {
+                ensure!(
+                    bytes.len() == 4 * len,
+                    "saved prefix: wrong DSpark K/V size"
+                );
+                let values = f32::decode(bytes)?;
+                let mut view = cache.try_slice_mut(0..len).context("DSpark prefix rows")?;
+                device.stream.memcpy_htod(&values, &mut view)?;
+                // The pageable source is freed at the end of this iteration.
+                device.stream.synchronize()?;
+            }
+        }
+        self.feature = f32::decode(feature)?;
+        self.context = context;
+        Ok(())
     }
 
     /// Whether `rows` more context tokens, plus a draft block, would pass the K/V.

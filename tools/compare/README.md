@@ -254,6 +254,18 @@ compare-output/pyenv/bin/python tools/compare/check_serve_bench.py target/releas
   "$BUCLE_TEST_MODEL" compare-output/bench/exchanges.jsonl compare-output/serve-bench
 ```
 
+For saved prefixes (#71), the engine tests save a prefix, load it into a fresh state and
+require identical logit bits for F16, Q8_0 and Q4_0 K/V, host pages, and two GPUs to one (set
+`BUCLE_TEST_DRAFTER` to include DSpark's state). Then time to first token on the same recorded
+request from a fresh server, without the cache, with an empty one, and after a restart; greedy
+replies must match:
+
+```sh
+cargo test --release --features cuda -p bucle-engine prefix -- --ignored --test-threads 1
+python3 tools/compare/check_prefix_cache.py target/release/bucle "$BUCLE_TEST_MODEL" \
+  compare-output/bench/exchanges.jsonl compare-output/prefix-cache
+```
+
 For tool calls, build `llama-server` from the pinned checkout and compare
 parsed calls on the same GGUF. The script starts each server in turn, sends
 greedy requests with tools (one call, parallel calls, a tool result, no call,

@@ -168,6 +168,35 @@ impl PeerAttention {
             .collect()
     }
 
+    /// Each peer slot's pages, with the device that owns them.
+    pub(super) fn slot_pages<'a>(
+        &'a self,
+        slots: &'a [PeerSlot],
+    ) -> impl Iterator<Item = (&'a KvPages, &'a Device)> {
+        self.peers
+            .iter()
+            .zip(slots)
+            .map(|(peer, slot)| (&slot.pages, &peer.device))
+    }
+
+    pub(super) fn slot_pages_mut<'a>(
+        &'a self,
+        slots: &'a mut [PeerSlot],
+    ) -> impl Iterator<Item = (&'a mut KvPages, &'a Device)> {
+        self.peers
+            .iter()
+            .zip(slots)
+            .map(|(peer, slot)| (&mut slot.pages, &peer.device))
+    }
+
+    /// Waits for every K/V write and read on the peer attention streams.
+    pub(super) fn synchronize(&self) -> Result<()> {
+        for peer in &self.peers {
+            peer.device.stream.synchronize()?;
+        }
+        Ok(())
+    }
+
     pub(super) fn grow(&self, slots: &mut [PeerSlot], pages: usize) -> Result<()> {
         for (peer, slot) in self.peers.iter().zip(slots) {
             slot.pages.add_pages(&peer.device, pages)?;

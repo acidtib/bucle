@@ -4,6 +4,8 @@ mod http;
 pub mod hub;
 pub mod pool;
 #[cfg(feature = "cuda")]
+mod prefix_cache;
+#[cfg(feature = "cuda")]
 mod session;
 #[cfg(feature = "cuda")]
 mod startup;
@@ -26,9 +28,13 @@ pub struct ServeArgs {
     model: ModelArgs,
     #[arg(long, default_value_t = 8080)]
     port: u16,
+    #[command(flatten)]
+    prefix_cache: startup::PrefixCacheArgs,
 }
 
 #[cfg(feature = "cuda")]
 pub fn serve(args: &ServeArgs) -> Result<()> {
-    with_session(&args.model, |session, _| http::serve(session, args.port))
+    with_session(&args.model, &args.prefix_cache, |session, _| {
+        http::serve(session, args.port)
+    })
 }

@@ -75,6 +75,38 @@ impl Buffer {
         self.addresses
     }
 
+    /// Bytes of the data array (codes or values); the scale array follows it.
+    pub(super) fn data_bytes(&self) -> usize {
+        self.data_bytes
+    }
+
+    fn total_bytes(&self) -> usize {
+        let scales = match self.format {
+            KvFormat::F32 | KvFormat::F16 => 0,
+            KvFormat::Q8 => self.len / KvFormat::Q8_BLOCK,
+            KvFormat::Q4 => self.len / KvFormat::Q4_BLOCK,
+        };
+        self.data_bytes + scales * 2
+    }
+
+    /// The data array, then the scale array, as stored.
+    ///
+    /// # Safety
+    /// As for `rows`: every write to the buffer has completed, and none is enqueued
+    /// until the borrow ends.
+    pub(super) unsafe fn bytes(&self) -> &[u8] {
+        // SAFETY: The allocation holds at least `total_bytes`, all initialized at creation.
+        unsafe { slice::from_raw_parts(self.base.as_ptr().cast::<u8>(), self.total_bytes()) }
+    }
+
+    /// # Safety
+    /// As for `bytes`, and no GPU kernel reads the buffer until the borrow ends.
+    pub(super) unsafe fn bytes_mut(&mut self) -> &mut [u8] {
+        let len = self.total_bytes();
+        // SAFETY: As in `bytes`; `&mut self` excludes other host views.
+        unsafe { slice::from_raw_parts_mut(self.base.as_ptr().cast::<u8>(), len) }
+    }
+
     // Caller has synchronized the event covering all writes and does not
     // enqueue another append until the borrowed views are released.
     unsafe fn rows(&self) -> Rows<'_> {

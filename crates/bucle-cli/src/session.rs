@@ -3,7 +3,10 @@ use bucle_engine::cuda::CudaState;
 use bucle_tokens::{ChatTemplate, Sampler, Sampling, TextStream, Tokenizer};
 use serde_json::Value;
 
-use crate::DraftDepth;
+use crate::{
+    DraftDepth,
+    prefix_cache::{self, PrefixCache},
+};
 
 pub(crate) struct Options {
     pub max_tokens: usize,
@@ -18,6 +21,9 @@ pub(crate) struct Prepared<'a> {
     stream: TextStream<'a>,
     /// Declared tool names; a tool block naming anything else stays text.
     tools: Vec<String>,
+    /// Tokens of the leading system messages and tools, when they form a prefix of
+    /// `ids` that the disk prefix cache keeps.
+    shared_prefix: Option<usize>,
 }
 
 impl Prepared<'_> {
@@ -81,6 +87,7 @@ pub(crate) struct Session<'model> {
     // Clients that drop earlier reasoning diverge inside the previous reply, so the
     // next prompt rewinds here instead of re-prefilling the whole conversation.
     prompt_logits: Option<Vec<f32>>,
+    prefix_cache: Option<PrefixCache>,
 }
 
 impl<'model> Session<'model> {
@@ -100,7 +107,12 @@ impl<'model> Session<'model> {
             cached: Vec::new(),
             logits: None,
             prompt_logits: None,
+            prefix_cache: None,
         }
+    }
+
+    pub fn set_prefix_cache(&mut self, cache: PrefixCache) {
+        self.prefix_cache = Some(cache);
     }
 
     /// Context capacity in tokens, prompt and generation together.
@@ -117,7 +129,13 @@ impl<'model> Session<'model> {
     ) -> Result<Prepared<'a>> {
         let rendered = self.template.render(messages, tools, effort)?;
         let ids = self.tokenizer.encode(&rendered, true)?;
+        let shared_prefix = if self.prefix_cache.is_some() {
+            self.shared_prefix(messages, tools, effort, &ids)
+        } else {
+            None
+        };
         let mut prepared = self.prepare_ids(ids, options)?;
+        prepared.shared_prefix = shared_prefix;
         // The template accepts OpenAI tools ({"function": {...}}) and bare declarations.
         prepared.tools = tools
             .and_then(Value::as_array)
@@ -129,6 +147,42 @@ impl<'model> Session<'model> {
             })
             .collect();
         Ok(prepared)
+    }
+
+    /// The token length of the leading system messages and the tools, rendered alone,
+    /// when that is a prefix of the whole prompt's tokens. Agent clients send the same
+    /// one with every session. Templates that render it differently on its own (or
+    /// refuse to), or a short one, give None.
+    fn shared_prefix(
+        &self,
+        messages: &Value,
+        tools: Option<&Value>,
+        effort: Option<&Value>,
+        ids: &[usize],
+    ) -> Option<usize> {
+        let messages = messages.as_array()?;
+        let leading = messages
+            .iter()
+            .take_while(|message| {
+                matches!(
+                    message.get("role").and_then(Value::as_str),
+                    Some("system" | "developer")
+                )
+            })
+            .count();
+        let has_tools = tools
+            .and_then(Value::as_array)
+            .is_some_and(|tools| !tools.is_empty());
+        if leading == 0 && !has_tools {
+            return None;
+        }
+        let head = Value::Array(messages.get(..leading)?.to_vec());
+        let rendered = self.template.render(&head, tools, effort).ok()?;
+        let prefix = self.tokenizer.encode(&rendered, true).ok()?;
+        (prefix.len() >= prefix_cache::MIN_TOKENS
+            && prefix.len() < ids.len()
+            && ids.starts_with(&prefix))
+        .then_some(prefix.len())
     }
 
     fn prepare_ids<'a>(&self, ids: Vec<usize>, options: &'a Options) -> Result<Prepared<'a>> {
@@ -145,7 +199,31 @@ impl<'model> Session<'model> {
             sampler: Sampler::new(options.sampling)?,
             stream: TextStream::new(&options.stops)?,
             tools: Vec::new(),
+            shared_prefix: None,
         })
+    }
+
+    /// For a fresh sequence: loads the saved state of the shared prefix, or prefills
+    /// the prefix and saves it. Returns the tokens now in the cache. Cold and warm
+    /// requests both prefill the rest from the prefix end, so their logits match bit
+    /// for bit.
+    fn start_from_shared_prefix(&mut self, ids: &[usize], prefix: Option<usize>) -> Result<usize> {
+        let (Some(cache), Some(prefix)) = (self.prefix_cache.as_mut(), prefix) else {
+            return Ok(0);
+        };
+        let tokens = ids.get(..prefix).context("invalid shared prefix")?;
+        if let Some(saved) = cache.load(tokens) {
+            match self.state.load_prefix(&saved) {
+                Ok(()) => return Ok(prefix),
+                Err(error) => eprintln!("prefix cache: could not load: {error:#}; prefilling"),
+            }
+        }
+        self.state.prefill_last(tokens)?;
+        match self.state.save_prefix() {
+            Ok(state) => cache.store(tokens.to_vec(), state),
+            Err(error) => eprintln!("prefix cache: could not copy the prefix: {error:#}"),
+        }
+        Ok(prefix)
     }
 
     pub fn generate(
@@ -172,6 +250,7 @@ impl<'model> Session<'model> {
             max_tokens,
             stream,
             tools,
+            shared_prefix,
         } = prepared;
         let prior = self.logits.take();
         let saved = self.prompt_logits.take();
@@ -192,7 +271,7 @@ impl<'model> Session<'model> {
             }
             _ => {
                 self.state.reset()?;
-                (0, None)
+                (self.start_from_shared_prefix(&ids, shared_prefix)?, None)
             }
         };
         let mut logits = if let Some(logits) = known {

@@ -1,0 +1,465 @@
+//! Saved prefix states on disk (#71), so a new session, another client or a restarted
+//! server loads the system and tools prefix instead of prefilling it again.
+//!
+//! A file is named by a hash of the prefix tokens and of everything the state depends
+//! on (the identity: model and drafter files, the bucle binary, K/V and prefill
+//! formats). Its header repeats the identity and the tokens, so a hash collision cannot
+//! load the wrong state, and the engine checks the state's shape again before using it.
+//!
+//! File layout, little-endian: magic, identity (32 bytes), token count and tokens
+//! (u32), position, shape length and shape (u64), blob count, then each blob's length
+//! and bytes, then a trailer of magic and the length of everything before it. A file
+//! is written under a temporary name and renamed once complete, so a crash leaves no
+//! file that looks valid.
+
+use std::{
+    fs::{self, File},
+    io::{BufReader, BufWriter, Read, Write},
+    path::{Path, PathBuf},
+    thread::{self, JoinHandle},
+    time::{Instant, SystemTime},
+};
+
+use anyhow::{Context, Result, bail, ensure};
+use bucle_engine::cuda::PrefixState;
+use sha2::{Digest, Sha256};
+
+const MAGIC: &[u8; 8] = b"BUCLEPF1";
+const TRAILER: &[u8; 8] = b"BUCLEEND";
+const EXTENSION: &str = "prefix";
+/// Shorter prefixes are cheap to prefill and not worth a file.
+pub(crate) const MIN_TOKENS: usize = 64;
+/// Bytes of each identity file that are hashed, besides its size and modification time.
+const HASHED_HEAD: u64 = 1 << 20;
+
+pub(crate) struct PrefixCache {
+    dir: PathBuf,
+    max_bytes: u64,
+    identity: [u8; 32],
+    writer: Option<JoinHandle<()>>,
+}
+
+/// Hashes a file's path, size, modification time and first MiB.
+fn hash_file(hasher: &mut Sha256, path: &Path) -> Result<()> {
+    let path = path
+        .canonicalize()
+        .with_context(|| format!("resolve {}", path.display()))?;
+    let metadata = fs::metadata(&path)?;
+    let modified = metadata
+        .modified()?
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap_or_default();
+    hasher.update(path.as_os_str().as_encoded_bytes());
+    hasher.update(metadata.len().to_le_bytes());
+    hasher.update(modified.as_nanos().to_le_bytes());
+    let mut head = Vec::new();
+    File::open(&path)?
+        .take(HASHED_HEAD)
+        .read_to_end(&mut head)?;
+    hasher.update(Sha256::digest(&head));
+    Ok(())
+}
+
+impl PrefixCache {
+    /// `files` and `settings` are everything a saved state depends on besides its
+    /// tokens. The running binary is always included: kernels and numerics change with
+    /// it.
+    pub fn new(dir: PathBuf, max_mib: u64, files: &[&Path], settings: &str) -> Result<Self> {
+        fs::create_dir_all(&dir)
+            .with_context(|| format!("create prefix cache {}", dir.display()))?;
+        let mut hasher = Sha256::new();
+        hasher.update(MAGIC);
+        let binary = std::env::current_exe().context("locate the bucle binary")?;
+        let mut binary_hash = Sha256::new();
+        std::io::copy(&mut File::open(&binary)?, &mut binary_hash)?;
+        hasher.update(binary_hash.finalize());
+        for file in files {
+            hash_file(&mut hasher, file)?;
+        }
+        hasher.update(settings.as_bytes());
+        // Leftovers from a crash while writing.
+        for entry in fs::read_dir(&dir)? {
+            let path = entry?.path();
+            if path.extension().is_some_and(|extension| extension == "tmp") {
+                fs::remove_file(&path).with_context(|| format!("remove {}", path.display()))?;
+            }
+        }
+        Ok(Self {
+            dir,
+            max_bytes: max_mib.saturating_mul(1 << 20),
+            identity: hasher.finalize().into(),
+            writer: None,
+        })
+    }
+
+    fn path(&self, tokens: &[usize]) -> PathBuf {
+        let mut hasher = Sha256::new();
+        hasher.update(self.identity);
+        for &token in tokens {
+            hasher.update((token as u64).to_le_bytes());
+        }
+        let name: String = hasher
+            .finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        self.dir.join(format!("{name}.{EXTENSION}"))
+    }
+
+    /// The saved state for exactly `tokens`, if a valid file exists. Problems are
+    /// logged; an invalid file is removed.
+    pub fn load(&mut self, tokens: &[usize]) -> Option<PrefixState> {
+        // A file still being written is not complete yet.
+        self.wait_for_writer();
+        let path = self.path(tokens);
+        if !path.exists() {
+            return None;
+        }
+        let start = Instant::now();
+        match read_file(&path, &self.identity, tokens) {
+            Ok(state) => {
+                // Mark it recently used for eviction.
+                if let Err(error) = File::options()
+                    .append(true)
+                    .open(&path)
+                    .and_then(|file| file.set_modified(SystemTime::now()))
+                {
+                    eprintln!("prefix cache: could not touch {}: {error}", path.display());
+                }
+                eprintln!(
+                    "prefix cache: read {} tokens in {:.2} s",
+                    tokens.len(),
+                    start.elapsed().as_secs_f64()
+                );
+                Some(state)
+            }
+            Err(error) => {
+                eprintln!(
+                    "prefix cache: ignoring {}: {error:#}; prefilling instead",
+                    path.display()
+                );
+                if let Err(error) = fs::remove_file(&path) {
+                    eprintln!("prefix cache: could not remove it: {error}");
+                }
+                None
+            }
+        }
+    }
+
+    /// Writes `state` for `tokens` in the background, unless a file already exists.
+    pub fn store(&mut self, tokens: Vec<usize>, state: PrefixState) {
+        self.wait_for_writer();
+        let path = self.path(&tokens);
+        if path.exists() {
+            return;
+        }
+        let identity = self.identity;
+        let (dir, max_bytes) = (self.dir.clone(), self.max_bytes);
+        self.writer = Some(thread::spawn(move || {
+            let start = Instant::now();
+            match write_file(&path, &identity, &tokens, &state) {
+                Ok(bytes) => eprintln!(
+                    "prefix cache: saved {} tokens ({} MiB) in {:.2} s",
+                    tokens.len(),
+                    bytes >> 20,
+                    start.elapsed().as_secs_f64()
+                ),
+                Err(error) => eprintln!("prefix cache: could not save: {error:#}"),
+            }
+            if let Err(error) = evict(&dir, max_bytes) {
+                eprintln!("prefix cache: could not trim {}: {error:#}", dir.display());
+            }
+        }));
+    }
+
+    fn wait_for_writer(&mut self) {
+        if let Some(writer) = self.writer.take()
+            && writer.join().is_err()
+        {
+            eprintln!("prefix cache: the writer thread panicked");
+        }
+    }
+}
+
+impl Drop for PrefixCache {
+    fn drop(&mut self) {
+        self.wait_for_writer();
+    }
+}
+
+/// Drops a file's pages from the page cache, so a saved state does not push the GGUF
+/// or the expert mirror out of RAM.
+fn drop_cached_pages(file: &File) {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        // SAFETY: The descriptor is open for the call; advice never affects contents.
+        let result =
+            unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
+        if result != 0 {
+            eprintln!("prefix cache: posix_fadvise failed: {result}");
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = file;
+}
+
+fn write_file(
+    path: &Path,
+    identity: &[u8; 32],
+    tokens: &[usize],
+    state: &PrefixState,
+) -> Result<u64> {
+    let temporary = path.with_extension("tmp");
+    let written = (|| -> Result<u64> {
+        let file = File::create(&temporary)?;
+        let mut out = BufWriter::with_capacity(1 << 20, &file);
+        let mut length = 0u64;
+        let mut put = |bytes: &[u8]| -> Result<()> {
+            out.write_all(bytes)?;
+            length += bytes.len() as u64;
+            Ok(())
+        };
+        put(MAGIC)?;
+        put(identity)?;
+        put(&(tokens.len() as u64).to_le_bytes())?;
+        for &token in tokens {
+            put(&u32::try_from(token)?.to_le_bytes())?;
+        }
+        put(&(state.position as u64).to_le_bytes())?;
+        put(&(state.shape.len() as u64).to_le_bytes())?;
+        for word in &state.shape {
+            put(&word.to_le_bytes())?;
+        }
+        put(&(state.blobs.len() as u64).to_le_bytes())?;
+        for blob in &state.blobs {
+            put(&(blob.len() as u64).to_le_bytes())?;
+            put(blob)?;
+        }
+        out.write_all(TRAILER)?;
+        out.write_all(&length.to_le_bytes())?;
+        out.flush()?;
+        drop(out);
+        file.sync_all()?;
+        drop_cached_pages(&file);
+        Ok(length + 16)
+    })();
+    match written {
+        Ok(bytes) => {
+            fs::rename(&temporary, path)?;
+            Ok(bytes)
+        }
+        Err(error) => {
+            if let Err(remove) = fs::remove_file(&temporary) {
+                eprintln!(
+                    "prefix cache: could not remove {}: {remove}",
+                    temporary.display()
+                );
+            }
+            Err(error)
+        }
+    }
+}
+
+struct Reader<R: Read> {
+    inner: R,
+}
+
+impl<R: Read> Reader<R> {
+    fn bytes(&mut self, len: usize) -> Result<Vec<u8>> {
+        let mut bytes = vec![0; len];
+        self.inner.read_exact(&mut bytes)?;
+        Ok(bytes)
+    }
+
+    fn word(&mut self) -> Result<u64> {
+        let mut bytes = [0; 8];
+        self.inner.read_exact(&mut bytes)?;
+        Ok(u64::from_le_bytes(bytes))
+    }
+
+    /// A count or length, bounded by what is left in the file.
+    fn size(&mut self, left: u64) -> Result<usize> {
+        let size = self.word()?;
+        ensure!(size <= left, "a length runs past the end of the file");
+        Ok(usize::try_from(size)?)
+    }
+}
+
+fn read_file(path: &Path, identity: &[u8; 32], tokens: &[usize]) -> Result<PrefixState> {
+    let mut file = File::open(path)?;
+    let total = file.metadata()?.len();
+    ensure!(total >= 16, "too short");
+    let body = total - 16;
+    {
+        use std::io::{Seek, SeekFrom};
+        file.seek(SeekFrom::Start(body))?;
+        let mut trailer = [0; 16];
+        file.read_exact(&mut trailer)?;
+        let (magic, length) = trailer.split_at(8);
+        ensure!(
+            magic == TRAILER && u64::from_le_bytes(length.try_into()?) == body,
+            "incomplete (no valid trailer)"
+        );
+        file.seek(SeekFrom::Start(0))?;
+    }
+    let mut reader = Reader {
+        inner: BufReader::with_capacity(1 << 20, (&file).take(body)),
+    };
+    ensure!(reader.bytes(8)? == MAGIC, "not a bucle prefix file");
+    ensure!(
+        reader.bytes(32)? == identity,
+        "saved for another model or build"
+    );
+    let count = reader.size(body / 4)?;
+    let saved = reader.bytes(4 * count)?;
+    let matches = count == tokens.len()
+        && saved
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(tokens)
+            .all(|(bytes, &token)| {
+                u32::try_from(token).is_ok_and(|token| *bytes == token.to_le_bytes())
+            });
+    if !matches {
+        bail!("saved for different tokens");
+    }
+    let position = usize::try_from(reader.word()?)?;
+    let shape_len = reader.size(body / 8)?;
+    let shape = (0..shape_len)
+        .map(|_| reader.word())
+        .collect::<Result<Vec<_>>>()?;
+    let blob_count = reader.size(body / 8)?;
+    let mut blobs = Vec::with_capacity(blob_count);
+    for _ in 0..blob_count {
+        let len = reader.size(body)?;
+        blobs.push(reader.bytes(len)?);
+    }
+    let mut rest = [0; 1];
+    ensure!(
+        reader.inner.read(&mut rest)? == 0,
+        "data past the last blob"
+    );
+    drop_cached_pages(&file);
+    Ok(PrefixState {
+        position,
+        shape,
+        blobs,
+    })
+}
+
+/// Removes the least recently used files until the directory fits `max_bytes`.
+fn evict(dir: &Path, max_bytes: u64) -> Result<()> {
+    let mut files = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if path
+            .extension()
+            .is_some_and(|extension| extension == EXTENSION)
+        {
+            let metadata = entry.metadata()?;
+            files.push((metadata.modified()?, metadata.len(), path));
+        }
+    }
+    files.sort();
+    let mut total: u64 = files.iter().map(|(_, len, _)| len).sum();
+    for (_, len, path) in files {
+        if total <= max_bytes {
+            break;
+        }
+        fs::remove_file(&path).with_context(|| format!("remove {}", path.display()))?;
+        total -= len;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn state() -> PrefixState {
+        PrefixState {
+            position: 3,
+            shape: vec![1, 3, 64],
+            blobs: vec![vec![1, 2, 3], Vec::new(), vec![9; 1000]],
+        }
+    }
+
+    fn cache(dir: &Path, max_mib: u64) -> Result<PrefixCache> {
+        let model = dir.join("model.gguf");
+        fs::write(&model, b"weights")?;
+        PrefixCache::new(dir.join("cache"), max_mib, &[&model], "f16")
+    }
+
+    fn temp_dir(name: &str) -> Result<PathBuf> {
+        let dir = std::env::temp_dir().join(format!("bucle-prefix-{name}-{}", std::process::id()));
+        if dir.exists() {
+            fs::remove_dir_all(&dir)?;
+        }
+        fs::create_dir_all(&dir)?;
+        Ok(dir)
+    }
+
+    #[test]
+    fn round_trips_and_rejects_other_tokens() -> Result<()> {
+        let dir = temp_dir("round")?;
+        let mut cache = cache(&dir, 64)?;
+        assert!(cache.load(&[1, 2, 3]).is_none());
+        cache.store(vec![1, 2, 3], state());
+        let loaded = cache.load(&[1, 2, 3]).context("saved state")?;
+        assert_eq!(loaded.position, 3);
+        assert_eq!(loaded.shape, state().shape);
+        assert_eq!(loaded.blobs, state().blobs);
+        assert!(cache.load(&[1, 2, 4]).is_none());
+        fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn truncated_and_foreign_files_are_removed() -> Result<()> {
+        let dir = temp_dir("bad")?;
+        let mut cache = cache(&dir, 64)?;
+        cache.store(vec![5; 10], state());
+        cache.wait_for_writer();
+        let path = cache.path(&[5; 10]);
+        let bytes = fs::read(&path)?;
+        fs::write(&path, &bytes[..bytes.len() - 1])?;
+        assert!(cache.load(&[5; 10]).is_none());
+        assert!(!path.exists());
+        // A different identity (another model file) names a different file.
+        let model = dir.join("model.gguf");
+        cache.store(vec![5; 10], state());
+        cache.wait_for_writer();
+        fs::write(&model, b"other weights")?;
+        let mut other = PrefixCache::new(dir.join("cache"), 64, &[&model], "f16")?;
+        assert!(other.load(&[5; 10]).is_none());
+        assert!(path.exists());
+        fs::write(dir.join("cache/left.tmp"), b"partial")?;
+        drop(PrefixCache::new(dir.join("cache"), 64, &[&model], "f16")?);
+        assert!(!dir.join("cache/left.tmp").exists());
+        fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn eviction_removes_the_least_recently_used() -> Result<()> {
+        let dir = temp_dir("evict")?;
+        let cache_dir = dir.join("cache");
+        fs::create_dir_all(&cache_dir)?;
+        let old = cache_dir.join("old.prefix");
+        let new = cache_dir.join("new.prefix");
+        fs::write(&old, vec![0; 700 << 10])?;
+        File::options()
+            .append(true)
+            .open(&old)?
+            .set_modified(SystemTime::UNIX_EPOCH)?;
+        fs::write(&new, vec![0; 700 << 10])?;
+        evict(&cache_dir, 1 << 20)?;
+        assert!(!old.exists());
+        assert!(new.exists());
+        fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+}

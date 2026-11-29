@@ -131,6 +131,7 @@ dependencies = [
  "bucle-tokens",
  "clap",
  "cudarc",
+ "libc",
  "serde_json",
  "sha2",
  "tiny_http",

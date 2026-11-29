@@ -117,7 +117,10 @@ cost more per token as they grow. `limit.output` caps each reply, reasoning incl
 can cut a tool call short.
 
 opencode's system prompt is about 8,500 tokens. Bucle processes it in about 28 s on one
-GTX 1080 and 21 s on two. Later turns reuse the cache and take a few seconds.
+GTX 1080 and 21 s on two. Later turns reuse the cache and take a few seconds. The first time a
+system prompt and tool list are processed, their state is saved to disk, so a new
+conversation, another client or a restarted server loads it instead: the first token on
+opencode's prompt comes after 1.4 s instead of 21 s on two cards.
 
 ## Options
 
@@ -145,6 +148,12 @@ same pool planner.
   agreement with full precision. `f32` keeps full precision.
 - `--tail-skip N` skips some low-ranked experts for faster decode. It changes the output
   slightly.
+- `--prefix-cache-dir DIR` moves the saved system and tools prefixes from
+  `~/.cache/bucle/prefix` (`$XDG_CACHE_HOME/bucle/prefix`, `%LOCALAPPDATA%\bucle\prefix` on
+  Windows). `--prefix-cache-mib N` caps their disk space (8192 by default; opencode's prompt
+  takes 747 MiB with F16 K/V), removing the least recently used first. `--no-prefix-cache`
+  turns them off. A saved prefix is used only with the same model, drafter, bucle build and
+  formats, and gives the same logits as prefilling it.
 
 Generation is greedy by default.
 
