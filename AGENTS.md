@@ -34,12 +34,18 @@ Read before working:
 - Do not link ggml or llama.cpp into Bucle. They are external references to compare against.
 - Supporting non-looped models is a non-goal.
 
+## Comments
+
+- Do not write comments in code: no block comments and no line comments.
+- Do not replace an existing comment with a shorter one.
+
 ## Proof for forward-pass changes
 
 "The output text looks fine" is not verification: looped models produce plausible text with broken
 caches. Every forward-pass change is checked against a reference, llama.cpp on the same GGUF or the
 FP32 CPU oracle, with the scripts in `tools/compare/` (see its README). When numerics differ from the
-reference on purpose (precision, fusion, reduction order), say why in a comment and in the PR.
+reference on purpose (precision, fusion, reduction order), say why in the commit message and
+the milestone report.
 
 - The CPU oracle is slow (about a second per token). When a change should not alter numerics, use
   byte-identity checks (`cmp` against the previous build's dumps). Reuse saved oracle dumps
