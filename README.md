@@ -24,29 +24,43 @@ The CPU computes the rest straight from RAM.
 - ggml-org's IQ4_NL GGUF (17.6 GB): `ggml-org/Inkling-2-Mini-GGUF:IQ4_NL`. It runs at the same
   speed as UD-Q4_K_XL.
 - ggml-org's Q8_0 GGUF (27.8 GB): `ggml-org/Inkling-2-Mini-GGUF:Q8_0`.
+- Unsloth's UD-IQ3_XXS GGUF (11.7 GB): `unsloth/Inkling-2-Mini-GGUF:UD-IQ3_XXS`. More of its experts
+  fit on an 8 GB card. It decodes as fast as UD-Q4_K_XL and agrees with the full model less often
+  (86.7% top-1 against 93.1% on an agent prompt).
 
 ## Speed
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/images/bench-v0.1.3-dark.png">
-  <img alt="Bucle against llama.cpp on one and two GTX 1080s: prompt processing 237 against 45.2 and 316 against 50.8 tokens/s, generation 21.9 against 10.4 and 29.0 against 6.0 tokens/s" src="docs/images/bench-v0.1.3.png">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/bench-dark.png">
+  <img alt="Bucle against llama.cpp on one and two GTX 1080s: prompt processing 227 against 44.4 and 382 against 50.7 tokens/s, generation 16.6 against 10.4 and 26.8 against 6.0 tokens/s" src="docs/images/bench.png">
 </picture>
 
-An i7-9700K with 64 GB of RAM, opencode's first 4,096 prompt tokens, then 128 greedy tokens,
+Bucle 4ea878f on an i7-9700K with 64 GB of RAM, opencode's first 4,096 prompt tokens, then 128 greedy tokens,
 mean of three runs, in tokens per second:
 
 | GGUF | GPUs | Bucle prefill | Bucle decode | llama.cpp prefill | llama.cpp decode |
 |---|---:|---:|---:|---:|---:|
-| UD-Q4_K_XL | One GTX 1080 | 341 | 20.8 | | |
-| UD-Q4_K_XL | Two GTX 1080s | 437 | 28.4 | | |
-| IQ4_NL | One GTX 1080 | 237 | 21.9 | 45.2 | 10.4 |
-| IQ4_NL | Two GTX 1080s | 316 | 29.0 | 50.8 | 6.0 |
+| UD-Q4_K_XL | One GTX 1080 | 331 | 18.0 | | |
+| UD-Q4_K_XL | Two GTX 1080s | 494 | 29.3 | | |
+| IQ4_NL | One GTX 1080 | 227 | 16.6 | 44.4 | 10.4 |
+| IQ4_NL | Two GTX 1080s | 382 | 26.8 | 50.7 | 6.0 |
 
 llama.cpp is 07ba74b built for sm_61, driven through `llama-server` with the same token IDs, F16
 K/V and flash attention, in each card count's fastest placement found (`--n-cpu-moe 20` on one
 card; on two, the experts of layers 0-4 on GPU 0 and of 6 and 18-23 on GPU 1). It gets slower with
-the second card. The chart comes from `tools/compare/bench_chart.py`; details are in
+the second card. GPU 0 also drives the desktop (about 750 MiB here), which leaves fewer expert
+slots: one-card decode was 21.9 tokens/s on IQ4_NL in the v0.1.3 runs, and the v0.1.3 build gives
+the same 15 to 17 tokens/s as this one with today's desktop. The chart comes from `tools/compare/bench_chart.py`; details are in
 `docs/milestone-5-report.md` and `docs/milestone-8-report.md`.
+
+One chat request through each server, both on two GTX 1080s with the IQ4_NL GGUF: the first
+8,331 characters of `docs/inkling-2-mini.md` (2,670 prompt tokens) and a question about them,
+greedy, a cold prompt cache on both, reasoning effort `none`:
+
+| | First token | Generation | Whole reply |
+|---|---:|---:|---:|
+| Bucle | 8.4 s | 33.2 tokens/s | 20.1 s (387 tokens) |
+| llama.cpp | 56.4 s | 5.2 tokens/s | 117.8 s (321 tokens) |
 
 ## Install
 
@@ -116,16 +130,18 @@ For opencode, add this to `opencode.json`:
 cost more per token as they grow. `limit.output` caps each reply, reasoning included; a low cap
 can cut a tool call short.
 
-opencode's system prompt is about 8,500 tokens. Bucle processes it in about 28 s on one
-GTX 1080 and 21 s on two. Later turns reuse the cache and take a few seconds. The first time a
-system prompt and tool list are processed, their state is saved to disk, so a new
-conversation, another client or a restarted server loads it instead: the first token on
-opencode's prompt comes after 1.4 s instead of 21 s on two cards.
+opencode 2.4's system prompt and tools are about 11,800 tokens. Bucle processes them in about
+25 s on two GTX 1080s the first time. Later turns reuse the cache and take a few seconds. The
+first time a system prompt and tool list are processed, their state is saved to disk, so a new
+conversation, another client or a restarted server loads it in about 0.3 s instead. opencode
+puts the working directory in its system prompt, so each project folder is saved once.
 
 ## Options
 
 The server plans the context limit from available VRAM and host RAM, up to
-the model's limit. Full-attention K/V starts with at most 8,192 tokens on GPU 0.
+the model's limit. The full 262,144 tokens fit on two GTX 1080s with the default F16 K/V
+(decode at 13.4 tokens/s with the context full), or on one card with `--kv-format q4_0` or
+`q6_g`. Full-attention K/V starts with at most 8,192 tokens on GPU 0.
 As the conversation grows, GPUs give back expert slots for new pages, with
 placement balanced by GPU memory bandwidth. Once no GPU can fit the next page,
 it goes into pinned host RAM. Host pages take priority over the optional pinned

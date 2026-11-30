@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Chart Bucle against llama.cpp from a benchmark log (compare-output/m61/bench.sh).
 
-usage: bench_chart.py <bench.log> <out.png> [--dark]
+usage: bench_chart.py <bench.log> <out.png> [--dark] [--bucle VERSION]
 
 Reads lines like
   bucle IQ4_NL c1 r1: prefill: 145.2 tokens/s (...) decode: 23.4 tokens/s (...)
@@ -20,6 +20,7 @@ import matplotlib.pyplot as plt  # noqa: E402
 
 log, out = sys.argv[1], sys.argv[2]
 dark = "--dark" in sys.argv
+bucle = sys.argv[sys.argv.index("--bucle") + 1] if "--bucle" in sys.argv else "v0.1.3"
 
 runs = defaultdict(lambda: {"prefill": [], "decode": []})
 for line in open(log):
@@ -116,7 +117,7 @@ ud = {c: mean.get(("bucle", "UD-Q4_K_XL", c)) for c in cards}
 note = (
     "Same file for both: ggml-org's IQ4_NL GGUF. Opencode's first 4,096 prompt tokens, then 128 "
     "greedy tokens; mean of 3 runs.\n"
-    "i7-9700K, 64 GB RAM, GTX 1080 8 GB each (PCIe 3.0 x8). Bucle v0.1.3; llama.cpp 07ba74b "
+    f"i7-9700K, 64 GB RAM, GTX 1080 8 GB each (PCIe 3.0 x8). Bucle {bucle}; llama.cpp 07ba74b "
     "(sm_61, flash attention), each card count in its fastest placement found."
 )
 if all(ud.values()):
