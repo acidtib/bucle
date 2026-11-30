@@ -167,6 +167,15 @@ struct Input {
     #[cfg(feature = "cuda")]
     #[arg(long, value_name = "N")]
     tail_skip: Option<usize>,
+    #[cfg(feature = "cuda")]
+    #[arg(
+        long,
+        value_name = "W",
+        help = "Opt-in LoopCD-Hidden (arXiv 2610.02185): the coda reads the last pass's states \
+                contrasted with the first pass's, x + W (x - x_first). 0.3 is the paper's value \
+                for generation."
+    )]
+    loopcd: Option<f32>,
 }
 
 trait Inference {
@@ -368,6 +377,11 @@ fn main() -> Result<()> {
     );
     #[cfg(feature = "cuda")]
     ensure!(
+        input.loopcd.is_none() || matches!(input.device, Device::Cuda),
+        "--loopcd requires --device cuda"
+    );
+    #[cfg(feature = "cuda")]
+    ensure!(
         input.attn_format.is_none() || matches!(input.device, Device::Cuda),
         "--attn-format requires --device cuda"
     );
@@ -413,6 +427,7 @@ fn main() -> Result<()> {
         )?;
         let mut state = plan.build(&model, benchmark, format, attention, prefill_activations)?;
         state.set_tail_skip(input.tail_skip)?;
+        state.set_loopcd(input.loopcd)?;
         if let Command::Bench {
             draft: Some(path), ..
         } = &command

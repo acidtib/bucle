@@ -901,6 +901,7 @@ struct Carry {
     prelude: Option<(Hidden, usize)>,
     bank: Vec<Hidden>,
     bank_stack: Option<Vector>,
+    first_pass: Option<Vec<Hidden>>,
 }
 
 /// One prefill chunk while its visits run.
@@ -1156,6 +1157,7 @@ pub struct CudaState<'a> {
     kv_bytes_per_token: usize,
     forced_routes: Option<Routes>,
     tail_skip: Option<usize>,
+    loopcd: Option<f32>,
     recorded_routes: Option<Vec<usize>>,
     uncached_stats: CacheStats,
     timing: Timing,
@@ -2631,6 +2633,7 @@ impl<'a> CudaState<'a> {
             kv_bytes_per_token,
             forced_routes: None,
             tail_skip: None,
+            loopcd: None,
             recorded_routes: None,
             uncached_stats: CacheStats::default(),
             timing,
@@ -2954,6 +2957,36 @@ impl<'a> CudaState<'a> {
     }
 
     /// Enables lossy tail-skip for decode and verification, except with forced routes.
+    pub fn set_loopcd(&mut self, weight: Option<f32>) -> Result<()> {
+        if let Some(weight) = weight {
+            ensure!(
+                weight.is_finite() && weight > 0.0 && weight <= 2.0,
+                "--loopcd must be above 0 and at most 2; got {weight}"
+            );
+        }
+        self.loopcd = weight;
+        Ok(())
+    }
+
+    fn contrast(&self, strong: &Vector, weak: &Vector, weight: f32) -> Result<Vector> {
+        let device = self.stage.pool.primary();
+        let len = strong.len();
+        ensure!(weak.len() == len, "LoopCD states differ in size");
+        let mut out = device.buffer(len)?;
+        let dims = grid((len as u32).div_ceil(THREADS), 1, 0);
+        launch!(
+            device,
+            loop_contrast,
+            dims,
+            strong,
+            weak,
+            &mut out,
+            &weight,
+            &len
+        );
+        Ok(out)
+    }
+
     pub fn set_tail_skip(&mut self, skip: Option<usize>) -> Result<()> {
         if let Some(n) = skip {
             let top = self
@@ -3457,6 +3490,7 @@ impl<'a> CudaState<'a> {
                 prelude: None,
                 bank: Vec::new(),
                 bank_stack: None,
+                first_pass: None,
             },
             trace: trace.then(|| vec![Vec::new(); batch]),
             recorded: self
@@ -3492,6 +3526,43 @@ impl<'a> CudaState<'a> {
             .visits()
             .get(visit_index)
             .context("invalid visit")?;
+        if let Some(weight) = self.loopcd
+            && visit.pass == 0
+            && visit_index > 0
+            && model
+                .schedule
+                .visits()
+                .get(visit_index - 1)
+                .is_some_and(|previous| previous.pass > 0)
+            && let Some(first) = run.carry.first_pass.take()
+        {
+            let (_, count) = run.carry.prelude.as_ref().context("missing prelude")?;
+            let (last, blocks) = first.split_last().context("empty first-pass bank")?;
+            for (offset, weak) in blocks.iter().enumerate() {
+                let index = count + 1 + offset;
+                let strong = run
+                    .carry
+                    .blocks
+                    .get(index)
+                    .context("missing last-pass block")?;
+                let mixed = Arc::new(self.contrast(strong, weak, weight)?);
+                let mut view = run
+                    .carry
+                    .stack
+                    .try_slice_mut(index * len..(index + 1) * len)
+                    .context("mix block stack is too small")?;
+                self.stage
+                    .pool
+                    .primary()
+                    .stream
+                    .memcpy_dtod(mixed.as_ref(), &mut view)?;
+                *run.carry
+                    .blocks
+                    .get_mut(index)
+                    .context("missing last-pass block")? = mixed;
+            }
+            run.carry.cur = Arc::new(self.contrast(&run.carry.cur, last, weight)?);
+        }
         let carry = &mut run.carry;
         let stage = &mut self.stage;
         let device = stage.pool.primary();
@@ -3518,6 +3589,9 @@ impl<'a> CudaState<'a> {
                 carry
                     .bank
                     .push(std::mem::replace(&mut carry.cur, prelude.clone()));
+                if visit.pass == 1 && self.loopcd.is_some() {
+                    carry.first_pass = Some(carry.bank.clone());
+                }
                 // The bank is fixed for the whole pass, so pack it once.
                 carry.bank_stack = Some(device.pack(&carry.bank, len)?);
             }
@@ -4805,6 +4879,41 @@ mod tests {
                 .sum::<f64>();
             let relative = (error / norm.max(1e-24)).sqrt();
             assert!(relative < 1e-4, "row {row}: relative L2 {relative}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn loop_contrast_matches_the_formula_bit_for_bit() -> Result<()> {
+        let Some(device) = device()? else {
+            return Ok(());
+        };
+        let strong: Vec<f32> = (0..1000)
+            .map(|i| ((i * 37 % 101) as f32 - 50.0) * 0.173)
+            .collect();
+        let weak: Vec<f32> = (0..1000)
+            .map(|i| ((i * 53 % 97) as f32 - 48.0) * 0.119)
+            .collect();
+        let weight = 0.3f32;
+        let (a, b) = (
+            device.stream.clone_htod(&strong)?,
+            device.stream.clone_htod(&weak)?,
+        );
+        let mut out = device.buffer::<f32>(strong.len())?;
+        let len = strong.len();
+        launch!(
+            device,
+            loop_contrast,
+            grid((len as u32).div_ceil(THREADS), 1, 0),
+            &a,
+            &b,
+            &mut out,
+            &weight,
+            &len
+        );
+        let gpu = device.stream.clone_dtoh(&out)?;
+        for ((g, s), w) in gpu.iter().zip(&strong).zip(&weak) {
+            assert_eq!(g.to_bits(), (s + weight * (s - w)).to_bits());
         }
         Ok(())
     }

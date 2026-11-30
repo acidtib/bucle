@@ -84,6 +84,14 @@ pub(crate) struct ModelArgs {
     /// no GPU and that every token ranks below place N. Prefill and --routes runs use exact routing.
     #[arg(long, value_name = "N")]
     tail_skip: Option<usize>,
+    #[arg(
+        long,
+        value_name = "W",
+        help = "Opt-in LoopCD-Hidden (arXiv 2610.02185): the coda reads the last pass's states \
+                contrasted with the first pass's, x + W (x - x_first). 0.3 is the paper's value \
+                for generation."
+    )]
+    loopcd: Option<f32>,
 }
 
 /// Saved system and tools prefixes (#71).
@@ -158,6 +166,7 @@ pub(crate) fn with_session(
         args.prefill_activations,
     )?;
     state.set_tail_skip(args.tail_skip)?;
+    state.set_loopcd(args.loopcd)?;
     if let Some(draft) = &draft {
         state
             .attach_drafter(draft)
@@ -177,8 +186,8 @@ pub(crate) fn with_session(
         // Everything else the stored rows depend on. Tail skip is decode-only and the
         // engine checks the context-dependent ring sizes itself.
         let settings = format!(
-            "kv {format:?} attention {:?} prefill {:?}",
-            args.attn_format, args.prefill_activations
+            "kv {format:?} attention {:?} prefill {:?} loopcd {:?}",
+            args.attn_format, args.prefill_activations, args.loopcd
         );
         let cache = PrefixCache::new(dir.clone(), prefix_args.prefix_cache_mib, &files, &settings)
             .context("open the prefix cache; --no-prefix-cache turns it off")?;

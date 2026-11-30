@@ -149,6 +149,9 @@ same pool planner.
   agreement with full precision. `f32` keeps full precision.
 - `--tail-skip N` skips some low-ranked experts for faster decode. It changes the output
   slightly.
+- `--loopcd W` turns on LoopCD-Hidden (arXiv 2610.02185): the coda reads the last loop pass's
+  states contrasted with the first pass's. The paper uses 0.3 for generation. It costs no measurable
+  speed and changes the output; its effect on task quality is not measured yet.
 - `--prefix-cache-dir DIR` moves the saved system and tools prefixes from
   `~/.cache/bucle/prefix` (`$XDG_CACHE_HOME/bucle/prefix`, `%LOCALAPPDATA%\bucle\prefix` on
   Windows). `--prefix-cache-mib N` caps their disk space (8192 by default; opencode's prompt

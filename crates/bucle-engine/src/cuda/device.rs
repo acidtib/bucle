@@ -197,6 +197,7 @@ kernels!(
     expert_gather,
     expert_situ,
     expert_scatter,
+    loop_contrast,
     expert_subtotal,
     decode_plan,
     decode_merge,

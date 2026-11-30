@@ -3417,6 +3417,12 @@ extern "C" __global__ void gate(const float *value, const float *logit, float *o
     if (i < len) out[i] = value[i] * sigmoid(logit[i]);
 }
 
+extern "C" __global__ void loop_contrast(const float *strong, const float *weak, float *out,
+                                         float weight, size_t len) {
+    const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < len) out[i] = __fadd_rn(strong[i], __fmul_rn(weight, __fsub_rn(strong[i], weak[i])));
+}
+
 extern "C" __global__ void add(const float *a, const float *b, float *out, size_t len) {
     const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i < len) out[i] = a[i] + b[i];
