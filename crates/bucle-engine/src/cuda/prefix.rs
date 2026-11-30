@@ -53,6 +53,7 @@ fn format_code(format: KvFormat) -> u64 {
         KvFormat::F16 => 1,
         KvFormat::Q8 => 2,
         KvFormat::Q4 => 3,
+        KvFormat::Q6 => 4,
     }
 }
 
@@ -63,6 +64,7 @@ fn split_bytes(format: KvFormat, elements: usize) -> (usize, usize) {
         KvFormat::F16 => (2 * elements, 0),
         KvFormat::Q8 => (elements, elements / KvFormat::Q8_BLOCK * 2),
         KvFormat::Q4 => (elements / 2, elements / KvFormat::Q4_BLOCK * 2),
+        KvFormat::Q6 => (elements / 4 * 3, elements / KvFormat::Q6_HEAD_WIDTH * 4),
     }
 }
 
@@ -123,6 +125,11 @@ impl KvBuffer {
                 out.extend(read(device, s, elements / KvFormat::Q4_BLOCK)?);
                 out
             }
+            Self::Q6 { codes, scales: s } => {
+                let mut out = read(device, codes, data)?;
+                out.extend(read(device, s, elements / KvFormat::Q6_HEAD_WIDTH)?);
+                out
+            }
         })
     }
 
@@ -161,6 +168,10 @@ impl KvBuffer {
                 write(device, s, scale_bytes)?;
             }
             Self::Q4 { codes, scales: s } => {
+                write(device, codes, codes_bytes)?;
+                write(device, s, scale_bytes)?;
+            }
+            Self::Q6 { codes, scales: s } => {
                 write(device, codes, codes_bytes)?;
                 write(device, s, scale_bytes)?;
             }
@@ -504,11 +515,13 @@ mod tests {
         let Some(model) = model()? else {
             return Ok(());
         };
-        for format in [KvFormat::F16, KvFormat::Q8, KvFormat::Q4] {
+        for format in [KvFormat::F16, KvFormat::Q8, KvFormat::Q4, KvFormat::Q6] {
             round_trip(&model, format, (vec![Gpu(0); 4], vec![Gpu(0); 4]))?;
         }
         let host = vec![Gpu(0), Host, Gpu(0), Host];
-        round_trip(&model, KvFormat::Q8, (host.clone(), host))?;
+        for format in [KvFormat::Q8, KvFormat::Q6] {
+            round_trip(&model, format, (host.clone(), host.clone()))?;
+        }
         Ok(())
     }
 

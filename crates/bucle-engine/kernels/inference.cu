@@ -2313,6 +2313,32 @@ __device__ __forceinline__ float kv_load(q4_kv kv, size_t index) {
     return q4_load(codes >> (4 * (index % 2)), __half2float(kv.scales[index / 32]));
 }
 
+constexpr uint q6_head_width = 128;
+__device__ static const signed char kv_levels6[32] = {
+    1, 3, 6, 8, 10, 13, 15, 17, 20, 22, 25, 27, 30, 32, 35, 38,
+    40, 43, 46, 50, 53, 56, 60, 64, 68, 73, 78, 84, 91, 99, 110, 127,
+};
+
+struct q6_kv {
+    unsigned char *codes;
+    float *scales;
+};
+
+__device__ __forceinline__ uint q6_packed(q6_kv kv, size_t group) {
+    const unsigned char *codes = kv.codes + group * 3;
+    return uint(codes[0]) | (uint(codes[1]) << 8) | (uint(codes[2]) << 16);
+}
+
+__device__ __forceinline__ float q6_level(uint code) {
+    const int level = __ldg(kv_levels6 + (code & 31));
+    return float(code & 32 ? -level : level);
+}
+
+__device__ __forceinline__ float kv_load(q6_kv kv, size_t index) {
+    const uint code = q6_packed(kv, index / 4) >> (6 * (index % 4));
+    return q6_level(code) * kv.scales[index / q6_head_width];
+}
+
 // Four stored K/V channels converted to float. The half version is one 8-byte load,
 // the same width as the FP32 kernel's float4.
 struct kv4 {
@@ -2346,6 +2372,13 @@ __device__ __forceinline__ kv4 kv_load4(q4_kv kv, size_t index) {
             q4_load(codes >> 8, scale), q4_load(codes >> 12, scale)};
 }
 
+__device__ __forceinline__ kv4 kv_load4(q6_kv kv, size_t index) {
+    const uint codes = q6_packed(kv, index);
+    const float gain = kv.scales[index / (q6_head_width / 4)];
+    return {q6_level(codes) * gain, q6_level(codes >> 6) * gain,
+            q6_level(codes >> 12) * gain, q6_level(codes >> 18) * gain};
+}
+
 // The host's KvPageEntry: raw device addresses, with unused scales set to zero.
 struct kv_addresses {
     unsigned long long data, scales;
@@ -2362,6 +2395,11 @@ __device__ __forceinline__ q8_kv kv_addresses::view<q8_kv>() const {
 template <>
 __device__ __forceinline__ q4_kv kv_addresses::view<q4_kv>() const {
     return {reinterpret_cast<unsigned char *>(data), reinterpret_cast<__half *>(scales)};
+}
+
+template <>
+__device__ __forceinline__ q6_kv kv_addresses::view<q6_kv>() const {
+    return {reinterpret_cast<unsigned char *>(data), reinterpret_cast<float *>(scales)};
 }
 
 struct kv_page {
@@ -2516,11 +2554,86 @@ extern "C" __global__ void append_kv_q4(const float *k, const float *v, const kv
     kv_store(page.values.view<q4_kv>(), dst, heads[head_width + threadIdx.x] * scale);
 }
 
+__device__ __forceinline__ float q6_sum(float value, float *sums) {
+    for (uint offset = warp / 2; offset; offset /= 2)
+        value += __shfl_xor_sync(0xffffffff, value, offset);
+    if (threadIdx.x % warp == 0) sums[threadIdx.x / warp] = value;
+    __syncthreads();
+    float total = 0.0f;
+    for (uint w = 0; w < q6_head_width / warp; ++w) total += sums[w];
+    __syncthreads();
+    return total;
+}
+
+__device__ __forceinline__ void kv_store(q6_kv kv, size_t index, float x, float *sums) {
+    const float rms = sqrtf(q6_sum(x * x, sums) / float(q6_head_width));
+    const float t = rms > 0.0f ? fabsf(x) / rms * 127.0f / 3.7463f : 0.0f;
+    uint best = 0;
+    float distance = fabsf(float(kv_levels6[0]) - t);
+    for (uint i = 1; i < 32; ++i) {
+        const float candidate = fabsf(float(kv_levels6[i]) - t);
+        if (candidate < distance) {
+            best = i;
+            distance = candidate;
+        }
+    }
+    const uint code = best | (x < 0.0f ? 32 : 0);
+    const float level = q6_level(code);
+    const float numerator = q6_sum(x * level, sums);
+    const float denominator = q6_sum(level * level, sums);
+    const float gain = denominator > 0.0f ? numerator / denominator : 0.0f;
+    const uint code1 = __shfl_down_sync(0xffffffff, code, 1, 4);
+    const uint code2 = __shfl_down_sync(0xffffffff, code, 2, 4);
+    const uint code3 = __shfl_down_sync(0xffffffff, code, 3, 4);
+    if (index % 4 == 0) {
+        const uint packed = code | (code1 << 6) | (code2 << 12) | (code3 << 18);
+        unsigned char *dst = kv.codes + index / 4 * 3;
+        dst[0] = packed;
+        dst[1] = packed >> 8;
+        dst[2] = packed >> 16;
+    }
+    if (threadIdx.x == 0) kv.scales[index / q6_head_width] = gain;
+}
+
+extern "C" __global__ void append_kv_q6(const float *k, const float *v, const kv_page *pages,
+                                        uint page_rows, uint capacity, const uint *,
+                                        uint width, uint position, uint source_row, uint local,
+                                        uint head_width) {
+    extern __shared__ float heads[];
+    __shared__ float sums[q6_head_width / warp];
+    const uint channel = blockIdx.x * head_width + threadIdx.x;
+    const size_t src = size_t(source_row + blockIdx.y) * width + channel;
+    heads[threadIdx.x] = k[src];
+    heads[head_width + threadIdx.x] = v[src];
+    __syncthreads();
+    hadamard<2>(heads, head_width);
+
+    const float scale = __fdiv_rn(1.0f, __fsqrt_rn(float(head_width)));
+    const uint row = position + blockIdx.y;
+    const uint page_index = kv_slot{pages, page_rows, capacity, nullptr}.page_index(row);
+    const kv_page page = pages[local == uint(-1) ? page_index : local];
+    const size_t dst = size_t(row - page_index * page_rows) * width + channel;
+    kv_store(page.keys.view<q6_kv>(), dst, heads[threadIdx.x] * scale, sums);
+    kv_store(page.values.view<q6_kv>(), dst, heads[head_width + threadIdx.x] * scale, sums);
+}
+
 // Directly exercise both load paths in the Q4 append test.
 extern "C" __global__ void read_kv_q4(const kv_page *page, float *keys, float *values, uint len) {
     const uint index = blockIdx.x * blockDim.x + threadIdx.x;
     if (index >= len / 4) return;
     const q4_kv k = page->keys.view<q4_kv>(), v = page->values.view<q4_kv>();
+    for (uint i = 0; i < 4; ++i) keys[index * 4 + i] = kv_load(k, index * 4 + i);
+    const kv4 val = kv_load4(v, index);
+    values[index * 4] = val.x;
+    values[index * 4 + 1] = val.y;
+    values[index * 4 + 2] = val.z;
+    values[index * 4 + 3] = val.w;
+}
+
+extern "C" __global__ void read_kv_q6(const kv_page *page, float *keys, float *values, uint len) {
+    const uint index = blockIdx.x * blockDim.x + threadIdx.x;
+    if (index >= len / 4) return;
+    const q6_kv k = page->keys.view<q6_kv>(), v = page->values.view<q6_kv>();
     for (uint i = 0; i < 4; ++i) keys[index * 4 + i] = kv_load(k, index * 4 + i);
     const kv4 val = kv_load4(v, index);
     values[index * 4] = val.x;
@@ -2657,6 +2770,17 @@ extern "C" __global__ void attend_q4(const float *q, const float *relative,
                                      uint rel_width, uint extent, uint window,
                                      uint position, uint split, uint first_block) {
     attend_impl<q4_kv>(q, relative, sinks, table, {pages, page_rows, capacity, indices},
+                       partial, width, heads, kv_heads, rel_width, extent,
+                       window, position, split, first_block);
+}
+
+extern "C" __global__ void attend_q6(const float *q, const float *relative,
+                                     const float *sinks, const float *table,
+                                     const kv_page *pages, uint page_rows, uint capacity, const uint *indices,
+                                     float *partial, uint width, uint heads, uint kv_heads,
+                                     uint rel_width, uint extent, uint window,
+                                     uint position, uint split, uint first_block) {
+    attend_impl<q6_kv>(q, relative, sinks, table, {pages, page_rows, capacity, indices},
                        partial, width, heads, kv_heads, rel_width, extent,
                        window, position, split, first_block);
 }
@@ -2879,6 +3003,17 @@ extern "C" __global__ void attend_split_q4(const float *q, const float *relative
                                            uint kv_heads, uint rel_width, uint extent,
                                            uint window, uint position, uint split, uint first_block) {
     attend_split_impl<q4_kv>(q, relative, sinks, table, {pages, page_rows, capacity, indices},
+                             partial, width, heads, kv_heads, rel_width, extent,
+                             window, position, split, first_block);
+}
+
+extern "C" __global__ void attend_split_q6(const float *q, const float *relative,
+                                           const float *sinks, const float *table,
+                                           const kv_page *pages, uint page_rows, uint capacity, const uint *indices,
+                                           float *partial, uint width, uint heads,
+                                           uint kv_heads, uint rel_width, uint extent,
+                                           uint window, uint position, uint split, uint first_block) {
+    attend_split_impl<q6_kv>(q, relative, sinks, table, {pages, page_rows, capacity, indices},
                              partial, width, heads, kv_heads, rel_width, extent,
                              window, position, split, first_block);
 }
@@ -3166,6 +3301,18 @@ extern "C" __global__ void attend_tiled_q4(const float *q, const float *relative
                              window, position, batch, tokens, sliding);
 }
 
+extern "C" __global__ void attend_tiled_q6(const float *q, const float *relative,
+                                           const float *sinks, const float *table,
+                                           const kv_page *pages, uint page_rows, uint capacity,
+                                           const uint *indices, float *partial, uint width, uint heads,
+                                           uint kv_heads, uint rel_width, uint extent,
+                                           uint window, uint position, uint batch,
+                                           uint tokens, uint sliding) {
+    attend_tiled_impl<q6_kv, false>(q, relative, sinks, table, {pages, page_rows, capacity, indices},
+                             partial, width, heads, kv_heads, rel_width, extent,
+                             window, position, batch, tokens, sliding);
+}
+
 #define ATTEND_TILED_FULL(name, KV) \
     extern "C" __global__ void name(const float *q, const float *relative, const float *sinks, \
                                     const float *table, const kv_page *pages, uint page_rows, \
@@ -3180,6 +3327,7 @@ ATTEND_TILED_FULL(attend_tiled_full_f32, const float *)
 ATTEND_TILED_FULL(attend_tiled_full_f16, const __half *)
 ATTEND_TILED_FULL(attend_tiled_full_q8, q8_kv)
 ATTEND_TILED_FULL(attend_tiled_full_q4, q4_kv)
+ATTEND_TILED_FULL(attend_tiled_full_q6, q6_kv)
 #undef ATTEND_TILED_FULL
 
 // Merge the blocks of one page in absolute row order. Masked blocks have no mass.

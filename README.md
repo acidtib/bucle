@@ -141,6 +141,7 @@ same pool planner.
   expert caching on every GPU without changing K/V placement.
 - `--draft dspark.gguf` turns on DSpark speculative decoding.
 - `--kv-format q8_0` stores K/V in 8 bits for about 1.9 times the context. Opt-in `--kv-format q4_0` uses rotated 4-bit K/V for full attention (9 KiB per token, 2.25 GiB at 262,144 tokens for Inkling 2 Mini) and keeps sliding windows in F16.
+- Opt-in `--kv-format q6_g` uses rotated 6-bit Gaussian K/V for full attention (12.5 KiB per token, 3.125 GiB at 262,144 tokens for Inkling 2 Mini, about 74% of Q8_0 full-attention K/V bytes) and keeps sliding windows in F16.
 - `--attn-format q5_0` stores attention weights in 5 bits. It frees 230 MiB for experts and
   decodes 4% faster on one card, but it changes the output and is slower on two cards.
 - `--prefill-activations` sets the activation precision for prompt processing. The default

@@ -52,7 +52,7 @@ struct ContextCapacity<'a> {
     pages: usize,
     // Set only while constructing a full-attention slot and its distributed pages.
     // Each page owner keeps its own dispatch for subsequent growth and attention.
-    q4: Option<Q4Allocation<'a>>,
+    rotated: Option<RotatedAllocation<'a>>,
     full_prefill: &'a [(usize, CudaFunction)],
 }
 
@@ -63,7 +63,7 @@ impl ContextCapacity<'_> {
             limit,
             page_rows: KV_PAGE,
             pages,
-            q4: None,
+            rotated: None,
             full_prefill: &[],
         }
     }
@@ -291,38 +291,49 @@ enum KvBuffer {
         codes: CudaSlice<u8>,
         scales: CudaSlice<Half>,
     },
+    Q6 {
+        codes: CudaSlice<u8>,
+        scales: CudaSlice<f32>,
+    },
 }
 
-/// Q4-only entry points, resolved once per device that owns Q4 pages.
-struct Q4Kernels {
-    append_kv_q4: CudaFunction,
-    attend_q4: CudaFunction,
-    attend_split_q4: CudaFunction,
-    attend_tiled_q4: CudaFunction,
-    attend_tiled_full_q4: CudaFunction,
+struct RotatedKernels {
+    append_rotated: CudaFunction,
+    attend_rotated: CudaFunction,
+    attend_split_rotated: CudaFunction,
+    attend_tiled_rotated: CudaFunction,
+    attend_tiled_full_rotated: CudaFunction,
     rotate_q4: CudaFunction,
     #[cfg(test)]
-    read_kv_q4: CudaFunction,
+    read_rotated: CudaFunction,
 }
 
-impl Q4Kernels {
-    fn load(device: &Device) -> Result<Self> {
+impl RotatedKernels {
+    fn load(device: &Device, format: KvFormat) -> Result<Self> {
+        let suffix = match format {
+            KvFormat::Q4 => "q4",
+            KvFormat::Q6 => "q6",
+            KvFormat::F32 | KvFormat::F16 | KvFormat::Q8 => {
+                bail!("K/V format {format:?} does not use rotation")
+            }
+        };
         let module = device
             .stream
             .context()
             .load_module(Ptx::from_binary(
                 include_bytes!(concat!(env!("OUT_DIR"), "/inference.cubin")).to_vec(),
             ))
-            .context("could not load Q4 K/V CUDA kernels")?;
+            .context("could not load rotated K/V CUDA kernels")?;
+        let function = |name| module.load_function(&format!("{name}_{suffix}"));
         Ok(Self {
-            append_kv_q4: module.load_function("append_kv_q4")?,
-            attend_q4: module.load_function("attend_q4")?,
-            attend_split_q4: module.load_function("attend_split_q4")?,
-            attend_tiled_q4: module.load_function("attend_tiled_q4")?,
-            attend_tiled_full_q4: module.load_function("attend_tiled_full_q4")?,
+            append_rotated: function("append_kv")?,
+            attend_rotated: function("attend")?,
+            attend_split_rotated: function("attend_split")?,
+            attend_tiled_rotated: function("attend_tiled")?,
+            attend_tiled_full_rotated: function("attend_tiled_full")?,
             rotate_q4: module.load_function("rotate_q4")?,
             #[cfg(test)]
-            read_kv_q4: module.load_function("read_kv_q4")?,
+            read_rotated: function("read_kv")?,
         })
     }
 }
@@ -333,6 +344,7 @@ fn load_full_prefill(device: &Device, format: KvFormat) -> Result<CudaFunction> 
         KvFormat::F16 => "attend_tiled_full_f16",
         KvFormat::Q8 => "attend_tiled_full_q8",
         KvFormat::Q4 => "attend_tiled_full_q4",
+        KvFormat::Q6 => "attend_tiled_full_q6",
     };
     let module = device
         .stream
@@ -345,18 +357,18 @@ fn load_full_prefill(device: &Device, format: KvFormat) -> Result<CudaFunction> 
 }
 
 #[derive(Clone, Copy)]
-struct Q4Allocation<'a> {
+struct RotatedAllocation<'a> {
     head_width: u32,
-    kernels: &'a [(usize, Arc<Q4Kernels>)],
+    kernels: &'a [(usize, Arc<RotatedKernels>)],
 }
 
-struct Q4Dispatch<'a> {
+struct RotatedDispatch<'a> {
     stream: &'a CudaStream,
-    kernels: &'a Q4Kernels,
+    kernels: &'a RotatedKernels,
 }
 
-impl std::ops::Deref for Q4Dispatch<'_> {
-    type Target = Q4Kernels;
+impl std::ops::Deref for RotatedDispatch<'_> {
+    type Target = RotatedKernels;
 
     fn deref(&self) -> &Self::Target {
         self.kernels
@@ -365,7 +377,7 @@ impl std::ops::Deref for Q4Dispatch<'_> {
 
 /// Launches a K/V kernel with the slot's page table and row layout.
 macro_rules! launch_kv {
-    ($device:expr, [$f32:ident, $f16:ident, $q8:ident $(, $q4:ident)?], $grid:expr,
+    ($device:expr, [$f32:ident, $f16:ident, $q8:ident $(, $rotated:ident)?], $grid:expr,
      [$($before:expr),* $(,)?], $kv:expr, [$($after:expr),* $(,)?]) => {
         {
             let kv = $kv;
@@ -379,16 +391,16 @@ macro_rules! launch_kv {
                 KvFormat::F32 => run!($device, $f32),
                 KvFormat::F16 => run!($device, $f16),
                 KvFormat::Q8 => run!($device, $q8),
-                KvFormat::Q4 => launch_kv!(@q4 run, $device, kv $(, $q4)?),
+                KvFormat::Q4 | KvFormat::Q6 => launch_kv!(@rotated run, $device, kv $(, $rotated)?),
             }
         }
     };
-    (@q4 $run:ident, $device:expr, $kv:ident, $q4:ident) => {{
-        let dispatch = $kv.q4_dispatch($device)?;
-        $run!(dispatch, $q4)
+    (@rotated $run:ident, $device:expr, $kv:ident, $kernel:ident) => {{
+        let dispatch = $kv.rotated_dispatch($device)?;
+        $run!(dispatch, $kernel)
     }};
-    (@q4 $run:ident, $device:expr, $kv:ident) => {
-        bail!("missing Q4 kernel dispatch")
+    (@rotated $run:ident, $device:expr, $kv:ident) => {
+        bail!("missing rotated K/V kernel dispatch")
     };
 }
 
@@ -407,6 +419,10 @@ impl KvBuffer {
                 codes: device.buffer(len / 2)?,
                 scales: device.buffer(len / KvFormat::Q4_BLOCK)?,
             },
+            KvFormat::Q6 => Self::Q6 {
+                codes: device.buffer(len / 4 * 3)?,
+                scales: device.buffer(len / KvFormat::Q6_HEAD_WIDTH)?,
+            },
         })
     }
 
@@ -419,6 +435,7 @@ impl KvBuffer {
             Self::F16(buffer) => (buffer.device_ptr(stream).0, 0),
             Self::Q8 { codes, scales } => (codes.device_ptr(stream).0, scales.device_ptr(stream).0),
             Self::Q4 { codes, scales } => (codes.device_ptr(stream).0, scales.device_ptr(stream).0),
+            Self::Q6 { codes, scales } => (codes.device_ptr(stream).0, scales.device_ptr(stream).0),
         };
         KvAddresses { data, scales }
     }
@@ -433,6 +450,10 @@ impl KvBuffer {
                 scales: device.pinned(scales.len())?,
             },
             Self::Q4 { codes, scales } => KvHost::Q4 {
+                codes: device.pinned(codes.len())?,
+                scales: device.pinned(scales.len())?,
+            },
+            Self::Q6 { codes, scales } => KvHost::Q6 {
                 codes: device.pinned(codes.len())?,
                 scales: device.pinned(scales.len())?,
             },
@@ -457,6 +478,16 @@ impl KvBuffer {
             (
                 Self::Q4 { codes, scales },
                 KvHost::Q4 {
+                    codes: c,
+                    scales: s,
+                },
+            ) => {
+                stream.memcpy_dtoh(codes, c)?;
+                stream.memcpy_dtoh(scales, s)?;
+            }
+            (
+                Self::Q6 { codes, scales },
+                KvHost::Q6 {
                     codes: c,
                     scales: s,
                 },
@@ -494,6 +525,16 @@ impl KvBuffer {
                 stream.memcpy_htod(c, codes)?;
                 stream.memcpy_htod(s, scales)?;
             }
+            (
+                Self::Q6 { codes, scales },
+                KvHost::Q6 {
+                    codes: c,
+                    scales: s,
+                },
+            ) => {
+                stream.memcpy_htod(c, codes)?;
+                stream.memcpy_htod(s, scales)?;
+            }
             _ => bail!("checkpoint K/V format mismatch"),
         }
         Ok(())
@@ -511,6 +552,10 @@ enum KvHost {
     Q4 {
         codes: PinnedHostSlice<u8>,
         scales: PinnedHostSlice<Half>,
+    },
+    Q6 {
+        codes: PinnedHostSlice<u8>,
+        scales: PinnedHostSlice<f32>,
     },
 }
 
@@ -547,7 +592,7 @@ struct KvPages {
     page_rows: u32,
     capacity: u32,
     width: usize,
-    q4: Option<(u32, Arc<Q4Kernels>)>,
+    rotated: Option<(u32, Arc<RotatedKernels>)>,
     full_prefill: Option<CudaFunction>,
     mapped: bool,
 }
@@ -574,7 +619,7 @@ impl KvPages {
                 limit: capacity,
                 page_rows,
                 pages,
-                q4: None,
+                rotated: None,
                 full_prefill: &full_prefill,
             },
             None,
@@ -607,14 +652,14 @@ impl KvPages {
             .as_ref()
             .map_or(0, |indices| indices.device_ptr(&device.stream).0);
         let ordinal = device.stream.context().ordinal();
-        let q4 = if format == KvFormat::Q4 {
-            let q4 = context.q4.context("missing Q4 page layout")?;
-            let (_, kernels) = q4
+        let rotated = if format.rotated() {
+            let rotated = context.rotated.context("missing rotated K/V page layout")?;
+            let (_, kernels) = rotated
                 .kernels
                 .iter()
                 .find(|(device, _)| *device == ordinal)
-                .context("missing Q4 kernels on page device")?;
-            Some((q4.head_width, Arc::clone(kernels)))
+                .context("missing rotated K/V kernels on page device")?;
+            Some((rotated.head_width, Arc::clone(kernels)))
         } else {
             None
         };
@@ -633,7 +678,7 @@ impl KvPages {
             page_rows: u32::try_from(context.page_rows)?,
             capacity: u32::try_from(context.limit)?,
             width,
-            q4,
+            rotated,
             full_prefill,
             mapped,
         };
@@ -641,10 +686,14 @@ impl KvPages {
         Ok(kv)
     }
 
-    fn q4_dispatch<'a>(&'a self, device: &'a Device) -> Result<Q4Dispatch<'a>> {
-        Ok(Q4Dispatch {
+    fn rotated_dispatch<'a>(&'a self, device: &'a Device) -> Result<RotatedDispatch<'a>> {
+        Ok(RotatedDispatch {
             stream: &device.stream,
-            kernels: &self.q4.as_ref().context("missing Q4 page layout")?.1,
+            kernels: &self
+                .rotated
+                .as_ref()
+                .context("missing rotated K/V page layout")?
+                .1,
         })
     }
 
@@ -1157,7 +1206,7 @@ impl Device {
                 limit: ring,
                 page_rows: ring,
                 pages: 1,
-                q4: None,
+                rotated: None,
                 full_prefill: &[],
             }
         } else {
@@ -1167,7 +1216,7 @@ impl Device {
         let kv = layer.kv_width();
         let past = model.config.kernel - 1;
         let hidden = model.config.width;
-        let format = if layer.sliding && format == KvFormat::Q4 {
+        let format = if layer.sliding && format.rotated() {
             KvFormat::F16
         } else {
             format
@@ -1916,13 +1965,13 @@ impl Device {
         local: u32,
     ) -> Result<()> {
         let width = kv.width as u32;
-        if let Some((head_width, _)) = &kv.q4 {
-            let dispatch = kv.q4_dispatch(self)?;
+        if let Some((head_width, _)) = &kv.rotated {
+            let dispatch = kv.rotated_dispatch(self)?;
             let mut dims = grid(width / head_width, rows, 2 * head_width * 4);
             dims.block_dim.0 = *head_width;
             launch!(
                 dispatch,
-                append_kv_q4,
+                append_rotated,
                 dims,
                 k,
                 v,
@@ -1952,8 +2001,11 @@ impl Device {
     }
 
     fn rotate_q4(&self, input: &Vector, kv: &KvPages, heads: u32, batch: u32) -> Result<Vector> {
-        let (width, _) = kv.q4.as_ref().context("missing Q4 head width")?;
-        let dispatch = kv.q4_dispatch(self)?;
+        let (width, _) = kv
+            .rotated
+            .as_ref()
+            .context("missing rotated K/V head width")?;
+        let dispatch = kv.rotated_dispatch(self)?;
         let mut dims = grid(heads, batch, 4 * width);
         dims.block_dim.0 = *width;
         let mut out = self.buffer(input.len())?;
@@ -2017,7 +2069,7 @@ impl Device {
                         attend_tiled,
                         attend_tiled_f16,
                         attend_tiled_q8,
-                        attend_tiled_q4
+                        attend_tiled_rotated
                     ],
                     grid,
                     [q, relative, sinks, table],
@@ -2029,9 +2081,9 @@ impl Device {
                 );
             } else {
                 let kernel = kv
-                    .q4
+                    .rotated
                     .as_ref()
-                    .map(|(_, kernels)| &kernels.attend_tiled_full_q4)
+                    .map(|(_, kernels)| &kernels.attend_tiled_full_rotated)
                     .or(kv.full_prefill.as_ref())
                     .context("missing full-attention prefill kernel on page device")?;
                 let blocks = grid.grid_dim.1;
@@ -2120,7 +2172,7 @@ impl Device {
                         attend_split,
                         attend_split_f16,
                         attend_split_q8,
-                        attend_split_q4
+                        attend_split_rotated
                     ],
                     dims,
                     [q, relative, sinks, table],
@@ -2141,7 +2193,7 @@ impl Device {
             } else {
                 launch_kv!(
                     self,
-                    [attend, attend_f16, attend_q8, attend_q4],
+                    [attend, attend_f16, attend_q8, attend_rotated],
                     dims,
                     [q, relative, sinks, table],
                     kv,
@@ -2300,7 +2352,7 @@ impl<'a> CudaState<'a> {
     /// needs: rings hold `window + PREFILL_CHUNK_MAX - 1` rows so a 2,048-token
     /// prefill chunk fits (#58). Memory planning adds this to the fixed engine cost.
     pub fn large_chunk_ring_bytes(model: &Model, format: KvFormat) -> Result<usize> {
-        let format = if format == KvFormat::Q4 {
+        let format = if format.rotated() {
             KvFormat::F16
         } else {
             format
@@ -2387,7 +2439,7 @@ impl<'a> CudaState<'a> {
             limit: plan.limit,
             page_rows: plan.page_rows,
             pages: initial_pages,
-            q4: None,
+            rotated: None,
             full_prefill: &[],
         };
         ensure!(
@@ -2437,16 +2489,18 @@ impl<'a> CudaState<'a> {
             validate_expert_memory(&plan, initial_pages, kv_bytes_per_token, budgets, loans)?;
         let placement = Placement::new(&plan.page_devices, context.max_pages(), budgets.len())?;
         let pool = Pool::new(budgets.len(), prefill_activations)?;
-        let q4_kernels = if format == KvFormat::Q4 {
+        let rotated_kernels = if format.rotated() {
             std::iter::once((0, pool.primary()))
                 .chain(pool.peers())
                 .filter(|(ordinal, _)| !placement.indices(*ordinal).is_empty())
-                .map(|(ordinal, device)| Ok((ordinal, Arc::new(Q4Kernels::load(device)?))))
+                .map(|(ordinal, device)| {
+                    Ok((ordinal, Arc::new(RotatedKernels::load(device, format)?)))
+                })
                 .collect::<Result<Vec<_>>>()?
         } else {
             Vec::new()
         };
-        let full_prefill = if format == KvFormat::Q4 {
+        let full_prefill = if format.rotated() {
             Vec::new()
         } else {
             // Resolve the selected format once for each GPU that owns full-attention pages.
@@ -2484,44 +2538,46 @@ impl<'a> CudaState<'a> {
         let embedding_norm = device.stream.clone_htod(&model.embedding_norm)?;
         let output_norm = device.stream.clone_htod(&model.output_norm)?;
         let output_query = device.stream.clone_htod(&model.output_query)?;
-        let slots =
-            model
-                .schedule
-                .physical_by_slot()
-                .iter()
-                .enumerate()
-                .map(|(slot, &layer)| {
-                    let layer = model.layers.get(layer).context("invalid slot layer")?;
-                    let indices =
-                        (!layer.sliding && placement.distributed()).then(|| placement.indices(0));
-                    let context = ContextCapacity {
-                        q4: (format == KvFormat::Q4 && !layer.sliding).then_some(Q4Allocation {
-                            head_width: layer.head_width as u32,
-                            kernels: &q4_kernels,
-                        }),
-                        full_prefill: &full_prefill,
-                        ..context
-                    };
-                    let host = (!layer.sliding && !placement.host_indices().is_empty())
-                        .then(|| {
-                            KvPages::allocate(
-                                device,
-                                format,
-                                layer.kv_width(),
-                                context,
-                                Some(placement.host_indices()),
-                                true,
-                            )
-                        })
-                        .transpose()?;
-                    device
+        let slots = model
+            .schedule
+            .physical_by_slot()
+            .iter()
+            .enumerate()
+            .map(|(slot, &layer)| {
+                let layer = model.layers.get(layer).context("invalid slot layer")?;
+                let indices =
+                    (!layer.sliding && placement.distributed()).then(|| placement.indices(0));
+                let context = ContextCapacity {
+                    rotated: (format.rotated() && !layer.sliding).then_some(RotatedAllocation {
+                        head_width: layer.head_width as u32,
+                        kernels: &rotated_kernels,
+                    }),
+                    full_prefill: &full_prefill,
+                    ..context
+                };
+                let host = (!layer.sliding && !placement.host_indices().is_empty())
+                    .then(|| {
+                        KvPages::allocate(
+                            device,
+                            format,
+                            layer.kv_width(),
+                            context,
+                            Some(placement.host_indices()),
+                            true,
+                        )
+                    })
+                    .transpose()?;
+                device
                     .slot(
                         model,
                         layer,
                         context,
                         format,
                         indices,
-                        (peer_attention.slots(&placement, layer, format, context)?, host),
+                        (
+                            peer_attention.slots(&placement, layer, format, context)?,
+                            host,
+                        ),
                     )
                     .with_context(|| {
                         format!(
@@ -2529,8 +2585,8 @@ impl<'a> CudaState<'a> {
                             context.allocated_rows()
                         )
                     })
-                })
-                .collect::<Result<_>>()?;
+            })
+            .collect::<Result<_>>()?;
         device.stream.synchronize()?;
         let expert_cache = cache_enabled
             .then(|| ExpertCache::new(&pool, model, budgets, loans, reserved_host_kv))
@@ -3665,7 +3721,7 @@ impl<'a> CudaState<'a> {
         let shape = [head_width, heads, kv_heads, rel_width, extent, window];
         // The peers receive Q in the cache's basis. Keep K/V in their original
         // basis for transport; each page owner rotates them in its own append.
-        let q = if slot.kv.format == KvFormat::Q4 {
+        let q = if slot.kv.format.rotated() {
             device.rotate_q4(&q, &slot.kv, heads, chunk.batch)?
         } else {
             q
@@ -3698,7 +3754,7 @@ impl<'a> CudaState<'a> {
             }
             attention?
         };
-        let attention = if slot.kv.format == KvFormat::Q4 {
+        let attention = if slot.kv.format.rotated() {
             device.rotate_q4(&attention, &slot.kv, heads, chunk.batch)?
         } else {
             attention
@@ -5105,7 +5161,7 @@ mod tests {
             .collect()
     }
 
-    fn q4_reference(values: &[f32], width: usize) -> (Vec<u8>, Vec<u16>, Vec<f32>) {
+    fn rotated_reference(values: &[f32], width: usize) -> Vec<f32> {
         let mut rotated = values.to_vec();
         for head in rotated.chunks_exact_mut(width) {
             let mut step = 1;
@@ -5123,6 +5179,11 @@ mod tests {
                 *x *= scale;
             }
         }
+        rotated
+    }
+
+    fn q4_reference(values: &[f32], width: usize) -> (Vec<u8>, Vec<u16>, Vec<f32>) {
+        let rotated = rotated_reference(values, width);
         let mut packed = Vec::new();
         let mut scales = Vec::new();
         let mut decoded = Vec::new();
@@ -5147,27 +5208,88 @@ mod tests {
         (packed, scales, decoded)
     }
 
-    fn q4_pages(
+    fn q6_reference(values: &[f32]) -> (Vec<u8>, Vec<f32>, Vec<f32>) {
+        const WIDTH: usize = KvFormat::Q6_HEAD_WIDTH;
+        let rotated = rotated_reference(values, WIDTH);
+        let sum = |values: [f32; WIDTH]| {
+            values.as_chunks::<32>().0.iter().fold(0.0, |total, warp| {
+                let mut warp = *warp;
+                for offset in [16, 8, 4, 2, 1] {
+                    let (lo, hi) = warp.split_at_mut(offset);
+                    for (a, b) in lo.iter_mut().zip(hi) {
+                        *a += *b;
+                    }
+                }
+                total + warp[0]
+            })
+        };
+        let mut packed = Vec::new();
+        let mut gains = Vec::new();
+        let mut decoded = Vec::new();
+        for &head in rotated.as_chunks::<WIDTH>().0 {
+            let rms = (sum(head.map(|x| x * x)) / WIDTH as f32).sqrt();
+            let codes = head.map(|x| {
+                let target = if rms > 0.0 {
+                    x.abs() / rms * 127.0 / 3.7463
+                } else {
+                    0.0
+                };
+                let best = host_attention::Q6_LEVELS
+                    .iter()
+                    .enumerate()
+                    .min_by(|(_, a), (_, b)| {
+                        (f32::from(**a) - target)
+                            .abs()
+                            .total_cmp(&(f32::from(**b) - target).abs())
+                    })
+                    .unwrap()
+                    .0 as u32;
+                best | if x < 0.0 { 32 } else { 0 }
+            });
+            let levels = codes.map(|code| {
+                let level = f32::from(host_attention::Q6_LEVELS[(code & 31) as usize]);
+                if code & 32 == 0 { level } else { -level }
+            });
+            let numerator = sum(std::array::from_fn(|i| head[i] * levels[i]));
+            let denominator = sum(levels.map(|level| level * level));
+            let gain = if denominator > 0.0 {
+                numerator / denominator
+            } else {
+                0.0
+            };
+            gains.push(gain);
+            for &[a, b, c, d] in codes.as_chunks::<4>().0 {
+                let bytes = (a | (b << 6) | (c << 12) | (d << 18)).to_le_bytes();
+                packed.extend_from_slice(&bytes[..3]);
+            }
+            decoded.extend(levels.map(|level| gain * level));
+        }
+        (packed, gains, decoded)
+    }
+
+    fn rotated_pages(
         device: &Device,
+        format: KvFormat,
         width: usize,
         heads: usize,
         capacity: usize,
         page_rows: usize,
         pages: usize,
     ) -> Result<KvPages> {
+        format.validate_head_width(width)?;
         let kernels = [(
             device.stream.context().ordinal(),
-            Arc::new(Q4Kernels::load(device)?),
+            Arc::new(RotatedKernels::load(device, format)?),
         )];
         KvPages::planned(
             device,
-            KvFormat::Q4,
+            format,
             width * heads,
             ContextCapacity {
                 limit: capacity,
                 page_rows,
                 pages,
-                q4: Some(Q4Allocation {
+                rotated: Some(RotatedAllocation {
                     head_width: width as u32,
                     kernels: &kernels,
                 }),
@@ -5184,7 +5306,7 @@ mod tests {
         let stream = &device.stream;
         let (width, heads, page_rows, rows) = (128, 2, 32, 35);
         let kv_width = width * heads;
-        let mut kv = q4_pages(&device, width, heads, rows, page_rows, 1)?;
+        let mut kv = rotated_pages(&device, KvFormat::Q4, width, heads, rows, page_rows, 1)?;
         // Grow into a short second page; include a zero head and both signs of
         // tied absolute maxima in the first row of that page.
         kv.add_pages(&device, 2)?;
@@ -5226,10 +5348,10 @@ mod tests {
         let len = keys.len() as u32;
         let mut loaded_k = device.buffer::<f32>(keys.len())?;
         let mut loaded_v = device.buffer::<f32>(values.len())?;
-        let dispatch = kv.q4_dispatch(&device)?;
+        let dispatch = kv.rotated_dispatch(&device)?;
         launch!(
             dispatch,
-            read_kv_q4,
+            read_rotated,
             grid((len / 4).div_ceil(THREADS), 1, 0),
             &entry,
             &mut loaded_k,
@@ -5251,10 +5373,95 @@ mod tests {
 
     #[test]
     #[ignore = "requires a CUDA device"]
-    fn q4_rotation_is_its_own_inverse() -> Result<()> {
+    fn q6_append_and_load_match_cpu_bits() -> Result<()> {
         let device = Device::new(0)?;
-        for width in [32, 64, 128] {
-            let kv = q4_pages(&device, width, 2, 1, 32, 1)?;
+        let stream = &device.stream;
+        let (width, heads, page_rows, rows) = (KvFormat::Q6_HEAD_WIDTH, 2, 32, 35);
+        let kv_width = width * heads;
+        let mut kv = rotated_pages(&device, KvFormat::Q6, width, heads, rows, page_rows, 1)?;
+        kv.add_pages(&device, 2)?;
+        let mut keys = samples(70, kv_width * rows);
+        let mut values = samples(71, kv_width * rows);
+        let start = kv_width * page_rows;
+        keys[start..start + kv_width].fill(0.0);
+        keys[start + width + 1] = 1.0;
+        values[start..start + width].fill(0.0);
+        values[start + 1] = -1.0;
+        let kg = stream.clone_htod(&keys)?;
+        let vg = stream.clone_htod(&values)?;
+        device.append_kv(&kg, &vg, &kv, (0, rows as u32))?;
+
+        let page = &mut kv.pages[1];
+        let mut ckpt = page.keys.checkpoint(&device)?;
+        page.keys.save(&mut ckpt, &device)?;
+        let KvBuffer::Q6 { codes, scales } = &mut page.keys else {
+            bail!("expected Q6 page")
+        };
+        stream.memset_zeros(codes)?;
+        stream.memset_zeros(scales)?;
+        page.keys.restore(&ckpt, &device)?;
+        let assert_close = |actual: f32, expected: f32| {
+            assert!(
+                (actual - expected).abs() <= 1e-6 * expected.abs(),
+                "got {actual}, expected {expected}"
+            );
+        };
+        let check = |data: &KvBuffer, input: &[f32]| -> Result<Vec<f32>> {
+            let KvBuffer::Q6 { codes, scales } = data else {
+                bail!("expected Q6 page")
+            };
+            let (packed, gains, decoded) = q6_reference(input);
+            assert_eq!(stream.clone_dtoh(codes)?, packed);
+            let actual = stream.clone_dtoh(scales)?;
+            assert_eq!(actual.len(), gains.len());
+            for (actual, expected) in actual.into_iter().zip(gains) {
+                assert_close(actual, expected);
+            }
+            Ok(decoded)
+        };
+        let keys = check(&page.keys, &keys[start..])?;
+        let values = check(&page.values, &values[start..])?;
+        let entry = stream.clone_htod(&[KvPageEntry {
+            keys: page.keys.addresses(&device),
+            values: page.values.addresses(&device),
+        }])?;
+        let len = keys.len() as u32;
+        let mut loaded_k = device.buffer::<f32>(keys.len())?;
+        let mut loaded_v = device.buffer::<f32>(values.len())?;
+        let dispatch = kv.rotated_dispatch(&device)?;
+        launch!(
+            dispatch,
+            read_rotated,
+            grid((len / 4).div_ceil(THREADS), 1, 0),
+            &entry,
+            &mut loaded_k,
+            &mut loaded_v,
+            &len
+        );
+        for (actual, expected) in [(loaded_k, keys), (loaded_v, values)] {
+            for (actual, expected) in stream.clone_dtoh(&actual)?.into_iter().zip(expected) {
+                assert_close(actual, expected);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a CUDA device"]
+    fn q4_rotation_is_its_own_inverse() -> Result<()> {
+        check_kv_rotation(KvFormat::Q4, &[32, 64, 128])
+    }
+
+    #[test]
+    #[ignore = "requires a CUDA device"]
+    fn q6_rotation_is_its_own_inverse() -> Result<()> {
+        check_kv_rotation(KvFormat::Q6, &[KvFormat::Q6_HEAD_WIDTH])
+    }
+
+    fn check_kv_rotation(format: KvFormat, widths: &[usize]) -> Result<()> {
+        let device = Device::new(0)?;
+        for &width in widths {
+            let kv = rotated_pages(&device, format, width, 2, 1, 32, 1)?;
             let input = samples(72, width * 3 * 5);
             let gpu = device.stream.clone_htod(&input)?;
             let rotated = device.rotate_q4(&gpu, &kv, 3, 5)?;
@@ -5284,7 +5491,7 @@ mod tests {
             let sinks = stream.clone_htod(&samples(77, heads * batch))?;
             let table = stream.clone_htod(&samples(78, rel_width * extent))?;
             let fp32 = KvPages::new(&device, KvFormat::F32, width * kv_heads, rows, page_rows, 2)?;
-            let q4 = q4_pages(&device, width, kv_heads, rows, page_rows, 2)?;
+            let q4 = rotated_pages(&device, KvFormat::Q4, width, kv_heads, rows, page_rows, 2)?;
             for pages in [&fp32, &q4] {
                 device.append_kv(&k, &v, pages, (0, rows as u32))?;
             }

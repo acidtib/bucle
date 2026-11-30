@@ -12,6 +12,11 @@ use super::{
     workers,
 };
 
+pub(super) const Q6_LEVELS: [i8; 32] = [
+    1, 3, 6, 8, 10, 13, 15, 17, 20, 22, 25, 27, 30, 32, 35, 38, 40, 43, 46, 50, 53, 56, 60, 64, 68,
+    73, 78, 84, 91, 99, 110, 127,
+];
+
 pub(super) struct Buffer {
     _allocation: PinnedHostSlice<u32>,
     base: NonNull<u32>,
@@ -27,15 +32,16 @@ unsafe impl Send for Buffer {}
 
 impl Buffer {
     pub(super) fn new(device: &Device, format: KvFormat, len: usize) -> Result<Self> {
-        let (data_bytes, scales) = match format {
+        let (data_bytes, scale_bytes) = match format {
             KvFormat::F32 => (len.checked_mul(4), 0),
             KvFormat::F16 => (len.checked_mul(2), 0),
-            KvFormat::Q8 => (Some(len), len / KvFormat::Q8_BLOCK),
-            KvFormat::Q4 => (Some(len / 2), len / KvFormat::Q4_BLOCK),
+            KvFormat::Q8 => (Some(len), len / KvFormat::Q8_BLOCK * 2),
+            KvFormat::Q4 => (Some(len / 2), len / KvFormat::Q4_BLOCK * 2),
+            KvFormat::Q6 => (Some(len / 4 * 3), len / KvFormat::Q6_HEAD_WIDTH * 4),
         };
         let data_bytes = data_bytes.context("host K/V data size overflow")?;
         let words = data_bytes
-            .checked_add(scales * 2)
+            .checked_add(scale_bytes)
             .filter(|&bytes| bytes <= isize::MAX as usize - 4)
             .context("host K/V buffer size overflow")?
             .div_ceil(4);
@@ -59,7 +65,7 @@ impl Buffer {
             base,
             addresses: KvAddresses {
                 data,
-                scales: if scales == 0 {
+                scales: if scale_bytes == 0 {
                     0
                 } else {
                     data + data_bytes as u64
@@ -81,12 +87,7 @@ impl Buffer {
     }
 
     fn total_bytes(&self) -> usize {
-        let scales = match self.format {
-            KvFormat::F32 | KvFormat::F16 => 0,
-            KvFormat::Q8 => self.len / KvFormat::Q8_BLOCK,
-            KvFormat::Q4 => self.len / KvFormat::Q4_BLOCK,
-        };
-        self.data_bytes + scales * 2
+        self.format.row_bytes(self.len)
     }
 
     /// The data array, then the scale array, as stored.
@@ -131,6 +132,13 @@ impl Buffer {
                         self.len / KvFormat::Q4_BLOCK,
                     ),
                 ),
+                KvFormat::Q6 => Rows::Q6(
+                    slice::from_raw_parts(base.cast(), self.data_bytes),
+                    slice::from_raw_parts(
+                        base.cast::<u8>().add(self.data_bytes).cast(),
+                        self.len / KvFormat::Q6_HEAD_WIDTH,
+                    ),
+                ),
             }
         }
     }
@@ -142,6 +150,7 @@ enum Rows<'a> {
     F16(&'a [u16]),
     Q8(&'a [i8], &'a [u16]),
     Q4(&'a [u8], &'a [u16]),
+    Q6(&'a [u8], &'a [f32]),
 }
 
 impl Rows<'_> {
@@ -165,6 +174,27 @@ impl Rows<'_> {
                 let code = (packed >> (i % 2 * 4)) & 15;
                 let scale = half(scales, i / KvFormat::Q4_BLOCK).context("host Q4 K/V scale")?;
                 Ok((f32::from(code) - 8.0) * scale)
+            }
+            Self::Q6(codes, scales) => {
+                let &[lo, mid, hi] = codes
+                    .as_chunks::<3>()
+                    .0
+                    .get(i / 4)
+                    .context("host Q6 K/V codes")?;
+                let packed = u32::from_le_bytes([lo, mid, hi, 0]);
+                let code = packed >> (i % 4 * 6);
+                let &magnitude = Q6_LEVELS
+                    .get((code & 31) as usize)
+                    .context("host Q6 K/V level")?;
+                let level = if code & 32 == 0 {
+                    magnitude
+                } else {
+                    -magnitude
+                };
+                let &gain = scales
+                    .get(i / KvFormat::Q6_HEAD_WIDTH)
+                    .context("host Q6 K/V gain")?;
+                Ok(f32::from(level) * gain)
             }
         }
     }
@@ -191,7 +221,7 @@ impl Rows<'_> {
                     unsafe { x86::q4_row(codes, scales, dst) };
                     return Ok(());
                 }
-                _ => {}
+                Self::F32(_) | Self::F16(_) | Self::Q6(..) => {}
             }
         }
         match self {
@@ -210,7 +240,7 @@ impl Rows<'_> {
                     *out = f16::from_bits(bits).to_f32();
                 }
             }
-            _ => {
+            Self::Q8(..) | Self::Q4(..) | Self::Q6(..) => {
                 for (out, i) in dst.iter_mut().zip(range) {
                     *out = self.value(i)?;
                 }
@@ -696,6 +726,17 @@ mod x86 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn q6_host_decode_reads_all_codes_and_uses_per_head_gains() -> Result<()> {
+        let codes = [0x00, 0xf8, 0xfd].repeat(2 * KvFormat::Q6_HEAD_WIDTH / 4);
+        let rows = Rows::Q6(&codes, &[0.5, 2.0]);
+        let mut decoded = [0.0; 8];
+        let start = KvFormat::Q6_HEAD_WIDTH - 4;
+        rows.read(start..start + decoded.len(), &mut decoded, Simd::detect())?;
+        assert_eq!(decoded, [0.5, -0.5, 63.5, -63.5, 2.0, -2.0, 254.0, -254.0]);
+        Ok(())
+    }
 
     #[test]
     fn host_partials_match_fp64_in_all_formats() -> Result<()> {

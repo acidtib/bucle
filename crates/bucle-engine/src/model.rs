@@ -54,12 +54,19 @@ pub enum KvFormat {
     F16,
     Q8,
     Q4,
+    Q6,
 }
 
 impl KvFormat {
     /// Elements one Q8 scale covers.
     pub const Q8_BLOCK: usize = 32;
     pub const Q4_BLOCK: usize = 32;
+    pub const Q6_HEAD_WIDTH: usize = 128;
+
+    #[cfg(feature = "cuda")]
+    pub(crate) fn rotated(self) -> bool {
+        matches!(self, Self::Q4 | Self::Q6)
+    }
 
     /// Bytes of one stored K or V row of `width` elements. Quantized rows must
     /// contain whole blocks.
@@ -69,6 +76,7 @@ impl KvFormat {
             Self::F16 => width * std::mem::size_of::<half::f16>(),
             Self::Q8 => width + width / Self::Q8_BLOCK * std::mem::size_of::<half::f16>(),
             Self::Q4 => width / 2 + width / Self::Q4_BLOCK * std::mem::size_of::<half::f16>(),
+            Self::Q6 => width / 4 * 3 + width / Self::Q6_HEAD_WIDTH * std::mem::size_of::<f32>(),
         }
     }
 
@@ -77,6 +85,11 @@ impl KvFormat {
             self != Self::Q4 || (width.is_power_of_two() && width.is_multiple_of(Self::Q4_BLOCK)),
             "--kv-format q4_0 needs a power-of-two full-attention head width that is a multiple of {}, got {width}",
             Self::Q4_BLOCK
+        );
+        ensure!(
+            self != Self::Q6 || width == Self::Q6_HEAD_WIDTH,
+            "--kv-format q6_g needs a full-attention head width of {}, got {width}",
+            Self::Q6_HEAD_WIDTH
         );
         Ok(())
     }
@@ -581,12 +594,14 @@ mod tests {
         let f32_bytes = kv_bytes_per_token(slots.iter().copied(), KvFormat::F32)?;
         let f16_bytes = kv_bytes_per_token(slots.iter().copied(), KvFormat::F16)?;
         let q8_bytes = kv_bytes_per_token(slots.iter().copied(), KvFormat::Q8)?;
-        let q4_bytes = kv_bytes_per_token(slots, KvFormat::Q4)?;
+        let q4_bytes = kv_bytes_per_token(slots.iter().copied(), KvFormat::Q4)?;
+        let q6_bytes = kv_bytes_per_token(slots, KvFormat::Q6)?;
         assert_eq!(f32_bytes, (8 * 1024 + 512) * 2 * 4);
         assert_eq!(f16_bytes, f32_bytes / 2);
         // One byte per element plus a two-byte scale per 32: 34/128 of F32.
         assert_eq!(q8_bytes, f32_bytes * 34 / 128);
         assert_eq!(q4_bytes, (8 * 1024 + 512) * 2 / 32 * 18);
+        assert_eq!(q6_bytes, (8 * 1024 + 512) * 2 / 128 * 100);
         Ok(())
     }
 
@@ -602,6 +617,21 @@ mod tests {
         for width in [0, 16, 96] {
             let error = KvFormat::Q4.validate_head_width(width).unwrap_err();
             assert!(error.to_string().contains("--kv-format q4_0"));
+        }
+    }
+
+    #[test]
+    fn q6_rows_and_head_widths() {
+        assert_eq!(KvFormat::Q6.row_bytes(128), 100);
+        assert_eq!(KvFormat::Q6.row_bytes(1024), 800);
+        assert_eq!(
+            8 * 2 * KvFormat::Q6.row_bytes(1024) * 262_144,
+            3200 * 1024 * 1024usize
+        );
+        assert!(KvFormat::Q6.validate_head_width(128).is_ok());
+        for width in [0, 32, 96, 256] {
+            let error = KvFormat::Q6.validate_head_width(width).unwrap_err();
+            assert!(error.to_string().contains("--kv-format q6_g"));
         }
     }
 }
