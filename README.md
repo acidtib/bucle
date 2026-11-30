@@ -139,9 +139,10 @@ puts the working directory in its system prompt, so each project folder is saved
 ## Options
 
 The server plans the context limit from available VRAM and host RAM, up to
-the model's limit. The full 262,144 tokens fit on two GTX 1080s with the default F16 K/V
-(decode at 13.4 tokens/s with the context full), or on one card with `--kv-format q4_0` or
-`q6_g`. Full-attention K/V starts with at most 8,192 tokens on GPU 0.
+the model's limit of 1,048,576 tokens. 262,144 tokens fit in VRAM on two GTX 1080s with the
+default F16 K/V (decode at 13.4 tokens/s with the context full), or on one card with
+`--kv-format q4_0` or `q6_g`. With 64 GB of RAM, two cards plan the full 1,048,576 tokens with
+85 of 128 pages in host RAM. Full-attention K/V starts with at most 8,192 tokens on GPU 0.
 As the conversation grows, GPUs give back expert slots for new pages, with
 placement balanced by GPU memory bandwidth. Once no GPU can fit the next page,
 it goes into pinned host RAM. Host pages take priority over the optional pinned

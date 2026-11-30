@@ -397,6 +397,7 @@ pub fn plan_memory(
     format: KvFormat,
     attention: AttentionFormat,
 ) -> Result<MemoryPlan> {
+    CudaState::check_expert_formats(model)?;
     let bytes_per_token = CudaState::context_bytes_per_token(model, format)?;
     let devices = kv_devices(model, draft, attention, format)?;
     let plan = plan_pool_memory(

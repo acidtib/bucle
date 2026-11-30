@@ -2330,6 +2330,20 @@ fn validate_expert_memory(
 }
 
 impl<'a> CudaState<'a> {
+    /// Fails when an expert tensor uses a format the CUDA kernels cannot read, before
+    /// any memory is planned or allocated.
+    pub fn check_expert_formats(model: &Model) -> Result<()> {
+        for (index, layer) in model.layers.iter().enumerate() {
+            let (gate_up, down) = (layer.gate_up.shape().0, layer.down.shape().0);
+            ensure!(
+                weights::expert_kind(gate_up).is_some() && weights::expert_kind(down).is_some(),
+                "layer {index} expert weights (gate/up {gate_up:?}, down {down:?}) are not \
+                 supported by the CUDA backend"
+            );
+        }
+        Ok(())
+    }
+
     /// Host pages have first claim on RAM not needed for the model and headroom.
     pub fn host_kv_device(model: &Model) -> Result<KvDevice> {
         let memory = host_memory::HostMemory::read()?;
@@ -2431,6 +2445,7 @@ impl<'a> CudaState<'a> {
         format: KvFormat,
         (attention, prefill_activations): (AttentionFormat, PrefillActivations),
     ) -> Result<Self> {
+        Self::check_expert_formats(model)?;
         // `max_past` in the convolution kernels keeps the history ring in registers.
         ensure!(
             model.config.kernel <= 9,

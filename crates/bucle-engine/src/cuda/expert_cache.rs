@@ -25,9 +25,7 @@ use super::{
     host_memory::{GIB, HostMemory, plan_mirror},
     kv_pages::Placement,
     pool::Pool,
-    weights::{
-        KIND_Q8_REPACKED, Matrix, expert_kind, repack_expert_part, repackable, repacked_len,
-    },
+    weights::{KIND_Q8_REPACKED, Matrix, repack_expert_part, repackable, repacked_len},
 };
 
 const MIB: usize = 1024 * 1024;
@@ -1256,13 +1254,6 @@ impl ExpertCache {
             let count = layer.router.rows();
             ensure!(count != 0, "model layer has no experts");
             experts_per_layer.push(count);
-            ensure!(
-                expert_kind(layer.gate_up.shape().0).is_some()
-                    && expert_kind(layer.down.shape().0).is_some(),
-                "unsupported CUDA expert weights: gate/up {:?}, down {:?}",
-                layer.gate_up.shape().0,
-                layer.down.shape().0,
-            );
             if let Some(gguf) = &gguf {
                 for (tensor, name) in [
                     (layer.gate_up, "ffn_gate_up_exps"),
