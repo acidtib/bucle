@@ -3346,6 +3346,22 @@ extern "C" __global__ void expert_situ(
     }
 }
 
+extern "C" __global__ void expert_subtotal(
+    const float *values, const uint *rows, const float *scales, float *out, uint width, uint top
+) {
+    const uint column = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint token = blockIdx.y;
+    if (column >= width) return;
+    float sum = 0.0f;
+    for (uint rank = 0; rank < top; ++rank) {
+        const uint route = token * top + rank;
+        const uint row = rows[route];
+        if (row != 0xffffffffu)
+            sum = __fadd_rn(sum, __fmul_rn(values[size_t(row) * width + column], scales[route]));
+    }
+    out[size_t(token) * width + column] = sum;
+}
+
 extern "C" __global__ void expert_scatter(
     const float *input, const uint *ranks, float *out, uint offset, uint width
 ) {

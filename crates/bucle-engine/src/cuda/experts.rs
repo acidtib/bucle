@@ -45,6 +45,7 @@ pub(super) struct ExpertWork {
 pub(super) struct GpuRows<'a> {
     values: &'a [f32],
     packed: Option<&'a [u32]>,
+    by_token: bool,
 }
 
 impl<'a> GpuRows<'a> {
@@ -52,6 +53,7 @@ impl<'a> GpuRows<'a> {
         Self {
             values,
             packed: None,
+            by_token: false,
         }
     }
 
@@ -59,10 +61,27 @@ impl<'a> GpuRows<'a> {
         Self {
             values,
             packed: Some(rows),
+            by_token: false,
         }
     }
 
+    pub fn by_token(values: &'a [f32]) -> Self {
+        Self {
+            values,
+            packed: None,
+            by_token: true,
+        }
+    }
+
+    fn token_row(self, token: usize, width: usize) -> Option<&'a [f32]> {
+        let start = token.checked_mul(width)?;
+        self.values.get(start..start.checked_add(width)?)
+    }
+
     fn row(self, route: usize, width: usize) -> Option<&'a [f32]> {
+        if self.by_token {
+            return None;
+        }
         let index = match self.packed {
             None => route,
             Some(rows) => *rows.get(route)? as usize,
@@ -377,6 +396,14 @@ impl ExpertWork {
     ) -> Result<()> {
         let width = dest.len();
         dest.fill(0.0);
+        for rows in gpu_outputs.iter().flatten().filter(|rows| rows.by_token) {
+            let subtotal = rows
+                .token_row(token, width)
+                .context("GPU expert subtotal")?;
+            for (dest, value) in dest.iter_mut().zip(subtotal) {
+                *dest += value;
+            }
+        }
         // Route rank controls the FP32 accumulation order across both devices.
         for (rank, (&source, &scale)) in ranks.iter().zip(scales).enumerate() {
             match source {
@@ -385,6 +412,12 @@ impl ExpertWork {
                         *dest += value * scale;
                     }
                 }
+                RouteOutput::Gpu(device)
+                    if gpu_outputs
+                        .get(device)
+                        .copied()
+                        .flatten()
+                        .is_some_and(|rows| rows.by_token) => {}
                 RouteOutput::Gpu(device) => {
                     let values = gpu_outputs
                         .get(device)

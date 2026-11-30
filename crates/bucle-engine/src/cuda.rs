@@ -3953,13 +3953,19 @@ impl<'a> CudaState<'a> {
             } else {
                 Some(buffers.input.as_slice()?)
             };
+            let subtotal_scales =
+                if hit_buffers.merge_on_device || run.chunk.batch as usize <= VERIFY_TOKENS {
+                    None
+                } else {
+                    Some(buffers.weights.as_slice()?)
+                };
             handoff.hits = cache.launch_hits(
                 device,
                 hit_buffers,
                 (&handoff.mlp, host_input),
                 work,
                 config,
-                (top, tiled),
+                (top, tiled, subtotal_scales),
             )?;
             if handoff.hits {
                 handoff.events.hit_end = timing.event(device)?;

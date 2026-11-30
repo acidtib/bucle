@@ -2174,7 +2174,7 @@ impl ExpertCache {
         (input, host_input): (&ExpertInput, Option<&[f32]>),
         work: &ExpertWork,
         config: &Config,
-        (top, tiled): (usize, bool),
+        (top, tiled, subtotal_scales): (usize, bool, Option<&[f32]>),
     ) -> Result<bool> {
         let mut hits = vec![0; self.device_count().max(1)];
         let mut routes = 0;
@@ -2227,6 +2227,7 @@ impl ExpertCache {
                     decode,
                     config,
                     (top, tiled, streaming),
+                    subtotal_scales,
                 )?;
             }
         }
@@ -2241,6 +2242,7 @@ impl ExpertCache {
                 None,
                 config,
                 (top, tiled, streaming),
+                None,
             )?;
         }
         Ok(hits.first().copied().unwrap_or(0) > 0)
@@ -2850,6 +2852,7 @@ fn launch_device_hits(
     mut decode: Option<(&[f32], &mut DecodeHitPacket)>,
     config: &Config,
     (top, tiled, streaming): (usize, bool, bool),
+    subtotal_scales: Option<&[f32]>,
 ) -> Result<()> {
     let ranks = buffers.ranks.as_mut_slice()?;
     let mut packed = 0;
@@ -3086,8 +3089,57 @@ fn launch_device_hits(
         .sum::<usize>()
         * width as usize;
     buffers.packed = decode.is_none();
+    buffers.subtotal = false;
     if buffers.merge_on_device {
         buffers.downloaded = None;
+    } else if let (true, Some(scales)) = (buffers.packed, subtotal_scales) {
+        let routes = rows_by_route / width as usize;
+        let tokens = routes / top as usize;
+        let ranks = buffers
+            .ranks
+            .as_slice()?
+            .get(..packed as usize)
+            .context("GPU expert ranks")?;
+        let rows = buffers
+            .sources
+            .as_mut_slice()?
+            .get_mut(..routes)
+            .context("GPU expert subtotal rows")?;
+        rows.fill(u32::MAX);
+        for (row, &rank) in ranks.iter().enumerate() {
+            *rows.get_mut(rank as usize).context("GPU expert rank")? = row as u32;
+        }
+        let scales = scales.get(..routes).context("GPU expert subtotal scales")?;
+        device
+            .stream
+            .memcpy_htod(&*rows, &mut buffers.device_sources)?;
+        device
+            .stream
+            .memcpy_htod(scales, &mut buffers.device_scales)?;
+        launch!(
+            device,
+            expert_subtotal,
+            grid(width.div_ceil(THREADS), tokens as u32, 0),
+            &values,
+            &buffers.device_sources,
+            &buffers.device_scales,
+            &mut buffers.device_output,
+            &width,
+            &top
+        );
+        let rows = tokens * width as usize;
+        let source = buffers
+            .device_output
+            .try_slice(..rows)
+            .context("GPU expert subtotal size")?;
+        let destination = buffers
+            .output
+            .as_mut_slice()?
+            .get_mut(..rows)
+            .context("GPU expert subtotal size")?;
+        device.stream.memcpy_dtoh(&source, destination)?;
+        buffers.downloaded = Some(device.stream.record_event(None)?);
+        buffers.subtotal = true;
     } else if buffers.packed {
         // Only this device's rows, in packed order: on two cards each device holds a
         // share of the routes, and the full layout cost GPU 1 a 144 MiB download per
@@ -3167,6 +3219,7 @@ pub(super) struct HitBuffers {
     pub merge_on_device: bool,
     /// `output` holds only this device's rows, at `packed_rows[route]`.
     packed: bool,
+    subtotal: bool,
     packed_rows: Vec<u32>,
     sources: PinnedHostSlice<u32>,
     device_sources: CudaSlice<u32>,
@@ -3189,6 +3242,7 @@ impl HitBuffers {
             downloaded: None,
             merge_on_device: false,
             packed: false,
+            subtotal: false,
             packed_rows: Vec::new(),
             sources: device.pinned(routes)?,
             device_sources: device.buffer(routes)?,
@@ -3265,7 +3319,9 @@ impl HitBuffers {
             downloaded.synchronize()?;
         }
         let values = self.output.as_slice()?;
-        Ok(if self.packed {
+        Ok(if self.subtotal {
+            GpuRows::by_token(values)
+        } else if self.packed {
             GpuRows::packed(values, &self.packed_rows)
         } else {
             GpuRows::by_route(values)
@@ -4199,7 +4255,7 @@ mod tests {
             (&input, Some(&inputs)),
             &work,
             &config,
-            (top, false),
+            (top, false, None),
         )?;
         assert!(mixed);
         assert_eq!(cache.stats.hits, batch);
