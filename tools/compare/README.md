@@ -254,6 +254,19 @@ compare-output/pyenv/bin/python tools/compare/check_serve_bench.py target/releas
   "$BUCLE_TEST_MODEL" compare-output/bench/exchanges.jsonl compare-output/serve-bench
 ```
 
+Speculation must not change greedy output. With the expert cache off, compare plain and
+speculative decode tokens with `cmp` (#72): decode and verification rows (up to 8) use the same
+fixed 32-row key blocks at absolute positions, so they agree bit for bit, also past the 1,024-token
+sliding window. Prompt chunks use the tiled kernels and a different order, which nothing compares.
+
+```sh
+T=$(tr -s ' \n' ',' < tools/compare/prompts/prose.txt | sed 's/,$//')
+for s in 0 4; do target/release/bucle bench "$BUCLE_TEST_MODEL" --device cuda --expert-cache-mib 0 \
+  --steps 96 --tokens $T --speculate $s --draft compare-output/dspark-Inkling-2-Mini-Q8_0.gguf \
+  --dump-decode-tokens compare-output/spec-$s.txt; done
+cmp compare-output/spec-0.txt compare-output/spec-4.txt
+```
+
 For saved prefixes (#71), the engine tests save a prefix, load it into a fresh state and
 require identical logit bits for F16, Q8_0 and Q4_0 K/V, host pages, and two GPUs to one (set
 `BUCLE_TEST_DRAFTER` to include DSpark's state). Then time to first token on the same recorded
