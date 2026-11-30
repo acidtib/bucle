@@ -54,9 +54,16 @@ const REFILL_UPLOADS_PER_TOKEN: usize = 16;
 /// in CPU work (docs/milestone-6-report.md).
 const STAGED_SLOTS: usize = 32;
 const STAGE_MIN_ROUTES: usize = 24;
-/// Prefetch after the chunk has staged at least half its layer experts, averaged
-/// over the visits already planned. Do not speculate on short tail chunks.
-const PREFILL_STAGE_FRACTION: usize = 2;
+/// Prefetch the next visit's experts once the chunk has staged at least a quarter of
+/// its layer's experts, averaged over the visits already planned (#65). On opencode's
+/// 8,451-token prompt, two cards stage 36% per visit, so the old half never opened and
+/// GPU 1's uploads waited for each visit's routes: 408.7 -> 439.3 tokens/s at a quarter.
+/// One card stages 79% and already prefetched.
+const PREFILL_STAGE_FRACTION: usize = 4;
+/// Do not speculate on short chunks. The prompt's 259-token tail chunk passed the old
+/// floor of one 256-token chunk; prefetching it cost one card 6% (311 -> 292 tokens/s),
+/// its uploads queued with the current visit's on the only link.
+const PREFILL_PREFETCH_MIN_TOKENS: usize = PREFILL_CHUNK_MAX / 2;
 /// GTX 1080 PCIe 3.0 x8, about 6 GB/s per card in issue #58.
 const PREFILL_LINK_BYTES_PER_NS: usize = 6;
 /// About 5 us per route: #58's single-card profile spent 7.9 s in
@@ -110,7 +117,7 @@ impl PrefillProgress {
     pub(super) fn observe(&mut self, tokens: usize, staged: usize, experts: usize) -> bool {
         self.staged += staged;
         self.experts += experts;
-        tokens > PREFILL_CHUNK
+        tokens >= PREFILL_PREFETCH_MIN_TOKENS
             && self.experts != 0
             && self.staged >= self.experts.div_ceil(PREFILL_STAGE_FRACTION)
     }
@@ -3359,11 +3366,12 @@ mod tests {
     #[test]
     fn prefetch_uses_staged_fraction_over_the_chunks_planned_visits() {
         let mut progress = PrefillProgress::default();
-        assert!(!progress.observe(2048, 63, 128));
-        assert!(progress.observe(2048, 65, 128));
-        assert!(!progress.observe(2048, 32, 128));
-        assert!(progress.observe(2048, 96, 128));
-        assert!(!PrefillProgress::default().observe(PREFILL_CHUNK, 128, 128));
+        assert!(!progress.observe(2048, 31, 128));
+        assert!(progress.observe(2048, 33, 128));
+        assert!(!progress.observe(2048, 0, 128));
+        assert!(progress.observe(2048, 64, 128));
+        assert!(!PrefillProgress::default().observe(PREFILL_PREFETCH_MIN_TOKENS - 1, 128, 128));
+        assert!(PrefillProgress::default().observe(PREFILL_PREFETCH_MIN_TOKENS, 128, 128));
         assert!(!PrefillProgress::default().observe(2048, 0, 0));
     }
 
