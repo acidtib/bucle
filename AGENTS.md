@@ -36,6 +36,9 @@ Read before working:
 
 ## Comments
 
+Agents read a comment instead of the code it describes, and a comment that no longer matches the
+code misleads them. Read the code.
+
 - Do not write comments in code: no block comments and no line comments.
 - Do not replace an existing comment with a shorter one.
 
