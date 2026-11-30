@@ -25,6 +25,7 @@ pub(crate) enum Kind {
     /// GGML IQ4_NL (type 20): an FP16 scale and 16 packed bytes per 32 values.
     /// Byte `j` holds value `j` in its low nibble and `j + 16` in its high nibble.
     Iq4Nl,
+    Iq4Xs,
     /// Native NVFP4, converted by `native.rs`: each row starts with the expert's FP32
     /// factor `amax / outer_scale_denominator`, then 9-byte blocks of one E4M3 scale and
     /// 16 E2M1 values packed two per byte, low nibble first.
@@ -106,6 +107,7 @@ impl Kind {
             17 => Ok(Self::Iq2Xs),
             18 => Ok(Self::Iq3Xxs),
             20 => Ok(Self::Iq4Nl),
+            23 => Ok(Self::Iq4Xs),
             21 => Ok(Self::Iq3S),
             22 => Ok(Self::Iq2S),
             30 => Ok(Self::BF16),
@@ -129,6 +131,7 @@ impl Kind {
             Self::Iq3Xxs => super_blocks::IQ3_XXS.layout(),
             Self::Iq3S => super_blocks::IQ3_S.layout(),
             Self::Iq2S => super_blocks::IQ2_S.layout(),
+            Self::Iq4Xs => super_blocks::IQ4_XS.layout(),
             Self::Iq4Nl => (32, 18, 0),
             Self::Nv4 => (16, 9, 4),
             Self::Mx8 => (32, 33, 0),
@@ -282,7 +285,8 @@ impl Tensor {
             | Kind::Iq2Xs
             | Kind::Iq3Xxs
             | Kind::Iq3S
-            | Kind::Iq2S => values.extend(super_blocks::weights(self.kind, bytes)),
+            | Kind::Iq2S
+            | Kind::Iq4Xs => values.extend(super_blocks::weights(self.kind, bytes)),
             Kind::Iq4Nl => values.extend(bytes.as_chunks::<18>().0.iter().flat_map(iq4nl_weights)),
             Kind::Nv4 | Kind::Mx8 => values.extend(native_weights(self.kind, bytes)),
             Kind::GgmlNv4 => values.extend(ggml_nv4_weights(bytes, self.factor(map, row)?)),
@@ -412,7 +416,7 @@ impl Tensor {
                             .sum::<f32>()
                 })
                 .sum(),
-            Kind::Q3K | Kind::Q4K | Kind::Q5K | Kind::Q6K | Kind::Iq3S => {
+            Kind::Q3K | Kind::Q4K | Kind::Q5K | Kind::Q6K | Kind::Iq3S | Kind::Iq4Xs => {
                 super_blocks::weights(self.kind, row)
                     .zip(input)
                     .map(|(weight, x)| weight * x)
@@ -1028,6 +1032,7 @@ mod tests {
     ggml_dequant_test!(ggml_dequant_q5_k, 13, "q5_k");
     ggml_dequant_test!(ggml_dequant_q6_k, 14, "q6_k");
     ggml_dequant_test!(ggml_dequant_iq2_xxs, 16, "iq2_xxs");
+    ggml_dequant_test!(ggml_dequant_iq4_xs, 23, "iq4_xs");
     ggml_dequant_test!(ggml_dequant_iq2_xs, 17, "iq2_xs");
     ggml_dequant_test!(ggml_dequant_iq3_xxs, 18, "iq3_xxs");
     ggml_dequant_test!(ggml_dequant_iq3_s, 21, "iq3_s");

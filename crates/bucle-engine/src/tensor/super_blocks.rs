@@ -32,6 +32,7 @@ pub(super) const IQ2_XS: Format = Format::new(74, iq2_xs);
 pub(super) const IQ3_XXS: Format = Format::new(98, iq3_xxs);
 pub(super) const IQ3_S: Format = Format::new(110, iq3_s);
 pub(super) const IQ2_S: Format = Format::new(82, iq2_s);
+pub(super) const IQ4_XS: Format = Format::new(136, iq4_xs);
 
 pub(super) fn weights(kind: Kind, row: &[u8]) -> impl Iterator<Item = f32> + '_ {
     let format = match kind {
@@ -44,6 +45,7 @@ pub(super) fn weights(kind: Kind, row: &[u8]) -> impl Iterator<Item = f32> + '_ 
         Kind::Iq3Xxs => Some(IQ3_XXS),
         Kind::Iq3S => Some(IQ3_S),
         Kind::Iq2S => Some(IQ2_S),
+        Kind::Iq4Xs => Some(IQ4_XS),
         _ => None,
     };
     // The row width and byte count have already been validated with the same layout.
@@ -247,6 +249,31 @@ fn write_iq_groups(values: &mut [f32; VALUES]) -> impl FnMut(u64, u8, f32) + '_ 
             signed_grid(out, grid, signs, scale);
         }
     }
+}
+
+fn iq4_xs(block: &[u8]) -> Option<[f32; VALUES]> {
+    let (d, block) = block.split_first_chunk::<2>()?;
+    let (scales_high, block) = block.split_first_chunk::<2>()?;
+    let (scales_low, quants) = block.split_first_chunk::<4>()?;
+    let d = half_scale(d);
+    let scales_high = u16::from_le_bytes(*scales_high);
+    let mut values = [0.0; VALUES];
+    for (group, out) in values.as_chunks_mut::<32>().0.iter_mut().enumerate() {
+        let low = (at(scales_low, group / 2) >> (4 * (group % 2))) & 15;
+        let high = ((scales_high >> (2 * group)) & 3) as u8;
+        let scale = d * f32::from(i16::from(low | high << 4) - 32);
+        for lane in 0..16 {
+            let packed = at(quants, group * 16 + lane);
+            let value = |nibble: u8| f32::from(at(&super::IQ4_NL_VALUES, usize::from(nibble)));
+            if let Some(out) = out.get_mut(lane) {
+                *out = scale * value(packed & 15);
+            }
+            if let Some(out) = out.get_mut(lane + 16) {
+                *out = scale * value(packed >> 4);
+            }
+        }
+    }
+    Some(values)
 }
 
 fn iq2_xxs(block: &[u8]) -> Option<[f32; VALUES]> {

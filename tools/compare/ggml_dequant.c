@@ -113,6 +113,7 @@ int main(int argc, char **argv) {
         {GGML_TYPE_IQ3_XXS, "iq3_xxs",  0, 1},
         {GGML_TYPE_IQ3_S,   "iq3_s",    0, 1},
         {GGML_TYPE_IQ2_S,   "iq2_s",    0, 1},
+        {GGML_TYPE_IQ4_XS,  "iq4_xs",   0, 1},
     };
     for (size_t i = 0; i < sizeof(fixtures) / sizeof(fixtures[0]); i++) {
         if (generate(argv[1], fixtures[i]) != 0) {

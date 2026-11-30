@@ -685,7 +685,25 @@ impl Device {
                 anyhow::bail!("native expert formats are not dense CUDA matrices")
             }
             Kind::Iq4Nl => anyhow::bail!("IQ4_NL is not supported for dense CUDA matrices"),
-            other => anyhow::bail!("{other:?} is not supported for dense CUDA matrices yet"),
+            Kind::Q3K
+            | Kind::Iq2Xxs
+            | Kind::Iq2Xs
+            | Kind::Iq2S
+            | Kind::Iq3Xxs
+            | Kind::Iq3S
+            | Kind::Iq4Xs => {
+                let values = tensor.values(map)?;
+                let bytes: Vec<u8> = values
+                    .iter()
+                    .flat_map(|value| value.to_le_bytes())
+                    .collect();
+                return Ok(Matrix {
+                    data: self.stream.clone_htod(&bytes)?,
+                    kind: 0,
+                    width: u32::try_from(width).context("CUDA matrix is too wide")?,
+                    rows: u32::try_from(rows).context("CUDA matrix has too many rows")?,
+                });
+            }
         };
         let raw = map.get(tensor.range()).context("invalid tensor range")?;
         let data = if matches!(kind, KIND_Q4_K | KIND_Q5_K | KIND_Q6_K) {
