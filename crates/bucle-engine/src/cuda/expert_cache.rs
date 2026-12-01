@@ -1666,6 +1666,16 @@ impl ExpertCache {
     /// cache for its share of two visits' worth of staging slots.
     /// `return_prefill` drops the extra staging slots and queues the lent slots for refill.
     /// Count-based, so the same call lends the same slots.
+    pub(super) fn lendable_bytes(&self, device: usize) -> usize {
+        self.slots
+            .iter()
+            .take(self.policy.resident.len())
+            .flatten()
+            .filter(|slot| slot.device == device)
+            .map(|slot| slot.gate_up.data.len() + slot.down.data.len())
+            .sum()
+    }
+
     pub(super) fn lend_for_prefill(
         &mut self,
         pool: &Pool,

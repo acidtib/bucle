@@ -3144,7 +3144,7 @@ impl<'a> CudaState<'a> {
         let Some(cache) = self.stage.expert_cache.as_mut() else {
             return Ok(None);
         };
-        let tokens = len
+        let mut tokens = len
             .next_power_of_two()
             .clamp(PREFILL_CHUNK, PREFILL_CHUNK_MAX);
         let top = model
@@ -3163,6 +3163,15 @@ impl<'a> CudaState<'a> {
             * size_of::<f32>()
             * pages;
         let per_token = PREFILL_LEND_BYTES_PER_ROUTE_WIDTH * top * config.width + 2 * partials;
+        let lendable = cache.lendable_bytes(0);
+        while tokens > PREFILL_CHUNK
+            && (tokens - PREFILL_CHUNK).saturating_mul(per_token) > lendable
+        {
+            tokens /= 2;
+        }
+        if tokens == PREFILL_CHUNK {
+            return Ok(None);
+        }
         let bytes = (tokens - PREFILL_CHUNK)
             .checked_mul(per_token)
             .context("prefill loan overflow")?;
