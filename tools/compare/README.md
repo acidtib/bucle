@@ -27,9 +27,11 @@ Run these from the workspace root after
   quants), where KL cannot say whether answers got better or worse. Each config starts its own
   `bucle serve` with those flags. The code set (`tasks/code_tasks.py`, 41 problems written for
   Bucle, no download) asks for one function or class at temperature 0 and runs hidden tests on
-  the reply. The agent set (`tasks/agent_tasks.py`, 6 tasks) puts a small repository in a temp
-  directory, runs `opencode run` against the server, and checks the end state, failing a task
-  whose protected files changed. Replies and transcripts land in `OUT/NAME.jsonl`. Greedy
+  the reply. The agent set (`tasks/agent_tasks.py`, 16 tasks) writes each small repository into a
+  fixed directory named `bucle-task-<id>` under the system temp directory, recreated before every
+  run so the path in the agent prompt stays the same, runs `opencode run` against the server, and
+  checks the end state, failing a task whose protected files changed. Replies and transcripts land
+  in `OUT/NAME.jsonl`. Greedy
   replies from `serve` vary between runs ([#108](https://github.com/acidtib/bucle/issues/108)),
   so run the baseline twice and read differences smaller than its run-to-run spread as noise.
 

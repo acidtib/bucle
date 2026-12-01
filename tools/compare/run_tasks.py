@@ -8,6 +8,7 @@ import json
 from pathlib import Path
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -105,44 +106,45 @@ def digest(path):
 
 
 def run_agent_task(args, base, task):
-    with tempfile.TemporaryDirectory(prefix="bucle-task-") as work:
-        repo = Path(work)
-        for name, text in task["files"].items():
-            (repo / name).write_text(text)
-        provider = {
-            "npm": "@ai-sdk/openai-compatible",
-            "name": "Bucle",
-            "options": {"baseURL": f"{base}/v1", "apiKey": "local"},
-            "models": {MODEL_ID: {"name": "Inkling 2 Mini", "limit": {"context": 131072, "output": 32768}}},
-        }
-        config = {"provider": {"bucle": provider}, "model": f"bucle/{MODEL_ID}"}
-        (repo / "opencode.json").write_text(json.dumps(config))
-        for command in (["git", "init", "-q"], ["git", "add", "-A"],
-                        ["git", "-c", "user.name=task", "-c", "user.email=task@localhost",
-                         "commit", "-qm", "start"]):
-            subprocess.run(command, cwd=repo, check=True)
-        protected = {name: digest(repo / name) for name in task.get("protected", [])}
-        command = [args.opencode, "run", "--standalone", "--auto", "--archived",
-                   "-m", f"bucle/{MODEL_ID}", task["prompt"]]
-        try:
-            agent = subprocess.run(command, cwd=repo, capture_output=True, text=True,
-                                   timeout=args.agent_seconds)
-            transcript, finish = agent.stdout + agent.stderr, f"exit {agent.returncode}"
-        except subprocess.TimeoutExpired as expired:
-            transcript, finish = str(expired.stdout or "") + str(expired.stderr or ""), "timeout"
-        changed = [name for name, value in protected.items() if digest(repo / name) != value]
-        if changed:
-            return dict(passed=False, error=f"changed protected {changed}", finish=finish,
-                        tokens=None, reply=transcript)
-        (repo / "check_task.py").write_text(task["check"])
-        try:
-            result = subprocess.run([sys.executable, "check_task.py"], cwd=repo,
-                                    capture_output=True, text=True, timeout=args.test_seconds)
-            lines = result.stderr.strip().splitlines()
-            passed, error = result.returncode == 0, lines[-1] if lines and result.returncode else ""
-        except subprocess.TimeoutExpired:
-            passed, error = False, "timeout"
-        return dict(passed=passed, error=error, finish=finish, tokens=None, reply=transcript)
+    repo = Path(tempfile.gettempdir()) / f"bucle-task-{task['id']}"
+    shutil.rmtree(repo, ignore_errors=True)
+    repo.mkdir(parents=True)
+    for name, text in task["files"].items():
+        (repo / name).write_text(text)
+    provider = {
+        "npm": "@ai-sdk/openai-compatible",
+        "name": "Bucle",
+        "options": {"baseURL": f"{base}/v1", "apiKey": "local"},
+        "models": {MODEL_ID: {"name": "Inkling 2 Mini", "limit": {"context": 131072, "output": 32768}}},
+    }
+    config = {"provider": {"bucle": provider}, "model": f"bucle/{MODEL_ID}"}
+    (repo / "opencode.json").write_text(json.dumps(config))
+    for command in (["git", "init", "-q"], ["git", "add", "-A"],
+                    ["git", "-c", "user.name=task", "-c", "user.email=task@localhost",
+                     "commit", "-qm", "start"]):
+        subprocess.run(command, cwd=repo, check=True)
+    protected = {name: digest(repo / name) for name in task.get("protected", [])}
+    command = [args.opencode, "run", "--standalone", "--auto", "--archived",
+               "-m", f"bucle/{MODEL_ID}", task["prompt"]]
+    try:
+        agent = subprocess.run(command, cwd=repo, capture_output=True, text=True,
+                               timeout=args.agent_seconds)
+        transcript, finish = agent.stdout + agent.stderr, f"exit {agent.returncode}"
+    except subprocess.TimeoutExpired as expired:
+        transcript, finish = str(expired.stdout or "") + str(expired.stderr or ""), "timeout"
+    changed = [name for name, value in protected.items() if digest(repo / name) != value]
+    if changed:
+        return dict(passed=False, error=f"changed protected {changed}", finish=finish,
+                    tokens=None, reply=transcript)
+    (repo / "check_task.py").write_text(task["check"])
+    try:
+        result = subprocess.run([sys.executable, "check_task.py"], cwd=repo,
+                                capture_output=True, text=True, timeout=args.test_seconds)
+        lines = result.stderr.strip().splitlines()
+        passed, error = result.returncode == 0, lines[-1] if lines and result.returncode else ""
+    except subprocess.TimeoutExpired:
+        passed, error = False, "timeout"
+    return dict(passed=passed, error=error, finish=finish, tokens=None, reply=transcript)
 
 
 def run_config(args, name, flags, tasks, out):
