@@ -114,9 +114,12 @@ compare-output/ggml_dequant crates/bucle-engine/tests/fixtures/ggml-dequant
 cargo test -p bucle-engine ggml_dequant
 ```
 
-Each fixture stores four deterministic packed blocks, followed by their 1,024
-little-endian FP32 outputs. The FP16 scales include finite normals, subnormals
-and signed zero. The Rust tests use the checked-in fixtures without linking ggml.
+Each fixture stores 1,024 deterministic values as packed blocks: four 256-value
+blocks for the K-quant and IQ formats, 16 Q2_0 blocks and 32 MXFP4 blocks,
+followed by their 1,024 little-endian FP32 outputs. The FP16 scales include
+finite normals, subnormals and signed zero; the MXFP4 E8M0 scales include the
+minimum exponent. The Rust tests use the checked-in fixtures without linking
+ggml.
 
 ## Forced routing
 

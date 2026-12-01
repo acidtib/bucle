@@ -6,6 +6,7 @@ use half::f16;
 use super::{Kind, iq_grids::*};
 
 const VALUES: usize = 256;
+const IQ1S_DELTA: f32 = 0.125;
 type Decode = fn(&[u8]) -> Option<[f32; VALUES]>;
 
 pub(super) struct Format {
@@ -33,6 +34,7 @@ pub(super) const IQ3_XXS: Format = Format::new(98, iq3_xxs);
 pub(super) const IQ3_S: Format = Format::new(110, iq3_s);
 pub(super) const IQ2_S: Format = Format::new(82, iq2_s);
 pub(super) const IQ4_XS: Format = Format::new(136, iq4_xs);
+pub(super) const IQ1_S: Format = Format::new(50, iq1_s);
 
 pub(super) fn weights(kind: Kind, row: &[u8]) -> impl Iterator<Item = f32> + '_ {
     let format = match kind {
@@ -45,6 +47,7 @@ pub(super) fn weights(kind: Kind, row: &[u8]) -> impl Iterator<Item = f32> + '_ 
         Kind::Iq3Xxs => Some(IQ3_XXS),
         Kind::Iq3S => Some(IQ3_S),
         Kind::Iq2S => Some(IQ2_S),
+        Kind::Iq1S => Some(IQ1_S),
         Kind::Iq4Xs => Some(IQ4_XS),
         _ => None,
     };
@@ -281,6 +284,37 @@ fn iq4_xs(block: &[u8]) -> Option<[f32; VALUES]> {
             }
             if let Some(out) = out.get_mut(lane + 16) {
                 *out = scale * value(packed >> 4);
+            }
+        }
+    }
+    Some(values)
+}
+
+fn iq1_s(block: &[u8]) -> Option<[f32; VALUES]> {
+    let (d, block) = block.split_first_chunk::<2>()?;
+    let (quants, high) = block.split_at_checked(32)?;
+    let d = half_scale(d);
+    let mut values = [0.0; VALUES];
+    for (group, (word, out)) in high
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .zip(values.as_chunks_mut::<32>().0.iter_mut())
+        .enumerate()
+    {
+        let qh = u16::from_le_bytes(*word);
+        let scale = d * f32::from(2 * ((qh >> 12) & 7) + 1);
+        let delta = if qh & 0x8000 != 0 {
+            -IQ1S_DELTA
+        } else {
+            IQ1S_DELTA
+        };
+        for (sub, out) in out.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+            let code = usize::from(at(quants, 4 * group + sub))
+                | (usize::from((qh >> (3 * sub)) & 7) << 8);
+            let grid = at(&IQ1S_GRID, code);
+            for (value, byte) in out.iter_mut().zip(grid.to_le_bytes()) {
+                *value = scale * (f32::from(byte as i8) + delta);
             }
         }
     }

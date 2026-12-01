@@ -687,6 +687,9 @@ impl Device {
                 anyhow::bail!("native expert formats are not dense CUDA matrices")
             }
             Kind::Iq4Nl => anyhow::bail!("IQ4_NL is not supported for dense CUDA matrices"),
+            Kind::Iq1S => anyhow::bail!("IQ1_S is not supported on CUDA"),
+            Kind::Mxfp4 => anyhow::bail!("MXFP4 is not supported on CUDA"),
+            Kind::Q2 => anyhow::bail!("Q2_0 is not supported on CUDA"),
             Kind::Q3K
             | Kind::Iq2Xxs
             | Kind::Iq2Xs

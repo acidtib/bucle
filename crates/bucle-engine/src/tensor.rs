@@ -22,6 +22,7 @@ pub(crate) enum Kind {
     Iq3Xxs,
     Iq3S,
     Iq2S,
+    Iq1S,
     /// GGML IQ4_NL (type 20): an FP16 scale and 16 packed bytes per 32 values.
     /// Byte `j` holds value `j` in its low nibble and `j + 16` in its high nibble.
     Iq4Nl,
@@ -40,6 +41,8 @@ pub(crate) enum Kind {
     /// GGML decodes a scale as `E4M3 / 2` and a value as `2 * E2M1`, so each weight
     /// equals the checkpoint's `E2M1 * E4M3 * factor`, as for `Nv4`.
     GgmlNv4,
+    Mxfp4,
+    Q2,
 }
 
 const E2M1: [f32; 16] = [
@@ -50,6 +53,8 @@ const E2M1: [f32; 16] = [
 pub(crate) const IQ4_NL_VALUES: [i8; 16] = [
     -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
 ];
+
+const MXFP4_VALUES: [i8; 16] = [0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12];
 
 /// E4M3FN as in the checkpoint: no infinities, 0x7F and 0xFF are NaN. Built from exact
 /// bit patterns so every value matches the reference decode.
@@ -93,6 +98,14 @@ pub(crate) fn e8m0(byte: u8) -> f32 {
     }
 }
 
+fn e8m0_half(byte: u8) -> f32 {
+    if byte < 2 {
+        f32::from_bits((1 << 21) << byte)
+    } else {
+        f32::from_bits((u32::from(byte) - 1) << 23)
+    }
+}
+
 impl Kind {
     pub(crate) fn cuda_expert(self) -> bool {
         matches!(
@@ -122,12 +135,15 @@ impl Kind {
             16 => Ok(Self::Iq2Xxs),
             17 => Ok(Self::Iq2Xs),
             18 => Ok(Self::Iq3Xxs),
+            19 => Ok(Self::Iq1S),
             20 => Ok(Self::Iq4Nl),
             23 => Ok(Self::Iq4Xs),
             21 => Ok(Self::Iq3S),
             22 => Ok(Self::Iq2S),
             30 => Ok(Self::BF16),
+            39 => Ok(Self::Mxfp4),
             40 => Ok(Self::GgmlNv4),
+            42 => Ok(Self::Q2),
             _ => bail!("unsupported GGML tensor type {kind}"),
         }
     }
@@ -147,11 +163,14 @@ impl Kind {
             Self::Iq3Xxs => super_blocks::IQ3_XXS.layout(),
             Self::Iq3S => super_blocks::IQ3_S.layout(),
             Self::Iq2S => super_blocks::IQ2_S.layout(),
+            Self::Iq1S => super_blocks::IQ1_S.layout(),
             Self::Iq4Xs => super_blocks::IQ4_XS.layout(),
             Self::Iq4Nl => (32, 18, 0),
             Self::Nv4 => (16, 9, 4),
             Self::Mx8 => (32, 33, 0),
             Self::GgmlNv4 => (64, 36, 0),
+            Self::Mxfp4 => (32, 17, 0),
+            Self::Q2 => (64, 18, 0),
         }
     }
 }
@@ -306,10 +325,13 @@ impl Tensor {
             | Kind::Iq3Xxs
             | Kind::Iq3S
             | Kind::Iq2S
+            | Kind::Iq1S
             | Kind::Iq4Xs => values.extend(super_blocks::weights(self.kind, bytes)),
             Kind::Iq4Nl => values.extend(bytes.as_chunks::<18>().0.iter().flat_map(iq4nl_weights)),
             Kind::Nv4 | Kind::Mx8 => values.extend(native_weights(self.kind, bytes)),
             Kind::GgmlNv4 => values.extend(ggml_nv4_weights(bytes, self.factor(map, row)?)),
+            Kind::Mxfp4 => values.extend(mxfp4_weights(bytes)),
+            Kind::Q2 => values.extend(q2_weights(bytes)),
         }
         // Other formats scale the decoded weights; without a `.scale` tensor this is 1.
         if !matches!(self.kind, Kind::GgmlNv4) && self.factors.is_some() {
@@ -437,12 +459,24 @@ impl Tensor {
                             .sum::<f32>()
                 })
                 .sum(),
-            Kind::Q3K | Kind::Q4K | Kind::Q5K | Kind::Q6K | Kind::Iq3S | Kind::Iq4Xs => {
-                super_blocks::weights(self.kind, row)
-                    .zip(input)
-                    .map(|(weight, x)| weight * x)
-                    .sum()
-            }
+            Kind::Q3K
+            | Kind::Q4K
+            | Kind::Q5K
+            | Kind::Q6K
+            | Kind::Iq3S
+            | Kind::Iq1S
+            | Kind::Iq4Xs => super_blocks::weights(self.kind, row)
+                .zip(input)
+                .map(|(weight, x)| weight * x)
+                .sum(),
+            Kind::Mxfp4 => mxfp4_weights(row)
+                .zip(input)
+                .map(|(weight, x)| weight * x)
+                .sum(),
+            Kind::Q2 => q2_weights(row)
+                .zip(input)
+                .map(|(weight, x)| weight * x)
+                .sum(),
             Kind::Iq2Xxs | Kind::Iq2Xs | Kind::Iq2S | Kind::Iq3Xxs => {
                 let mut lanes = [0.0; 8];
                 for (index, (weight, x)) in
@@ -492,6 +526,37 @@ fn iq4nl_weights(block: &[u8; 18]) -> impl Iterator<Item = f32> + '_ {
         .iter()
         .map(move |byte| lookup(byte & 15))
         .chain(packed.iter().map(move |byte| lookup(byte >> 4)))
+}
+
+fn mxfp4_weights(row: &[u8]) -> impl Iterator<Item = f32> + '_ {
+    row.as_chunks::<17>()
+        .0
+        .iter()
+        .filter_map(|block| block.split_first_chunk::<1>())
+        .flat_map(|(scale, packed)| {
+            let scale = e8m0_half(scale.first().copied().unwrap_or(0));
+            let magnitude = move |code: u8| {
+                f32::from(MXFP4_VALUES.get(usize::from(code)).copied().unwrap_or(0)) * scale
+            };
+            let low = packed.iter().map(move |&byte| magnitude(byte & 15));
+            let high = packed.iter().map(move |&byte| magnitude(byte >> 4));
+            low.chain(high)
+        })
+}
+
+fn q2_weights(row: &[u8]) -> impl Iterator<Item = f32> + '_ {
+    row.as_chunks::<18>()
+        .0
+        .iter()
+        .filter_map(|block| block.split_first_chunk::<2>())
+        .flat_map(|(scale, packed)| {
+            let scale = f16::from_le_bytes(*scale).to_f32();
+            (0..64).map(move |index| {
+                let byte = packed.get(index / 4).copied().unwrap_or(0);
+                let code = (byte >> (2 * (index % 4))) & 3;
+                f32::from(i16::from(code) - 1) * scale
+            })
+        })
 }
 
 /// Decode one `GgmlNv4` row in order, each weight as `(E2M1 * E4M3 scale) * factor`
@@ -1108,6 +1173,9 @@ mod tests {
     ggml_dequant_test!(ggml_dequant_iq3_xxs, 18, "iq3_xxs");
     ggml_dequant_test!(ggml_dequant_iq3_s, 21, "iq3_s");
     ggml_dequant_test!(ggml_dequant_iq2_s, 22, "iq2_s");
+    ggml_dequant_test!(ggml_dequant_iq1_s, 19, "iq1_s");
+    ggml_dequant_test!(ggml_dequant_mxfp4, 39, "mxfp4");
+    ggml_dequant_test!(ggml_dequant_q2_0, 42, "q2_0");
 
     #[test]
     fn q8_has_signed_values_and_per_block_scale() {
