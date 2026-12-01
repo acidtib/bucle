@@ -18,12 +18,8 @@ impl Format {
         Self { bytes, decode }
     }
 
-    pub(super) const fn layout(&self) -> (usize, usize, usize) {
+    pub(super) const fn layout(self) -> (usize, usize, usize) {
         (VALUES, self.bytes, 0)
-    }
-
-    pub(super) fn decode(&self, block: &[u8]) -> Option<[f32; VALUES]> {
-        (self.decode)(block)
     }
 }
 
@@ -55,10 +51,7 @@ pub(super) fn weights(kind: Kind, row: &[u8]) -> impl Iterator<Item = f32> + '_ 
     // The row width and byte count have already been validated with the same layout.
     format
         .into_iter()
-        .flat_map(move |format| {
-            row.chunks_exact(format.bytes)
-                .filter_map(move |block| format.decode(block))
-        })
+        .flat_map(move |format| row.chunks_exact(format.bytes).filter_map(format.decode))
         .flatten()
 }
 
@@ -95,15 +88,12 @@ fn q3_k(block: &[u8]) -> Option<[f32; VALUES]> {
     }))
 }
 
-fn q4_q5_k(block: &[u8], high_bytes: usize) -> Option<[f32; VALUES]> {
+pub(super) fn q4_q5_k_groups(block: &[u8]) -> Option<[(f32, f32); 8]> {
     let (d, block) = block.split_first_chunk::<2>()?;
     let (min, block) = block.split_first_chunk::<2>()?;
-    let (scales, block) = block.split_first_chunk::<12>()?;
-    let (high, low) = block.split_at_checked(high_bytes)?;
+    let scales = block.first_chunk::<12>()?;
     let (d, min) = (half_scale(d), half_scale(min));
-
-    let mut values = [0.0; VALUES];
-    for (group, out) in values.as_chunks_mut::<32>().0.iter_mut().enumerate() {
+    Some(std::array::from_fn(|group| {
         // The first four scale/min pairs store six low bits each. The next
         // four use the remaining two bits plus the nibbles in the last bytes.
         let (scale_code, min_code) = if group < 4 {
@@ -115,8 +105,22 @@ fn q4_q5_k(block: &[u8], high_bytes: usize) -> Option<[f32; VALUES]> {
                 (packed >> 4) | (at(scales, group) >> 6) << 4,
             )
         };
-        let scale = d * f32::from(scale_code);
-        let minimum = min * f32::from(min_code);
+        (d * f32::from(scale_code), min * f32::from(min_code))
+    }))
+}
+
+fn q4_q5_k(block: &[u8], high_bytes: usize) -> Option<[f32; VALUES]> {
+    let groups = q4_q5_k_groups(block)?;
+    let (high, low) = block.get(16..)?.split_at_checked(high_bytes)?;
+
+    let mut values = [0.0; VALUES];
+    for ((group, out), (scale, minimum)) in values
+        .as_chunks_mut::<32>()
+        .0
+        .iter_mut()
+        .enumerate()
+        .zip(groups)
+    {
         for (lane, out) in out.iter_mut().enumerate() {
             let packed = at(low, (group / 2) * 32 + lane);
             let low_bits = (packed >> (4 * (group % 2))) & 15;

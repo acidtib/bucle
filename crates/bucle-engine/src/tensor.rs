@@ -575,14 +575,11 @@ impl<'a> ExpertRows<'a> {
                                         iq3_xxs_tile(row, inputs).map(|sum| sum * factor)
                                     }
                                     Kind::Q8 => q8_tile(row, inputs).map(|sum| sum * factor),
-                                    Kind::Q5K => {
-                                        match super_block_tile(&super_blocks::Q5_K, row, inputs) {
-                                            Some(sums) => sums.map(|sum| sum * factor),
-                                            None => inputs.map(|input| {
-                                                self.tensor.dot_row(row, input, factor)
-                                            }),
-                                        }
-                                    }
+                                    Kind::Q5K => match q5_k_tile(row, inputs) {
+                                        Some(sums) => sums.map(|sum| sum * factor),
+                                        None => inputs
+                                            .map(|input| self.tensor.dot_row(row, input, factor)),
+                                    },
                                     _ => {
                                         inputs.map(|input| self.tensor.dot_row(row, input, factor))
                                     }
@@ -743,12 +740,9 @@ iq_tile!(iq2_s_tile, IQ2_S, iq2_s_groups);
 #[cfg(all(feature = "cuda", target_arch = "x86_64"))]
 iq_tile!(iq3_xxs_tile, IQ3_XXS, iq3_xxs_groups);
 
-/// Decode each 256-value block once with the exact GGML decoder, then reuse its FP32
-/// weights for every token in the tile. `None` means a block failed to decode.
 #[cfg(all(feature = "cuda", target_arch = "x86_64"))]
 #[target_feature(enable = "avx2")]
-unsafe fn super_block_tile<const TOKENS: usize>(
-    format: &super_blocks::Format,
+unsafe fn q5_k_tile<const TOKENS: usize>(
     row: &[u8],
     inputs: &[&[f32]; TOKENS],
 ) -> Option<[f32; TOKENS]> {
@@ -756,21 +750,36 @@ unsafe fn super_block_tile<const TOKENS: usize>(
 
     let mut sums = [_mm256_setzero_ps(); TOKENS];
     let mut inputs = inputs.map(|input| input.as_chunks::<8>().0.iter());
-    for block in row.chunks_exact(format.layout().1) {
-        let values = format.decode(block)?;
-        for weights in values.as_chunks::<8>().0 {
-            // SAFETY: The chunk holds eight FP32 weights.
-            let weights = unsafe { _mm256_loadu_ps(weights.as_ptr()) };
-            for (input, sum) in inputs.iter_mut().zip(&mut sums) {
-                if let Some(input) = input.next() {
-                    // SAFETY: This chunk contains all eight FP32 activations.
-                    let x = unsafe { _mm256_loadu_ps(input.as_ptr()) };
-                    *sum = _mm256_add_ps(*sum, _mm256_mul_ps(weights, x));
+    let nibble = _mm256_set1_epi8(15);
+    let one = _mm256_set1_epi8(1);
+    for block in row.as_chunks::<176>().0 {
+        let groups = super_blocks::q4_q5_k_groups(block)?;
+        let (high, low) = block.get(16..)?.split_at_checked(32)?;
+        let high = unsafe { _mm256_loadu_si256(high.as_ptr().cast()) };
+        for (group, (scale, minimum)) in groups.into_iter().enumerate() {
+            let pair = low.get(group / 2 * 32..group / 2 * 32 + 32)?;
+            let pair = unsafe { _mm256_loadu_si256(pair.as_ptr().cast()) };
+            let shift = _mm_cvtsi32_si128(4 * (group as i32 % 2));
+            let low_bits = _mm256_and_si256(_mm256_srl_epi16(pair, shift), nibble);
+            let high_bits =
+                _mm256_and_si256(_mm256_srl_epi16(high, _mm_cvtsi32_si128(group as i32)), one);
+            let codes = _mm256_or_si256(low_bits, _mm256_slli_epi16(high_bits, 4));
+            let mut bytes = [0u8; 32];
+            unsafe { _mm256_storeu_si256(bytes.as_mut_ptr().cast(), codes) };
+            let (scale, minimum) = (_mm256_set1_ps(scale), _mm256_set1_ps(minimum));
+            for codes in bytes.as_chunks::<8>().0 {
+                let codes = unsafe { _mm_loadl_epi64(codes.as_ptr().cast()) };
+                let values = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(codes));
+                let weights = _mm256_sub_ps(_mm256_mul_ps(scale, values), minimum);
+                for (input, sum) in inputs.iter_mut().zip(&mut sums) {
+                    if let Some(input) = input.next() {
+                        let x = unsafe { _mm256_loadu_ps(input.as_ptr()) };
+                        *sum = _mm256_add_ps(*sum, _mm256_mul_ps(weights, x));
+                    }
                 }
             }
         }
     }
-    // SAFETY: The caller detected AVX2.
     Some(unsafe { lane_sums(sums, 1.0) })
 }
 
