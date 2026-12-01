@@ -2989,6 +2989,13 @@ impl<'a> CudaState<'a> {
                 weight.is_finite() && weight > 0.0 && weight <= 2.0,
                 "--loopcd must be above 0 and at most 2; got {weight}"
             );
+            let visits = self.model.schedule.visits();
+            ensure!(
+                visits.windows(2).any(
+                    |pair| matches!(pair, [first, second] if first.pass > 0 && second.pass == 0)
+                ),
+                "--loopcd needs a second pass followed by a coda; this model runs one pass"
+            );
         }
         self.loopcd = weight;
         Ok(())
