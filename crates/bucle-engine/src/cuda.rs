@@ -2340,8 +2340,6 @@ fn validate_expert_memory(
 }
 
 impl<'a> CudaState<'a> {
-    /// Fails when an expert tensor uses a format the CUDA kernels cannot read, before
-    /// any memory is planned or allocated.
     pub fn check_expert_formats(model: &Model) -> Result<()> {
         for (index, layer) in model.layers.iter().enumerate() {
             let (gate_up, down) = (layer.gate_up.shape().0, layer.down.shape().0);
@@ -6284,8 +6282,8 @@ mod tests {
             .into_iter()
             .chain(SMALL_IQ)
         {
-            // The small IQ formats and K-quants require full 256-value blocks. Keep
-            // the partial final warp step at the model's down width for the others.
+            // The small IQ formats require full 256-value blocks. Keep the
+            // partial final warp step at the model's down width for the others.
             let width = if is_small_iq(kind) || matches!(kind, Kind::Q5K) {
                 1280
             } else {
