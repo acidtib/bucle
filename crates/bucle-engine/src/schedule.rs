@@ -12,6 +12,9 @@ pub struct Schedule {
     visits: Vec<Visit>,
     physical_by_slot: Vec<usize>,
     pub(crate) start: usize,
+    end: usize,
+    layers: usize,
+    passes: usize,
 }
 
 impl Schedule {
@@ -54,7 +57,18 @@ impl Schedule {
             visits,
             physical_by_slot,
             start,
+            end,
+            layers,
+            passes,
         })
+    }
+
+    pub fn passes(&self) -> usize {
+        self.passes
+    }
+
+    pub fn with_passes(&self, passes: usize) -> Result<Self> {
+        Self::new(self.start, self.end, passes, self.layers)
     }
 
     pub fn visits(&self) -> &[Visit] {
@@ -90,6 +104,20 @@ impl Schedule {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn with_passes_matches_a_fresh_schedule() {
+        let base = Schedule::new(6, 18, 3, 24).unwrap();
+        for passes in [1, 2, 5] {
+            let fresh = Schedule::new(6, 18, passes, 24).unwrap();
+            let changed = base.with_passes(passes).unwrap();
+            assert_eq!(changed.visits(), fresh.visits());
+            assert_eq!(changed.physical_by_slot(), fresh.physical_by_slot());
+            assert_eq!(changed.passes(), passes);
+        }
+        assert!(base.with_passes(0).is_err());
+        assert!(base.with_passes(100).is_err());
+    }
 
     #[test]
     fn attn_res_blocks_reset_each_pass() {

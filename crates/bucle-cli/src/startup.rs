@@ -86,6 +86,13 @@ pub(crate) struct ModelArgs {
     tail_skip: Option<usize>,
     #[arg(
         long,
+        value_name = "N",
+        help = "Loop passes for a variable-loop checkpoint (loop.varying); others reject it. \
+                Defaults to the GGUF's loop.count."
+    )]
+    passes: Option<usize>,
+    #[arg(
+        long,
         value_name = "W",
         help = "Opt-in LoopCD-Hidden (arXiv 2610.02185): the coda reads the last pass's states \
                 contrasted with the first pass's, x + W (x - x_first). 0.3 is the paper's value \
@@ -135,6 +142,9 @@ pub(crate) fn with_session(
         .map(|draft| hub::local_or_pull(draft, Role::Drafter))
         .transpose()?;
     let mut model = Model::load(&model_path)?;
+    if let Some(passes) = args.passes {
+        model.set_passes(passes)?;
+    }
     if let Some(experts) = &args.experts {
         model.attach_experts(experts)?;
     }
@@ -199,8 +209,11 @@ pub(crate) fn with_session(
         // Everything else the stored rows depend on. Tail skip is decode-only and the
         // engine checks the context-dependent ring sizes itself.
         let settings = format!(
-            "kv {format:?} attention {:?} prefill {:?} loopcd {:?}",
-            args.attn_format, args.prefill_activations, args.loopcd
+            "kv {format:?} attention {:?} prefill {:?} loopcd {:?} passes {}",
+            args.attn_format,
+            args.prefill_activations,
+            args.loopcd,
+            model.schedule().passes()
         );
         let cache = PrefixCache::new(dir.clone(), prefix_args.prefix_cache_mib, &files, &settings)
             .context("open the prefix cache; --no-prefix-cache turns it off")?;

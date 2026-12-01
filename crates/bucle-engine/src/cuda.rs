@@ -2944,6 +2944,11 @@ impl<'a> CudaState<'a> {
             self.position == 0,
             "attach the drafter before the first token"
         );
+        ensure!(
+            self.model.schedule.passes() == self.model.default_passes(),
+            "DSpark drafts read the default {} passes; drop the pass override",
+            self.model.default_passes()
+        );
         self.drafter = Some(dspark::Dspark::load(
             self.stage.pool.primary(),
             self.model,

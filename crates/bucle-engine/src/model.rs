@@ -16,6 +16,8 @@ pub struct Model {
     pub(crate) experts: Option<Mmap>,
     pub(crate) config: Config,
     pub(crate) schedule: Schedule,
+    varying: bool,
+    default_passes: usize,
     pub(crate) layers: Vec<Layer>,
     pub(crate) embedding: Tensor,
     pub(crate) embedding_norm: Vec<f32>,
@@ -271,11 +273,12 @@ impl Model {
         let end = metadata.count("loop.end")?;
         let passes = metadata.count("loop.count")?;
         let rank = metadata.count("loop.gate_rank")?;
+        let varying = metadata.flag("loop.varying")?;
         ensure!(
             start.is_multiple_of(config.block)
                 && end.is_multiple_of(config.block)
                 && rank > 0
-                && passes >= if metadata.flag("loop.varying")? { 1 } else { 2 },
+                && passes >= if varying { 1 } else { 2 },
             "invalid loop core, pass count, or gate rank"
         );
         ensure!(
@@ -475,6 +478,8 @@ impl Model {
             experts: None,
             config,
             schedule,
+            varying,
+            default_passes: passes,
             layers,
             embedding,
             embedding_norm,
@@ -557,6 +562,28 @@ impl Model {
         &self.schedule
     }
 
+    pub fn default_passes(&self) -> usize {
+        self.default_passes
+    }
+
+    pub fn set_passes(&mut self, passes: usize) -> Result<()> {
+        if passes == self.schedule.passes() {
+            return Ok(());
+        }
+        ensure!(
+            self.varying,
+            "this checkpoint has a fixed loop of {} passes; a pass override needs a \
+             variable-loop checkpoint (loop.varying)",
+            self.default_passes
+        );
+        ensure!(
+            passes >= 1,
+            "the pass count must be at least 1; got {passes}"
+        );
+        self.schedule = self.schedule.with_passes(passes)?;
+        Ok(())
+    }
+
     pub fn state(&self) -> State<'_> {
         State::new(self)
     }
@@ -570,6 +597,21 @@ mod host_memory;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires the Inkling 2 Mini GGUF"]
+    fn fixed_loop_checkpoint_rejects_a_pass_override() -> Result<()> {
+        let path =
+            std::env::var_os("BUCLE_TEST_MODEL").context("set BUCLE_TEST_MODEL to the GGUF")?;
+        let mut model = Model::load(&path)?;
+        let passes = model.default_passes();
+        assert_eq!(model.schedule().passes(), passes);
+        model.set_passes(passes)?;
+        let error = model.set_passes(passes + 1).unwrap_err().to_string();
+        assert!(error.contains("fixed loop"), "{error}");
+        assert_eq!(model.schedule().passes(), passes);
+        Ok(())
+    }
 
     #[test]
     fn layer_counts_accept_nonnegative_i32_arrays() {

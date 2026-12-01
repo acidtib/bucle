@@ -138,6 +138,13 @@ struct Input {
     /// Routed experts from a sidecar written by `convert-experts` (native NVFP4/MXFP8).
     #[arg(long)]
     experts: Option<PathBuf>,
+    #[arg(
+        long,
+        value_name = "N",
+        help = "Loop passes for a variable-loop checkpoint (loop.varying); others reject it. \
+                Defaults to the GGUF's loop.count."
+    )]
+    passes: Option<usize>,
     #[cfg(feature = "cuda")]
     #[arg(long, value_enum, default_value = "cpu")]
     device: Device,
@@ -408,6 +415,9 @@ fn main() -> Result<()> {
         "--prefill-activations requires --device cuda"
     );
     let mut model = Model::load(&input.model)?;
+    if let Some(passes) = input.passes {
+        model.set_passes(passes)?;
+    }
     if let Some(path) = &input.experts {
         model.attach_experts(path)?;
     }
