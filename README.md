@@ -3,9 +3,10 @@
 Bucle runs looped transformers on old GPUs. It is written in Rust. The first model it
 supports is Inkling 2 Mini.
 
-It targets a GTX 1080 with 8 GB of VRAM and 64 GB of RAM. That card has no tensor cores
-and no fast FP16, FP8 or FP4 math, so Bucle computes in FP32. A second GPU joins
-automatically.
+It targets Pascal (GTX 10-series) cards and other older or lower-end GPUs, with 8 GB of VRAM
+and plenty of system RAM. Those cards have no tensor cores and no fast FP16, FP8 or FP4 math,
+so Bucle computes in FP32. A second GPU joins automatically. The numbers below were measured
+on two GTX 1080s with 64 GB of RAM.
 
 ## How it works
 
