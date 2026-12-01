@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, ensure};
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub struct Sampling {
     pub temperature: f64,
     pub top_k: usize,
@@ -101,14 +101,41 @@ impl Sampler {
                 .select_nth_unstable_by(self.options.top_k, order);
             self.candidates.truncate(self.options.top_k);
         }
-        self.candidates.sort_unstable_by(order);
-        let &(_, max) = self.candidates.first().context("empty logits")?;
+        let max = self
+            .candidates
+            .iter()
+            .map(|&(_, logit)| logit)
+            .max_by(f64::total_cmp)
+            .context("empty logits")?;
         for (_, weight) in &mut self.candidates {
             *weight = ((*weight - max) / self.options.temperature).exp();
         }
-        let mut total: f64 = self.candidates.iter().map(|(_, weight)| weight).sum();
+        let total: f64 = self.candidates.iter().map(|(_, weight)| weight).sum();
+        if self.options.min_p > 0.0 {
+            let min_p = self.options.min_p;
+            self.candidates.retain(|&(_, weight)| weight >= min_p);
+        }
         if self.options.top_p < 1.0 {
             let cutoff = self.options.top_p * total;
+            let exponent = |weight: f64| (weight.to_bits() >> 52) as usize & 0x7ff;
+            let mut sums = vec![0.0; 0x800];
+            for &(_, weight) in &self.candidates {
+                if let Some(sum) = sums.get_mut(exponent(weight)) {
+                    *sum += weight;
+                }
+            }
+            let mut above = 0.0;
+            let mut lowest = 0;
+            for (bucket, &sum) in sums.iter().enumerate().rev() {
+                above += sum;
+                if above >= cutoff {
+                    lowest = bucket.saturating_sub(1);
+                    break;
+                }
+            }
+            self.candidates
+                .retain(|&(_, weight)| exponent(weight) >= lowest);
+            self.candidates.sort_unstable_by(order);
             let mut sum = 0.0;
             let keep = self
                 .candidates
@@ -122,16 +149,8 @@ impl Sampler {
                 })
                 .count();
             self.candidates.truncate(keep);
-            total = sum;
         }
-        if self.options.min_p > 0.0 {
-            // The peak weight is 1, so min-p is a direct cutoff.
-            self.candidates.truncate(
-                self.candidates
-                    .partition_point(|&(_, weight)| weight >= self.options.min_p),
-            );
-            total = self.candidates.iter().map(|(_, weight)| weight).sum();
-        }
+        let total = self.candidates.iter().map(|(_, weight)| weight).sum();
         Ok(total)
     }
 
@@ -164,14 +183,74 @@ mod tests {
                 seed: 0,
             })?;
             assert!((sampler.weights(&logits)? - 1.5).abs() < 1e-7);
-            assert_eq!(
-                sampler
-                    .candidates
-                    .iter()
-                    .map(|&(id, _)| id)
-                    .collect::<Vec<_>>(),
-                expected
-            );
+            let mut kept: Vec<_> = sampler.candidates.iter().map(|&(id, _)| id).collect();
+            kept.sort_unstable();
+            assert_eq!(kept, expected);
+        }
+        Ok(())
+    }
+
+    fn reference(logits: &[f32], options: Sampling) -> (Vec<usize>, f64) {
+        let mut candidates: Vec<(usize, f64)> =
+            logits.iter().copied().map(f64::from).enumerate().collect();
+        candidates.sort_by(|left, right| right.1.total_cmp(&left.1).then(left.0.cmp(&right.0)));
+        if options.top_k > 0 {
+            candidates.truncate(options.top_k);
+        }
+        let max = candidates[0].1;
+        for (_, weight) in &mut candidates {
+            *weight = ((*weight - max) / options.temperature).exp();
+        }
+        let total: f64 = candidates.iter().map(|(_, weight)| weight).sum();
+        let mut sum = 0.0;
+        let keep = candidates
+            .iter()
+            .take_while(|(_, weight)| {
+                let include = options.top_p >= 1.0 || sum < options.top_p * total;
+                sum += weight;
+                include
+            })
+            .count();
+        candidates.truncate(keep);
+        candidates.retain(|&(_, weight)| weight >= options.min_p);
+        let mut ids: Vec<_> = candidates.iter().map(|&(id, _)| id).collect();
+        ids.sort_unstable();
+        (ids, candidates.iter().map(|(_, weight)| weight).sum())
+    }
+
+    #[test]
+    fn filters_match_a_full_sort() -> Result<()> {
+        let mut state = 7u64;
+        let logits: Vec<f32> = (0..5000)
+            .map(|_| {
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                ((state >> 40) as f32 / (1u64 << 24) as f32) * 12.0
+            })
+            .collect();
+        for top_k in [0, 1, 40, 4999] {
+            for top_p in [1.0, 0.95, 0.5, 0.01] {
+                for min_p in [0.0, 0.05, 0.5] {
+                    for temperature in [0.3, 1.0, 1.7] {
+                        let options = Sampling {
+                            temperature,
+                            top_k,
+                            top_p,
+                            min_p,
+                            seed: 0,
+                        };
+                        let mut sampler = Sampler::new(options)?;
+                        let total = sampler.weights(&logits)?;
+                        let mut kept: Vec<_> =
+                            sampler.candidates.iter().map(|&(id, _)| id).collect();
+                        kept.sort_unstable();
+                        let (expected, expected_total) = reference(&logits, options);
+                        assert_eq!(kept, expected, "{options:?}");
+                        assert!((total - expected_total).abs() <= 1e-9 * expected_total);
+                    }
+                }
+            }
         }
         Ok(())
     }
