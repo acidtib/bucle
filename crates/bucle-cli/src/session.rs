@@ -219,9 +219,11 @@ impl<'model> Session<'model> {
             }
         }
         self.state.prefill_last(tokens)?;
-        match self.state.save_prefix() {
-            Ok(state) => cache.store(tokens.to_vec(), state),
-            Err(error) => eprintln!("prefix cache: could not copy the prefix: {error:#}"),
+        if cache.admits(self.state.min_prefix_bytes(prefix)) {
+            match self.state.save_prefix() {
+                Ok(state) => cache.store(tokens.to_vec(), state),
+                Err(error) => eprintln!("prefix cache: could not copy the prefix: {error:#}"),
+            }
         }
         Ok(prefix)
     }

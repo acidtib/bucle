@@ -174,7 +174,10 @@ pub(crate) fn with_session(
     }
     print_expert_pool(&state, &model, args.attn_format, args.prefill_activations)?;
     let mut session = Session::new(state, tokenizer, template, context, draft.is_some());
-    if !prefix_args.no_prefix_cache {
+    if !prefix_args.no_prefix_cache && prefix_args.prefix_cache_mib == 0 {
+        eprintln!("Prefix cache: off (--prefix-cache-mib 0)");
+    }
+    if !prefix_args.no_prefix_cache && prefix_args.prefix_cache_mib > 0 {
         let dir = match &prefix_args.prefix_cache_dir {
             Some(dir) => dir.clone(),
             None => default_prefix_dir()?,

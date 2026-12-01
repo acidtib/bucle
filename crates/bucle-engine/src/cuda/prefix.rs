@@ -231,6 +231,23 @@ impl CudaState<'_> {
         shape
     }
 
+    pub fn min_prefix_bytes(&self, position: usize) -> u64 {
+        self.stage
+            .slots
+            .iter()
+            .map(|slot| {
+                let rows = if slot.sliding {
+                    slot.kv.capacity as usize
+                } else {
+                    position
+                };
+                let (data, scales) = split_bytes(slot.kv.format, rows * slot.kv.width);
+                let conv: usize = slot.conv.iter().map(|history| 4 * history.len()).sum();
+                (2 * (data + scales) + conv) as u64
+            })
+            .sum()
+    }
+
     fn synchronize_all(&self) -> Result<()> {
         self.stage.pool.primary().stream.synchronize()?;
         for (_, device) in self.stage.pool.peers() {

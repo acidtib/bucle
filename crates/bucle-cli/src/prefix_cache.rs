@@ -24,7 +24,7 @@ use anyhow::{Context, Result, bail, ensure};
 use bucle_engine::cuda::PrefixState;
 use sha2::{Digest, Sha256};
 
-const MAGIC: &[u8; 8] = b"BUCLEPF1";
+const MAGIC: &[u8; 8] = b"BUCLEPF2";
 const TRAILER: &[u8; 8] = b"BUCLEEND";
 const EXTENSION: &str = "prefix";
 /// Shorter prefixes are cheap to prefill and not worth a file.
@@ -36,7 +36,7 @@ pub(crate) struct PrefixCache {
     dir: PathBuf,
     max_bytes: u64,
     identity: [u8; 32],
-    writer: Option<JoinHandle<()>>,
+    writer: Option<(PathBuf, JoinHandle<()>)>,
 }
 
 /// Hashes a file's path, size, modification time and first MiB.
@@ -109,9 +109,14 @@ impl PrefixCache {
     /// The saved state for exactly `tokens`, if a valid file exists. Problems are
     /// logged; an invalid file is removed.
     pub fn load(&mut self, tokens: &[usize]) -> Option<PrefixState> {
-        // A file still being written is not complete yet.
-        self.wait_for_writer();
         let path = self.path(tokens);
+        if self
+            .writer
+            .as_ref()
+            .is_some_and(|(writing, _)| *writing == path)
+        {
+            self.wait_for_writer();
+        }
         if !path.exists() {
             return None;
         }
@@ -147,15 +152,30 @@ impl PrefixCache {
     }
 
     /// Writes `state` for `tokens` in the background, unless a file already exists.
+    pub fn admits(&self, bytes: u64) -> bool {
+        bytes <= self.max_bytes
+    }
+
     pub fn store(&mut self, tokens: Vec<usize>, state: PrefixState) {
         self.wait_for_writer();
         let path = self.path(&tokens);
         if path.exists() {
             return;
         }
+        let size = state.blobs.iter().map(|blob| blob.len() as u64).sum();
+        if !self.admits(size) {
+            eprintln!(
+                "prefix cache: {} tokens need {} MiB, over the {} MiB budget; not saved",
+                tokens.len(),
+                size >> 20,
+                self.max_bytes >> 20
+            );
+            return;
+        }
         let identity = self.identity;
         let (dir, max_bytes) = (self.dir.clone(), self.max_bytes);
-        self.writer = Some(thread::spawn(move || {
+        let target = path.clone();
+        let handle = thread::spawn(move || {
             let start = Instant::now();
             match write_file(&path, &identity, &tokens, &state) {
                 Ok(bytes) => eprintln!(
@@ -169,11 +189,12 @@ impl PrefixCache {
             if let Err(error) = evict(&dir, max_bytes) {
                 eprintln!("prefix cache: could not trim {}: {error:#}", dir.display());
             }
-        }));
+        });
+        self.writer = Some((target, handle));
     }
 
     fn wait_for_writer(&mut self) {
-        if let Some(writer) = self.writer.take()
+        if let Some((_, writer)) = self.writer.take()
             && writer.join().is_err()
         {
             eprintln!("prefix cache: the writer thread panicked");
@@ -210,13 +231,15 @@ fn write_file(
     tokens: &[usize],
     state: &PrefixState,
 ) -> Result<u64> {
-    let temporary = path.with_extension("tmp");
+    let temporary = path.with_extension(format!("{}.tmp", std::process::id()));
     let written = (|| -> Result<u64> {
         let file = File::create(&temporary)?;
         let mut out = BufWriter::with_capacity(1 << 20, &file);
         let mut length = 0u64;
+        let mut digest = Sha256::new();
         let mut put = |bytes: &[u8]| -> Result<()> {
             out.write_all(bytes)?;
+            digest.update(bytes);
             length += bytes.len() as u64;
             Ok(())
         };
@@ -236,6 +259,9 @@ fn write_file(
             put(&(blob.len() as u64).to_le_bytes())?;
             put(blob)?;
         }
+        let digest: [u8; 32] = digest.finalize().into();
+        out.write_all(&digest)?;
+        length += 32;
         out.write_all(TRAILER)?;
         out.write_all(&length.to_le_bytes())?;
         out.flush()?;
@@ -263,18 +289,21 @@ fn write_file(
 
 struct Reader<R: Read> {
     inner: R,
+    digest: Sha256,
 }
 
 impl<R: Read> Reader<R> {
     fn bytes(&mut self, len: usize) -> Result<Vec<u8>> {
         let mut bytes = vec![0; len];
         self.inner.read_exact(&mut bytes)?;
+        self.digest.update(&bytes);
         Ok(bytes)
     }
 
     fn word(&mut self) -> Result<u64> {
         let mut bytes = [0; 8];
         self.inner.read_exact(&mut bytes)?;
+        self.digest.update(bytes);
         Ok(u64::from_le_bytes(bytes))
     }
 
@@ -303,8 +332,10 @@ fn read_file(path: &Path, identity: &[u8; 32], tokens: &[usize]) -> Result<Prefi
         );
         file.seek(SeekFrom::Start(0))?;
     }
+    ensure!(body >= 32, "too short");
     let mut reader = Reader {
-        inner: BufReader::with_capacity(1 << 20, (&file).take(body)),
+        inner: BufReader::with_capacity(1 << 20, (&file).take(body - 32)),
+        digest: Sha256::new(),
     };
     ensure!(reader.bytes(8)? == MAGIC, "not a bucle prefix file");
     ensure!(
@@ -326,6 +357,11 @@ fn read_file(path: &Path, identity: &[u8; 32], tokens: &[usize]) -> Result<Prefi
         bail!("saved for different tokens");
     }
     let position = usize::try_from(reader.word()?)?;
+    ensure!(
+        position == tokens.len(),
+        "position {position} does not match its {} tokens",
+        tokens.len()
+    );
     let shape_len = reader.size(body / 8)?;
     let shape = (0..shape_len)
         .map(|_| reader.word())
@@ -340,6 +376,12 @@ fn read_file(path: &Path, identity: &[u8; 32], tokens: &[usize]) -> Result<Prefi
     ensure!(
         reader.inner.read(&mut rest)? == 0,
         "data past the last blob"
+    );
+    let mut stored = [0; 32];
+    (&file).take(32).read_exact(&mut stored)?;
+    ensure!(
+        stored == <[u8; 32]>::from(reader.digest.finalize()),
+        "checksum mismatch"
     );
     drop_cached_pages(&file);
     Ok(PrefixState {
@@ -439,6 +481,60 @@ mod tests {
         fs::write(dir.join("cache/left.tmp"), b"partial")?;
         drop(PrefixCache::new(dir.join("cache"), 64, &[&model], "f16")?);
         assert!(!dir.join("cache/left.tmp").exists());
+        fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn corrupted_payload_and_wrong_position_are_rejected() -> Result<()> {
+        let dir = temp_dir("corrupt")?;
+        let mut cache = cache(&dir, 64)?;
+        let tokens = vec![7; 3];
+        cache.store(tokens.clone(), state());
+        cache.wait_for_writer();
+        let path = cache.path(&tokens);
+        let mut bytes = fs::read(&path)?;
+        let blob = bytes.len() - 16 - 32 - 10;
+        bytes[blob] ^= 1;
+        fs::write(&path, &bytes)?;
+        let error = read_file(&path, &cache.identity, &tokens)
+            .err()
+            .map(|e| e.to_string());
+        assert!(
+            error.as_deref().is_some_and(|e| e.contains("checksum")),
+            "{error:?}"
+        );
+        assert!(cache.load(&tokens).is_none());
+        assert!(!path.exists());
+        let moved = PrefixState {
+            position: 4,
+            ..state()
+        };
+        cache.store(tokens.clone(), moved);
+        cache.wait_for_writer();
+        let error = read_file(&path, &cache.identity, &tokens)
+            .err()
+            .map(|e| e.to_string());
+        assert!(
+            error.as_deref().is_some_and(|e| e.contains("position")),
+            "{error:?}"
+        );
+        fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn states_over_the_budget_are_not_written() -> Result<()> {
+        let dir = temp_dir("budget")?;
+        let mut cache = cache(&dir, 1)?;
+        let large = PrefixState {
+            blobs: vec![vec![0; 2 << 20]],
+            ..state()
+        };
+        assert!(!cache.admits(2 << 20));
+        cache.store(vec![1, 2, 3], large);
+        assert!(cache.writer.is_none());
+        assert!(!cache.path(&[1, 2, 3]).exists());
         fs::remove_dir_all(&dir)?;
         Ok(())
     }
