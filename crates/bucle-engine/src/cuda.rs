@@ -829,7 +829,13 @@ struct ExpertBuffers {
 }
 
 impl ExpertBuffers {
-    fn new(device: &Device, width: usize, top: usize, batch: usize, cache: bool) -> Result<Self> {
+    fn new(
+        device: &Device,
+        width: usize,
+        top: usize,
+        batch: usize,
+        cache: Option<usize>,
+    ) -> Result<Self> {
         Ok(Self {
             input: device.pinned(width * batch)?,
             input_downloaded: None,
@@ -838,7 +844,7 @@ impl ExpertBuffers {
             output: device.pinned(width * batch)?,
             device_output: device.buffer(width * batch)?,
             hits: cache
-                .then(|| HitBuffers::new(device, width, top * batch, batch))
+                .map(|more_peers| HitBuffers::new(device, width, top * batch, batch, more_peers))
                 .transpose()?,
         })
     }
@@ -3587,7 +3593,10 @@ impl<'a> CudaState<'a> {
                 config.width,
                 top,
                 batch,
-                stage.expert_cache.is_some(),
+                stage
+                    .expert_cache
+                    .as_ref()
+                    .map(|cache| cache.direct_peers().saturating_sub(1)),
             )?,
         };
         Ok(ChunkRun {
@@ -4175,8 +4184,17 @@ impl<'a> CudaState<'a> {
                 buffers.download_cpu_rows(device, handoff.mlp.as_ref(), &indices, config.width)?;
             handoff.events.hit_begin = timing.event(device)?;
         }
+        let mut peer_subtotals = false;
         if let Some(hit_buffers) = &mut buffers.hits {
-            let (local, foreign) = work.primary_split();
+            let split = work.primary_split();
+            let batch = run.chunk.batch as usize;
+            let direct = stage
+                .expert_cache
+                .as_ref()
+                .is_some_and(|cache| cache.direct_peers() > 0);
+            peer_subtotals =
+                direct && split.peer > 0 && batch > VERIFY_TOKENS && split.cpu <= batch;
+            let (local, foreign) = (split.local, split.cpu + split.peer);
             // A merge on GPU 0 uploads the CPU and peer rows after the last of them
             // arrives; the host merge downloads GPU 0's rows while peers still work and
             // uploads one merged row per token. Merge here when the foreign rows are few:
@@ -4185,9 +4203,11 @@ impl<'a> CudaState<'a> {
             // foreign rows must fit the merge buffer (one row per token). A verification pass
             // has only a few rows to merge, and the extra uploads and launch cost more than
             // the host merge (prompt lookup on one card lost 7%). Both give the same bits.
-            let batch = run.chunk.batch as usize;
-            hit_buffers.merge_on_device =
-                batch > VERIFY_TOKENS && foreign <= batch && foreign < local + batch;
+            hit_buffers.merge_on_device = peer_subtotals
+                || (batch > VERIFY_TOKENS && foreign <= batch && foreign < local + batch);
+        }
+        if let Some(cache) = &mut stage.expert_cache {
+            cache.keep_peer_subtotals(peer_subtotals);
         }
         if let (Some(cache), Some(hit_buffers)) = (&mut stage.expert_cache, &mut buffers.hits) {
             let host_input = if stream_visit.is_some() {
@@ -4195,12 +4215,13 @@ impl<'a> CudaState<'a> {
             } else {
                 Some(buffers.input.as_slice()?)
             };
-            let subtotal_scales =
-                if hit_buffers.merge_on_device || run.chunk.batch as usize <= VERIFY_TOKENS {
-                    None
-                } else {
-                    Some(buffers.weights.as_slice()?)
-                };
+            let subtotal_scales = if (hit_buffers.merge_on_device && !peer_subtotals)
+                || run.chunk.batch as usize <= VERIFY_TOKENS
+            {
+                None
+            } else {
+                Some(buffers.weights.as_slice()?)
+            };
             handoff.hits = cache.launch_hits(
                 device,
                 hit_buffers,
@@ -4335,8 +4356,22 @@ impl<'a> CudaState<'a> {
         if let Some(slot) = gpu_outputs.get_mut(0) {
             *slot = gpu_output;
         }
+        let peer_subtotals = device_hits.is_some()
+            && stage
+                .expert_cache
+                .as_ref()
+                .is_some_and(ExpertCache::keeps_peer_subtotals);
+        let peers = match (stage.expert_cache.as_mut(), device_hits.as_mut()) {
+            (Some(cache), Some(hits)) if peer_subtotals => cache.copy_peer_subtotals(
+                device,
+                (chunk.batch as usize, config.width),
+                &mut buffers.device_output,
+                hits.more_subtotals(),
+            )?,
+            _ => 0,
+        };
         let mut peer_waits = Vec::new();
-        if let Some(cache) = stage.expert_cache.as_ref() {
+        if let Some(cache) = stage.expert_cache.as_ref().filter(|_| !peer_subtotals) {
             for ordinal in cache.peer_ordinals() {
                 let peer_wait = Instant::now();
                 let output = cache.peer_output(ordinal)?;
@@ -4359,7 +4394,7 @@ impl<'a> CudaState<'a> {
                 &stage.expert_work,
                 scales,
                 &gpu_outputs,
-                (config.width, top),
+                (config.width, top, peers),
                 &mut buffers.device_output,
             )?;
             handoff.events.upload_end = timing.event(device)?;

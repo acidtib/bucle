@@ -24,7 +24,7 @@ use super::{
     experts::{ExpertWork, GpuRows, Group},
     host_memory::{GIB, HostMemory, plan_mirror},
     kv_pages::Placement,
-    pool::Pool,
+    pool::{PeerAccess, Pool},
     weights::{KIND_Q8_REPACKED, Matrix, repack_expert_part, repackable, repacked_len},
 };
 
@@ -1013,6 +1013,7 @@ fn expert_part_bytes(model: &Model, layer: &Layer) -> (usize, usize) {
 struct Peer {
     ordinal: usize,
     device: Device,
+    access: PeerAccess,
     input: Vector,
     // Keep an untracked cross-device copy's source alive even on a launch error.
     prefill_source: Option<Arc<Vector>>,
@@ -1485,15 +1486,16 @@ impl ExpertCache {
             .unwrap_or(0);
         let routes = PREFILL_CHUNK_MAX * top;
         let peers = pool
-            .peers()
-            .filter(|&(ordinal, _)| uploaders.get(ordinal).is_some_and(Option::is_some))
-            .map(|(ordinal, device)| -> Result<Peer> {
+            .decode_peers()
+            .filter(|&(ordinal, _, _)| uploaders.get(ordinal).is_some_and(Option::is_some))
+            .map(|(ordinal, device, access)| -> Result<Peer> {
                 Ok(Peer {
                     ordinal,
+                    access,
                     input: device.buffer(PREFILL_CHUNK_MAX * model.config.width)?,
                     prefill_source: None,
                     decode: DecodeHitPacket::new(device, model.config.width, top)?,
-                    buffers: HitBuffers::new(device, model.config.width, routes, 0)?,
+                    buffers: HitBuffers::new(device, model.config.width, routes, 0, 0)?,
                     device: device.clone(),
                     hits: false,
                 })
@@ -2254,6 +2256,70 @@ impl ExpertCache {
         !self.peers.is_empty()
     }
 
+    pub fn direct_peers(&self) -> usize {
+        if self
+            .peers
+            .iter()
+            .all(|peer| matches!(peer.access, PeerAccess::Direct))
+        {
+            self.peers.len()
+        } else {
+            0
+        }
+    }
+
+    pub fn keeps_peer_subtotals(&self) -> bool {
+        self.peers.iter().any(|peer| peer.buffers.keep_subtotal)
+    }
+
+    pub fn keep_peer_subtotals(&mut self, keep: bool) {
+        for peer in &mut self.peers {
+            peer.buffers.keep_subtotal = keep;
+        }
+    }
+
+    pub fn copy_peer_subtotals(
+        &mut self,
+        device: &Device,
+        (tokens, width): (usize, usize),
+        out: &mut Vector,
+        more: &mut Vector,
+    ) -> Result<u32> {
+        let rows = tokens * width;
+        let mut copied = 0usize;
+        for peer in self.peers.iter_mut().filter(|peer| peer.hits) {
+            ensure!(
+                peer.buffers.keep_subtotal && peer.buffers.subtotal,
+                "peer {} has no device subtotal",
+                peer.ordinal
+            );
+            let ready = peer
+                .buffers
+                .downloaded
+                .as_ref()
+                .context("peer subtotal event")?;
+            device.stream.wait(ready)?;
+            let source = peer
+                .buffers
+                .device_output
+                .try_slice(..rows)
+                .context("peer subtotal size")?;
+            if copied == 0 {
+                let mut destination = out.try_slice_mut(..rows).context("merge output size")?;
+                device.stream.memcpy_dtod(&source, &mut destination)?;
+            } else {
+                let start = (copied - 1) * rows;
+                let mut destination = more
+                    .try_slice_mut(start..start + rows)
+                    .context("peer subtotal buffer")?;
+                device.stream.memcpy_dtod(&source, &mut destination)?;
+            }
+            peer.buffers.consumed = Some(device.stream.record_event(None)?);
+            copied += 1;
+        }
+        u32::try_from(copied).context("peer count outside u32")
+    }
+
     pub fn peer_ordinals(&self) -> impl Iterator<Item = usize> + '_ {
         self.peers.iter().map(|peer| peer.ordinal)
     }
@@ -2856,6 +2922,12 @@ fn launch_device_hits(
     (top, tiled, streaming): (usize, bool, bool),
     subtotal_scales: Option<&[f32]>,
 ) -> Result<()> {
+    if let Some(previous) = &buffers.downloaded {
+        previous.synchronize()?;
+    }
+    if let Some(consumed) = buffers.consumed.take() {
+        device.stream.wait(&consumed)?;
+    }
     let ranks = buffers.ranks.as_mut_slice()?;
     let mut packed = 0;
     let mut tiled_input_end = 0;
@@ -3129,17 +3201,19 @@ fn launch_device_hits(
             &width,
             &top
         );
-        let rows = tokens * width as usize;
-        let source = buffers
-            .device_output
-            .try_slice(..rows)
-            .context("GPU expert subtotal size")?;
-        let destination = buffers
-            .output
-            .as_mut_slice()?
-            .get_mut(..rows)
-            .context("GPU expert subtotal size")?;
-        device.stream.memcpy_dtoh(&source, destination)?;
+        if !buffers.keep_subtotal {
+            let rows = tokens * width as usize;
+            let source = buffers
+                .device_output
+                .try_slice(..rows)
+                .context("GPU expert subtotal size")?;
+            let destination = buffers
+                .output
+                .as_mut_slice()?
+                .get_mut(..rows)
+                .context("GPU expert subtotal size")?;
+            device.stream.memcpy_dtoh(&source, destination)?;
+        }
         buffers.downloaded = Some(device.stream.record_event(None)?);
         buffers.subtotal = true;
     } else if buffers.packed {
@@ -3229,12 +3303,21 @@ pub(super) struct HitBuffers {
     /// The packed CPU and peer rows `merge` uploads, up to `merge_rows` of them.
     foreign: Vector,
     merge_rows: usize,
+    keep_subtotal: bool,
+    consumed: Option<CudaEvent>,
+    more_subtotals: Vector,
 }
 
 impl HitBuffers {
     /// `merge_rows` sizes the GPU merge's buffer of CPU and peer rows: a chunk's token count
     /// on the primary GPU, zero where `merge` never runs (peers).
-    pub fn new(device: &Device, width: usize, routes: usize, merge_rows: usize) -> Result<Self> {
+    pub fn new(
+        device: &Device,
+        width: usize,
+        routes: usize,
+        merge_rows: usize,
+        more_peers: usize,
+    ) -> Result<Self> {
         Ok(Self {
             ranks: device.pinned(routes)?,
             device_ranks: device.buffer(routes)?,
@@ -3251,6 +3334,9 @@ impl HitBuffers {
             device_scales: device.buffer(routes)?,
             foreign: device.buffer(width * merge_rows.max(1))?,
             merge_rows,
+            keep_subtotal: false,
+            consumed: None,
+            more_subtotals: device.buffer((width * merge_rows * more_peers).max(1))?,
         })
     }
 
@@ -3263,7 +3349,7 @@ impl HitBuffers {
         work: &ExpertWork,
         scales: &[f32],
         peer_outputs: &[Option<GpuRows<'_>>],
-        (width, top): (usize, usize),
+        (width, top, peers): (usize, usize, u32),
         out: &mut Vector,
     ) -> Result<()> {
         let routes = scales.len();
@@ -3273,7 +3359,7 @@ impl HitBuffers {
             .get_mut(..routes)
             .context("merge source buffer")?;
         let rows = self.output.as_mut_slice()?;
-        let packed = work.write_foreign_rows(width, peer_outputs, sources, rows)?;
+        let packed = work.write_foreign_rows(width, peer_outputs, sources, rows, peers > 0)?;
         device
             .stream
             .memcpy_htod(&*sources, &mut self.device_sources)?;
@@ -3302,19 +3388,26 @@ impl HitBuffers {
             &self.device_scales,
             &self.device_output,
             foreign,
+            &self.more_subtotals,
             out,
             &width,
-            &top
+            &top,
+            &peers,
+            &tokens
         );
         Ok(())
     }
 
     /// The hit outputs, once their download has finished. The pinned buffer's own
     /// event is not recorded while event tracking is off.
+    pub fn more_subtotals(&mut self) -> &mut Vector {
+        &mut self.more_subtotals
+    }
+
     pub fn output(&self) -> Result<GpuRows<'_>> {
         // A visit merged on the GPU downloads nothing; its rows here are another visit's.
         ensure!(
-            !self.merge_on_device,
+            !self.merge_on_device && !self.keep_subtotal,
             "GPU expert rows were merged on the device, not downloaded"
         );
         if let Some(downloaded) = &self.downloaded {
@@ -4249,7 +4342,7 @@ mod tests {
             key: (0, cached),
         })?;
         let input = ExpertInput::Local(device.stream.clone_htod(&inputs)?);
-        let mut hits = HitBuffers::new(&device, width, chosen.len(), chosen.len())?;
+        let mut hits = HitBuffers::new(&device, width, chosen.len(), chosen.len(), 1)?;
         cache.plan_hits(&mut work, None, None, (0, 0, top, false, None))?;
         let mixed = cache.launch_hits(
             &device,
@@ -4283,18 +4376,48 @@ mod tests {
             .sum::<f32>()
             .sqrt();
         assert!(error / norm < 1e-4, "relative L2 {}", error / norm);
-        // The same visit merged on the GPU, from the rows still in `device_output`.
+        let first_peer: Vec<f32> = (0..batch * width)
+            .map(|index| (index % 11) as f32 * 0.31 - 1.7)
+            .collect();
+        let second_peer: Vec<f32> = (0..batch * width)
+            .map(|index| (index % 7) as f32 * -0.43 + 0.9)
+            .collect();
+        let mut with_peers = vec![0.0; batch * width];
+        work.merge(
+            width,
+            top,
+            &scales,
+            &[
+                Some(hits.output()?),
+                Some(GpuRows::by_token(&first_peer)),
+                Some(GpuRows::by_token(&second_peer)),
+            ],
+            &mut with_peers,
+        )?;
         let mut merged = device.buffer(batch * width)?;
         hits.merge(
             &device,
             &work,
             &scales,
             &[None, None],
-            (width, top),
+            (width, top, 0),
             &mut merged,
         )?;
         let bits = |values: &[f32]| values.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
         assert_eq!(bits(&device.stream.clone_dtoh(&merged)?), bits(&actual));
+        device.stream.memcpy_htod(&first_peer, &mut merged)?;
+        device
+            .stream
+            .memcpy_htod(&second_peer, hits.more_subtotals())?;
+        hits.merge(
+            &device,
+            &work,
+            &scales,
+            &[None, None],
+            (width, top, 2),
+            &mut merged,
+        )?;
+        assert_eq!(bits(&device.stream.clone_dtoh(&merged)?), bits(&with_peers));
         Ok(())
     }
 }

@@ -15,6 +15,13 @@ const MERGE_PARALLEL_MIN_TOKENS: usize = 4;
 pub(super) const MERGE_LOCAL: u32 = 0xffff_fffe;
 pub(super) const MERGE_SKIPPED: u32 = u32::MAX;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct RouteSplit {
+    pub local: usize,
+    pub peer: usize,
+    pub cpu: usize,
+}
+
 pub(super) struct ExpertWeights<'a> {
     pub gate_up: ExpertRows<'a>,
     pub down: ExpertRows<'a>,
@@ -455,17 +462,19 @@ impl ExpertWork {
 
     /// Routes whose rows are on the primary GPU, and the CPU and peer routes, skips
     /// excluded. Counts the plan, so it is ready before `compute` assigns ranks.
-    pub fn primary_split(&self) -> (usize, usize) {
-        self.groups
-            .iter()
-            .filter(|group| !group.skipped)
-            .fold((0, 0), |(local, foreign), group| {
-                if group.cache_slot.is_some() && group.cache_device == 0 {
-                    (local + group.routes.len(), foreign)
-                } else {
-                    (local, foreign + group.routes.len())
+    pub fn primary_split(&self) -> RouteSplit {
+        self.groups.iter().filter(|group| !group.skipped).fold(
+            RouteSplit::default(),
+            |mut split, group| {
+                let count = group.routes.len();
+                match (group.cache_slot, group.cache_device) {
+                    (Some(_), 0) => split.local += count,
+                    (Some(_), _) => split.peer += count,
+                    (None, _) => split.cpu += count,
                 }
-            })
+                split
+            },
+        )
     }
 
     /// For a merge on the primary GPU (`chunk_merge`): each route's source, and the CPU
@@ -476,6 +485,7 @@ impl ExpertWork {
         peer_outputs: &[Option<GpuRows<'_>>],
         sources: &mut [u32],
         rows: &mut [f32],
+        peer_subtotals: bool,
     ) -> Result<usize> {
         ensure!(sources.len() == self.ranks.len(), "merge source shape");
         let mut foreign = Vec::new();
@@ -483,6 +493,7 @@ impl ExpertWork {
             *source = match rank {
                 RouteOutput::Gpu(0) => MERGE_LOCAL,
                 RouteOutput::Skipped => MERGE_SKIPPED,
+                RouteOutput::Gpu(_) if peer_subtotals => MERGE_SKIPPED,
                 RouteOutput::Cpu(..) | RouteOutput::Gpu(_) => {
                     foreign.push((route, rank));
                     (foreign.len() - 1) as u32
@@ -877,7 +888,8 @@ mod tests {
 
         let mut sources = vec![0; top * tokens];
         let mut rows = vec![f32::NAN; top * tokens * width];
-        let packed = work.write_foreign_rows(width, &packed_outputs, &mut sources, &mut rows)?;
+        let packed =
+            work.write_foreign_rows(width, &packed_outputs, &mut sources, &mut rows, false)?;
         assert_eq!(packed, 3);
         assert_eq!(sources, [MERGE_LOCAL, 0, 1, MERGE_SKIPPED, 2, MERGE_LOCAL]);
         // `chunk_merge`, column by column.
@@ -897,6 +909,46 @@ mod tests {
         let bits = |values: &[f32]| values.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
         assert_eq!(bits(&actual), bits(&expected));
         assert_eq!(bits(&from_packed), bits(&expected));
+
+        let mut subtotal = vec![0.0f32; tokens * width];
+        for (token, dest) in subtotal.chunks_exact_mut(width).enumerate() {
+            for (col, dest) in dest.iter_mut().enumerate() {
+                for route in token * top..(token + 1) * top {
+                    if matches!(work.ranks[route], RouteOutput::Gpu(1)) {
+                        *dest += peer[route * width + col] * scales[route];
+                    }
+                }
+            }
+        }
+        let subtotal_outputs = [
+            Some(GpuRows::by_route(&local)),
+            Some(GpuRows::by_token(&subtotal)),
+        ];
+        let mut expected = vec![0.0; tokens * width];
+        work.merge(width, top, &scales, &subtotal_outputs, &mut expected)?;
+        let packed = work.write_foreign_rows(width, &[], &mut sources, &mut rows, true)?;
+        assert_eq!(packed, 2);
+        assert_eq!(
+            sources,
+            [MERGE_LOCAL, 0, MERGE_SKIPPED, MERGE_SKIPPED, 1, MERGE_LOCAL]
+        );
+        let mut actual = subtotal.clone();
+        for (token, dest) in actual.chunks_exact_mut(width).enumerate() {
+            for (col, dest) in dest.iter_mut().enumerate() {
+                let mut sum = 0.0f32;
+                sum += *dest;
+                for route in token * top..(token + 1) * top {
+                    let value = match sources[route] {
+                        MERGE_SKIPPED => continue,
+                        MERGE_LOCAL => local[route * width + col],
+                        row => rows[row as usize * width + col],
+                    };
+                    sum += value * scales[route];
+                }
+                *dest = sum;
+            }
+        }
+        assert_eq!(bits(&actual), bits(&expected));
         Ok(())
     }
 

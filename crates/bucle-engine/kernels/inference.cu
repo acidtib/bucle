@@ -2017,12 +2017,15 @@ constexpr uint merge_skipped = 0xffffffffu;
 
 extern "C" __global__ void chunk_merge(
     const uint *sources, const float *scales, const float *local, const float *foreign,
-    float *out, uint width, uint top
+    const float *more_subtotals, float *out, uint width, uint top, uint peers, uint tokens
 ) {
     const uint col = blockIdx.x * blockDim.x + threadIdx.x;
     const uint token = blockIdx.y;
     if (col >= width) return;
     float sum = 0.0f;
+    if (peers > 0) sum = __fadd_rn(sum, out[size_t(token) * width + col]);
+    for (uint peer = 1; peer < peers; ++peer)
+        sum = __fadd_rn(sum, more_subtotals[(size_t(peer - 1) * tokens + token) * width + col]);
     for (uint r = 0; r < top; ++r) {
         const size_t route = size_t(token) * top + r;
         const uint source = sources[route];
