@@ -240,14 +240,20 @@ const DESKTOP_RESERVE_MIB: usize = 768;
 // Peer GPUs keep this much VRAM for their desktop, CUDA context and work buffers.
 const PEER_RESERVE_MIB: usize = 1024;
 pub(crate) const MIB: usize = 1024 * 1024;
+const BUDGET_STEP_MIB: usize = 64;
+
+fn round_down_to_step(bytes: usize) -> usize {
+    let step = BUDGET_STEP_MIB * MIB;
+    bytes / step * step
+}
 
 pub(crate) fn available_bytes(ordinal: usize, free: usize, total: usize, fixed: usize) -> usize {
     if ordinal == 0 {
         total
             .saturating_sub(fixed + DESKTOP_RESERVE_MIB * MIB)
-            .min(free.saturating_sub(fixed))
+            .min(round_down_to_step(free.saturating_sub(fixed)))
     } else {
-        free.saturating_sub(PEER_RESERVE_MIB * MIB)
+        round_down_to_step(free.saturating_sub(PEER_RESERVE_MIB * MIB))
     }
 }
 
@@ -500,8 +506,36 @@ mod tests {
         let total = 8192 * MIB;
         let fixed = FIXED_MIB * MIB;
         assert_eq!(available_bytes(0, total, total, fixed), 4524 * MIB);
-        assert_eq!(available_bytes(0, 6600 * MIB, total, fixed), 3700 * MIB);
+        assert_eq!(available_bytes(0, 6600 * MIB, total, fixed), 3648 * MIB);
         assert_eq!(available_bytes(1, 6400 * MIB, total, fixed), 5376 * MIB);
+    }
+
+    #[test]
+    fn free_vram_inside_one_step_gives_the_same_budget() {
+        let total = 8192 * MIB;
+        let fixed = FIXED_MIB * MIB;
+        let primary = available_bytes(0, 6600 * MIB, total, fixed);
+        assert_eq!(primary, 3648 * MIB);
+        assert_eq!(primary, available_bytes(0, 6603 * MIB, total, fixed));
+        let peer = available_bytes(1, 6600 * MIB, total, fixed);
+        assert_eq!(peer, 5568 * MIB);
+        assert_eq!(peer, available_bytes(1, 6603 * MIB, total, fixed));
+    }
+
+    #[test]
+    fn free_term_binds_in_steps_and_never_exceeds_the_unrounded_value() {
+        let total = 8192 * MIB;
+        let fixed = FIXED_MIB * MIB;
+        let step = BUDGET_STEP_MIB * MIB;
+        for mib in (0..7424).step_by(3) {
+            let free = mib * MIB;
+            let primary = available_bytes(0, free, total, fixed);
+            assert_eq!(primary % step, 0);
+            assert!(primary <= free.saturating_sub(fixed));
+            let peer = available_bytes(1, free, total, fixed);
+            assert_eq!(peer % step, 0);
+            assert!(peer <= free.saturating_sub(PEER_RESERVE_MIB * MIB));
+        }
     }
 
     #[test]
