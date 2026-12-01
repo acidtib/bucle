@@ -17,11 +17,10 @@ results. Delegate implementation (including small edits), test writing, routine
 exploration, and verification. The main agent may maintain this skill and launcher
 directly; otherwise take over execution only when the user explicitly asks.
 
-In a git repository each worker runs in its own throwaway worktree by default, so
-workers never edit your files or each other's while they run (see below). Outside
-git, or with `--no-worktree`, the worker edits the project directly with no
-rollback: then run one worker at a time and don't edit the project while it runs.
-Preserve unrelated user changes either way.
+Workers edit the project directly by default, with no rollback: run one worker at a
+time on a given set of files and don't edit those files while it runs. `--worktree`
+runs the worker in a throwaway worktree instead (see below); Bucle's AGENTS.md forbids
+other checkouts, so never pass it there. Preserve unrelated user changes either way.
 
 ## Assign and launch
 
@@ -62,8 +61,7 @@ the worker finishes, with `--verify-timeout` seconds each (default 600). Pass ev
 backticked `done-when` command. A done report whose checks fail is exit 22, and the
 failing output tail is printed. Checks are skipped for blocked or failed runs.
 
-Worktree isolation is the default whenever the project is in a git repository with
-at least one commit. The worker gets a throwaway worktree holding HEAD plus your
+With `--worktree`, in a git repository with at least one commit, the worker gets a throwaway worktree holding HEAD plus your
 uncommitted and untracked files, with `node_modules`, `.venv`, `venv`, and `vendor`
 symlinked from the main checkout. Its changes are saved as `changes.patch` and
 applied to your files (never the index, never committed) only if the worker reports
@@ -75,10 +73,8 @@ landings into one repository take a lock, so workers on separate files can run i
 parallel. Give parallel workers non-overlapping `files:`. Without `--verify`, done
 work still lands, so review it closely. The worktree is removed after every run.
 
-Outside git, the launcher falls back to direct edits and says so (`worktree.status`
-is `not_used`). `--worktree` makes isolation required (exit 2 instead of falling
-back); `--no-worktree` edits directly even in a git repository, only when the task
-must see or change state a worktree can't hold.
+Without `--worktree` the summary records direct edits (`worktree.status` is
+`not_used`). `--worktree` fails with exit 2 when a worktree cannot be created.
 
 Default model: `opencode-go/deepseek-v4.1-flash#max` (highest reasoning effort). Override with `--model provider/model#variant`
 or `OPENCODE_DELEGATE_MODEL`. Use existing OpenCode authentication; don't put keys
@@ -120,10 +116,10 @@ writes `summary.json`, but does not undo edits already made.
 - Give at most one worker `crates/bucle-engine/src/cuda.rs`,
   `crates/bucle-engine/src/cuda/expert_cache.rs` or `crates/bucle-engine/kernels/inference.cu` at a
   time, and none while the orchestrator is editing them.
-- A fresh worktree has no build output and the temp directory may be RAM-backed. Set
-  `CARGO_TARGET_DIR` to a directory on disk (for example `target/delegate`) in the launch
-  environment and in each `--verify` command. A cold build with the CUDA feature takes minutes:
-  pass a long `--timeout` and `--verify-timeout`.
+- Workers run in this checkout (no `--worktree`). Set `CARGO_TARGET_DIR` to a separate directory
+  on disk (for example `target/delegate`) in the launch environment and in each `--verify`
+  command, so a worker's build never replaces the benchmark binary. A cold build with the CUDA
+  feature takes minutes: pass a long `--timeout` and `--verify-timeout`.
 - AGENTS.md applies to workers: no code comments, no attribution trailers, no em or en dashes.
   Workers never commit.
 - Models: the default (`opencode-go/deepseek-v4.1-flash#max`) for most work;

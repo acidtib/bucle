@@ -3,6 +3,8 @@
 
 import argparse
 import filecmp
+import hashlib
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -46,6 +48,23 @@ def compare(label, actual, oracle, *, logits=True, gate=True, row_base=0, limit=
     return passed or not gate
 
 
+def file_sha256(path, memo):
+    path = path.resolve()
+    stat = path.stat()
+    key = f"{path}:{stat.st_size}:{stat.st_mtime_ns}"
+    known = json.loads(memo.read_text()) if memo.exists() else {}
+    if key not in known:
+        digest = hashlib.sha256()
+        with path.open("rb") as source:
+            while block := source.read(1 << 24):
+                digest.update(block)
+        known[key] = digest.hexdigest()
+        partial = memo.with_suffix(".partial")
+        partial.write_text(json.dumps(known, indent=1, sort_keys=True))
+        partial.replace(memo)
+    return known[key]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("model", type=Path)
@@ -70,13 +89,19 @@ def main():
                              "Bucle's default q8_0 is judged with compare_logits_quality.py.")
     parser.add_argument("--skip-unpinned", action="store_true")
     parser.add_argument("--reuse-cpu", action="store_true",
-                        help="Reuse CPU dumps in --out only if model, prompts and oracle are unchanged.")
+                        help="Reuse CPU dumps only when their manifest matches the binary, model, experts and command.")
     args = parser.parse_args()
     gate = args.kv_format == "f32" and args.prefill_activations == "f32"
     args.out.mkdir(parents=True, exist_ok=True)
     cpu_dir = args.cpu_dir or args.out
     cpu_dir.mkdir(parents=True, exist_ok=True)
     env = dict(os.environ, RAYON_NUM_THREADS=str(args.threads))
+    memo = cpu_dir / "sha256.json"
+    identity = {
+        "bucle": file_sha256(args.bucle, memo),
+        "model": file_sha256(args.model, memo),
+        "experts": file_sha256(args.experts, memo) if args.experts else None,
+    }
 
     def run(label, device, command, tokens, *, pin=None, dump=False, steps=0):
         directory = cpu_dir if device == "cpu" else args.out
@@ -96,17 +121,33 @@ def main():
             prefix.extend(("--dump-routes", routes))
         if steps:
             prefix.extend(("--steps", str(steps)))
-        if not (args.reuse_cpu and device == "cpu" and path.exists() and routes.exists()):
+        columns = WIDTH if command == "trace" else VOCAB
+        rows = (len(tokens) + steps) * (VISITS if command == "trace" else 1)
+        manifest = path.with_suffix(".manifest.json")
+        provenance = dict(identity, command=[str(part) for part in prefix[1:]],
+                          logits=rows * columns * 4,
+                          routes=(len(tokens) + steps) * VISITS * TOP * 4 if dump else None)
+        reused = (args.reuse_cpu and device == "cpu" and manifest.exists()
+                  and json.loads(manifest.read_text()) == provenance)
+        if args.reuse_cpu and device == "cpu" and not reused:
+            print(f"{label}: no matching oracle manifest, regenerating", flush=True)
+        if not reused:
+            manifest.unlink(missing_ok=True)
+            routes.unlink(missing_ok=True)
             started = time.monotonic()
             with path.open("wb") as out, path.with_suffix(".stderr").open("w") as err:
                 result = subprocess.run(prefix, stdout=out, stderr=err, env=env)
             if result.returncode:
                 raise RuntimeError(f"{label} failed: see {path.with_suffix('.stderr')}")
             print(f"{label}: {time.monotonic() - started:.2f}s", flush=True)
-        columns = WIDTH if command == "trace" else VOCAB
-        rows = (len(tokens) + steps) * (VISITS if command == "trace" else 1)
-        if path.stat().st_size != rows * columns * 4:
+        if path.stat().st_size != provenance["logits"]:
             raise ValueError(f"invalid dump length: {path}")
+        if dump and routes.stat().st_size != provenance["routes"]:
+            raise ValueError(f"invalid route dump length: {routes}")
+        if not reused and device == "cpu":
+            partial = manifest.with_suffix(".partial")
+            partial.write_text(json.dumps(provenance, indent=1))
+            partial.replace(manifest)
         return np.memmap(path, dtype="<f4", mode="r", shape=(rows, columns)), routes
 
     def route_check(label, expected, actual, tokens, *, pinned):
@@ -165,7 +206,17 @@ def main():
             ok &= compare("decode pinned vs GPU recompute", cached[-steps:], recomputed[-steps:],
                           row_base=len(SHORT), gate=gate)
             ok &= route_check("decode pinned", routes, selected, len(sequence), pinned=True)
+            fast, _ = run("decode.fast", "cuda", "decode", SHORT, pin=routes, steps=steps)
+            ok &= compare("decode fast path vs oracle", fast[-steps:], oracle[-steps:],
+                          row_base=len(SHORT), gate=gate)
+            ok &= compare("decode fast path vs recorded", fast[-steps:], cached[-steps:],
+                          row_base=len(SHORT), gate=gate)
             if args.expert_cache_mib:
+                report = (args.out / "decode.fast.stderr").read_text()
+                expected = f"cached decode path: {steps} of {steps} steps"
+                took = expected in report
+                print(f"decode fast path taken: {'pass' if took else 'FAIL'}", flush=True)
+                ok &= took
                 run("decode.repeated", "cuda", "decode", SHORT, pin=routes, steps=steps, dump=True)
                 for suffix in ("f32", "i32"):
                     identical = filecmp.cmp(args.out / f"decode.pinned.{suffix}",

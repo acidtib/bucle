@@ -233,9 +233,9 @@ def main():
     parser.add_argument('--verify-timeout', type=positive, default=600)
     isolation = parser.add_mutually_exclusive_group()
     isolation.add_argument('--worktree', action='store_true',
-                           help='Require a worktree; fail instead of falling back to direct edits')
+                           help='Run the worker in a throwaway git worktree instead of the project')
     isolation.add_argument('--no-worktree', action='store_true',
-                           help='Edit the project directly instead of in a throwaway git worktree')
+                           help='Edit the project directly (the default)')
     parser.add_argument('--preflight-only', action='store_true')
     parser.add_argument('--auto', action='store_true', help='Approve non-denied OpenCode actions')
     parser.add_argument('--dry-run', action='store_true')
@@ -263,7 +263,7 @@ def main():
         command.append('--auto')
     if args.dry_run:
         print(json.dumps({'cwd': str(directory), 'command': command, 'verify': args.verify,
-                          'worktree': 'off' if args.no_worktree else 'required' if args.worktree else 'auto'}, indent=2))
+                          'worktree': 'required' if args.worktree else 'off'}, indent=2))
         return 0
     run_dir = Path(tempfile.mkdtemp(prefix='opencode-delegate-'))
     (run_dir / 'scratchpad').mkdir(mode=0o700)
@@ -280,26 +280,18 @@ def main():
         return 0
     environment = dict(os.environ, OPENCODE_WORKER_SCRATCHPAD=str(run_dir / 'scratchpad'),
                        PYTHONDONTWRITEBYTECODE='1')
-    # Worktree isolation is the default; projects that can't use it (no git repo or
-    # no commit yet) fall back to direct edits, which the summary records.
+    # Workers edit the project directly unless --worktree asks for isolation.
     tree = None
     direct = None
     work_dir = directory
-    if args.no_worktree:
-        direct = {'status': 'not_used', 'note': '--no-worktree: the worker edited the project directly.'}
+    if not args.worktree:
+        direct = {'status': 'not_used', 'note': 'The worker edited the project directly.'}
     else:
         try:
             tree = worktree.create(directory, run_dir)
-        except worktree.NotARepository as exc:
-            if args.worktree:
-                (run_dir / 'events.jsonl').touch()
-                print(f'Worktree required but unavailable: {exc}')
-                return finish(run_dir, 2, 'worktree_error')
-            direct = {'status': 'not_used',
-                      'note': f'No worktree ({exc}); the worker edited the project directly.'}
         except worktree.WorktreeError as exc:
             (run_dir / 'events.jsonl').touch()
-            print(f'Worktree setup failed: {exc}. Fix it, or pass --no-worktree to edit directly.')
+            print(f'Worktree setup failed: {exc}. Drop --worktree to edit directly.')
             return finish(run_dir, 2, 'worktree_error')
     if tree:
         work_dir = Path(tree['path']) / tree['subdir']

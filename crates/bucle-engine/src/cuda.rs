@@ -1159,6 +1159,7 @@ pub struct CudaState<'a> {
     tail_skip: Option<usize>,
     loopcd: Option<f32>,
     recorded_routes: Option<Vec<usize>>,
+    cached_decode_steps: usize,
     uncached_stats: CacheStats,
     timing: Timing,
     /// While verifying: the chunk's start position and its convolution inputs.
@@ -1192,7 +1193,7 @@ impl Device {
     fn slot(
         &self,
         model: &Model,
-        layer: &Layer,
+        (layer, sliding_rows): (&Layer, usize),
         context: ContextCapacity<'_>,
         format: KvFormat,
         indices: Option<&[u32]>,
@@ -1201,9 +1202,7 @@ impl Device {
         // A chunk appends all K/V before attention, so leave room for its
         // future positions without evicting keys needed by its first token.
         let context = if layer.sliding {
-            let ring = context
-                .limit
-                .min(model.config.window + PREFILL_CHUNK_MAX - 1);
+            let ring = context.limit.min(sliding_rows);
             ContextCapacity {
                 limit: ring,
                 page_rows: ring,
@@ -2563,6 +2562,9 @@ impl<'a> CudaState<'a> {
         let embedding_norm = device.stream.clone_htod(&model.embedding_norm)?;
         let output_norm = device.stream.clone_htod(&model.output_norm)?;
         let output_query = device.stream.clone_htod(&model.output_query)?;
+        let sliding_rows = plan
+            .sliding_rows
+            .unwrap_or(config.window + PREFILL_CHUNK_MAX - 1);
         let slots = model
             .schedule
             .physical_by_slot()
@@ -2595,7 +2597,7 @@ impl<'a> CudaState<'a> {
                 device
                     .slot(
                         model,
-                        layer,
+                        (layer, sliding_rows),
                         context,
                         format,
                         indices,
@@ -2658,6 +2660,7 @@ impl<'a> CudaState<'a> {
             tail_skip: None,
             loopcd: None,
             recorded_routes: None,
+            cached_decode_steps: 0,
             uncached_stats: CacheStats::default(),
             timing,
             pending: None,
@@ -3032,6 +3035,10 @@ impl<'a> CudaState<'a> {
         self.recorded_routes = Some(Vec::new());
     }
 
+    pub fn cached_decode_steps(&self) -> usize {
+        self.cached_decode_steps
+    }
+
     pub fn take_routes(&mut self) -> Vec<usize> {
         self.recorded_routes.take().unwrap_or_default()
     }
@@ -3317,6 +3324,7 @@ impl<'a> CudaState<'a> {
     }
 
     fn decode_chunk(&mut self, mut run: ChunkRun, output: &mut Output) -> Result<()> {
+        self.cached_decode_steps += 1;
         let model = self.model;
         let position = run.position;
         let mut cache = self
@@ -5018,6 +5026,76 @@ mod tests {
             &[0; 3],
             &[0; 3]
         )?);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires the Inkling 2 Mini GGUF and a CUDA device"]
+    fn wrapped_sliding_ring_matches_unwrapped_ring() -> Result<()> {
+        let path =
+            std::env::var_os("BUCLE_TEST_MODEL").context("set BUCLE_TEST_MODEL to the GGUF")?;
+        let model = Model::load(path)?;
+        let ring = model.config.window + PREFILL_CHUNK_MAX - 1;
+        let pattern = [13225, 11, 2375, 0, 198, 47, 787, 4328];
+        let tokens: Vec<usize> = pattern.iter().copied().cycle().take(ring + 700).collect();
+        let (prompt, tail) = tokens.split_at(ring + 100);
+        let limit = tokens.len() + 16;
+        let page_rows = ATTEND_SPLIT as usize;
+        for format in [KvFormat::F32, KvFormat::F16] {
+            let run = |sliding_rows: Option<usize>| -> Result<(Vec<u32>, bool)> {
+                let mut plan =
+                    KvPlan::with_page_rows(limit, vec![0; page_count(limit, page_rows)], page_rows);
+                plan.sliding_rows = sliding_rows;
+                let mut state = CudaState::with_page_plan(
+                    &model,
+                    plan,
+                    page_count(limit, page_rows),
+                    false,
+                    (&[0], &[0]),
+                    format,
+                    (AttentionFormat::Q8, PrefillActivations::F32),
+                )?;
+                let wraps = state
+                    .stage
+                    .slots
+                    .iter()
+                    .any(|slot| slot.sliding && (slot.kv.capacity as usize) < tokens.len());
+                let mut bits = Vec::new();
+                let mut record = |row: Vec<f32>| bits.extend(row.into_iter().map(f32::to_bits));
+                for piece in prompt.chunks(500) {
+                    record(state.prefill_last(piece)?);
+                }
+                state.checkpoint()?;
+                for replay in [false, true] {
+                    record(state.decode(47)?);
+                    for row in state.verify(&[787, 4328, 13225, 11])? {
+                        record(row);
+                    }
+                    state.commit(2)?;
+                    record(state.decode(2375)?);
+                    if !replay {
+                        state.rewind()?;
+                        assert_eq!(state.position, prompt.len());
+                    }
+                }
+                for piece in tail.chunks(300) {
+                    record(state.prefill_last(piece)?);
+                }
+                record(state.decode(198)?);
+                Ok((bits, wraps))
+            };
+            let (wrapped, wraps) = run(None)?;
+            assert!(wraps, "{format:?} default sliding ring did not wrap");
+            let (reference, reference_wraps) = run(Some(limit))?;
+            assert!(
+                !reference_wraps,
+                "{format:?} reference sliding ring wrapped"
+            );
+            assert!(
+                wrapped == reference,
+                "{format:?} physical sliding ring wrap changed logit bits"
+            );
+        }
         Ok(())
     }
 

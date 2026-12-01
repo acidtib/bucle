@@ -7,16 +7,21 @@ Run these from the workspace root after
 
 - `tools/compare/gates.sh MODEL ORACLE_DIR OUT [CASE ...]`: pinned CUDA gates against the FP32 CPU
   oracle with the expert cache off, on with two cards and on with one card. Default cases are
-  short, second, trace and decode. Missing oracle dumps are generated first (about four minutes);
-  existing ones are reused. Exits nonzero on a failed gate.
+  short, second, trace and decode. Oracle dumps are reused only when their manifest matches the
+  binary, model, experts and command; otherwise they are regenerated (about four minutes). With
+  `wrap`, it also runs a CUDA test whose sliding ring physically wraps through prefill, decode,
+  verify and rewind, compared bit for bit with a ring that never wraps (about ten minutes on one
+  card). Exits nonzero on a failed gate.
 - `tools/compare/bench.sh ROUNDS MODEL [BUCLE ...]`: the opencode prompt (8,451 tokens) with 128
-  decode steps, one card then two, alternating the binaries given. The prompt IDs default to
+  decode steps, one card then two, alternating the binaries given. Exits nonzero when a run fails
+  or prints no prefill or decode line. The prompt IDs default to
   `compare-output/bench/opencode.ids` (a local recording, not committed because it holds local
   paths); set `BENCH_IDS` to use another file.
 - `tools/compare/quality.sh REFERENCE_GGUF OUT GGUF ...`: mean KL and top-1 agreement of each GGUF
   against the reference on 2,000 teacher-forced tokens of prose, code and agent text, with F32
   prefill activations so only the weights differ. The agent text defaults to
-  `compare-output/m78/agent.txt` (local); set `AGENT_TEXT` to use another file.
+  `compare-output/m78/agent.txt` (local); set `AGENT_TEXT` to use another file. Exits nonzero
+  when any run or comparison fails, and never prints a result left over from an earlier run.
 
 When a change should not alter numerics, compare the new dumps with `cmp` against the previous
 build's instead of rerunning the oracle.
@@ -185,10 +190,15 @@ the CPU oracle dumps its own expert IDs with `--dump-routes`. The CUDA run
 pins those IDs with `--routes` and writes back its selected IDs to check
 their order exactly. The gates use maximum relative L2 per row
 (`||cuda - cpu|| / max(||cpu||, 1e-12)`) below `1e-4` and identical logit
-argmax. The per-visit trace and the wrap case allow `2e-4`: prefill runs many
+argmax. The `logits` command sizes the ring to the prompt, so the wrap case
+crosses the attention window but never reuses a ring row; the CUDA ring test in
+`gates.sh` covers the physical wrap. The per-visit trace and the wrap case allow `2e-4`: prefill runs many
 expert routes in GPU summation order, which drifts from the CPU oracle on a few
 sensitive rows (issue #30). Decode also compares GPU cached logits to GPU full recompute
-on the same token IDs. Unpinned logit and routing differences are diagnostic
+on the same token IDs. Route recording disables the cached decode path that
+`serve` uses, so decode also runs pinned without recording and must match the
+oracle and the recorded run; with the expert cache on, the run must report
+every step on the cached path. Unpinned logit and routing differences are diagnostic
 only. Each route difference reports both rank-order and expert-set changes.
 
 The gates run `--kv-format f32`, the exact path with the same templated kernels.
@@ -202,8 +212,9 @@ unpinned chat mean KL 2.4e-3, top-1 97.3%; wrap 1.4e-3, 100%; decode 1.4e-4,
 100%.
 
 To run a subset, use `--cases short second trace decode`, for example.
-`--reuse-cpu` skips regenerating existing CPU dumps. Use it only for the
-same binary, model and prompts. The full run uses about 2.7 GB for dumps.
+`--reuse-cpu` reuses a CPU dump only when the manifest written after its
+successful run matches the SHA-256 of the binary, model and experts and the
+exact command; any change regenerates it. The full run uses about 2.7 GB for dumps.
 
 To check sequence reset, decode a short prompt, abandon an uncommitted
 verification chunk, reset, and decode the same prompt again on the same state.

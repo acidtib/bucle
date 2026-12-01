@@ -190,10 +190,11 @@ trait Inference {
     fn verify(&mut self, ids: &[usize]) -> Result<Vec<Vec<f32>>>;
     fn commit(&mut self, accepted: usize) -> Result<()>;
     fn draft(&mut self, anchor: usize, count: usize) -> Result<Option<Vec<usize>>>;
+    fn cached_decode_steps(&self) -> usize;
 }
 
 macro_rules! inference {
-    ($state:ty, $prefill_last:expr, $profile:expr, $verify:expr, $commit:expr, $draft:expr) => {
+    ($state:ty, $prefill_last:expr, $profile:expr, $verify:expr, $commit:expr, $draft:expr, $cached:expr) => {
         impl Inference for $state {
             fn force_routes(&mut self, ids: &[i32]) -> Result<()> {
                 self.force_routes(ids)
@@ -228,6 +229,9 @@ macro_rules! inference {
             fn draft(&mut self, anchor: usize, count: usize) -> Result<Option<Vec<usize>>> {
                 ($draft)(self, anchor, count)
             }
+            fn cached_decode_steps(&self) -> usize {
+                ($cached)(self)
+            }
         }
     };
 }
@@ -239,7 +243,8 @@ inference!(
     |_: &mut State<'_>, _| Ok(()),
     |_: &mut State<'_>, _: &[usize]| bail!("--speculate requires --device cuda"),
     |_: &mut State<'_>, _| bail!("--speculate requires --device cuda"),
-    |_: &mut State<'_>, _, _| Ok(None)
+    |_: &mut State<'_>, _, _| Ok(None),
+    |_: &State<'_>| 0
 );
 #[cfg(feature = "cuda")]
 inference!(
@@ -254,7 +259,8 @@ inference!(
         } else {
             Ok(None)
         }
-    }
+    },
+    bucle_engine::cuda::CudaState::cached_decode_steps
 );
 
 /// Prompt-lookup drafts: the tokens that followed the latest earlier occurrence of the
@@ -619,6 +625,11 @@ fn run(command: &Command, input: &Input, state: &mut impl Inference) -> Result<(
                     state.report_phase("decode")?;
                 }
             }
+            eprintln!(
+                "cached decode path: {} of {} steps",
+                state.cached_decode_steps(),
+                decoded_ids.len()
+            );
             if let Some(path) = &decode_tokens.dump_decode_tokens {
                 let ids = decoded_ids
                     .iter()

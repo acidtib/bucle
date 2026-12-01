@@ -26,6 +26,7 @@ pub struct KvPlan {
     /// Device ordinal for each page, in order of increasing position.
     pub page_devices: Vec<KvLocation>,
     pub(super) page_rows: usize,
+    pub(super) sliding_rows: Option<usize>,
 }
 
 impl KvPlan {
@@ -38,6 +39,7 @@ impl KvPlan {
             limit,
             page_devices,
             page_rows: KV_PAGE,
+            sliding_rows: None,
         }
     }
 
