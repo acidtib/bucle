@@ -1,6 +1,7 @@
 //! Node identity, signed pool membership, and transport-independent enrollment.
 
 mod identity;
+pub mod link;
 mod membership;
 pub mod net;
 mod owner;
