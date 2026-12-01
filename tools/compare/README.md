@@ -22,6 +22,16 @@ Run these from the workspace root after
   prefill activations so only the weights differ. The agent text defaults to
   `compare-output/m78/agent.txt` (local); set `AGENT_TEXT` to use another file. Exits nonzero
   when any run or comparison fails, and never prints a result left over from an earlier run.
+- `tools/compare/run_tasks.py MODEL OUT [--config NAME=FLAGS ...] [--set code|agent|all]`: pass
+  rates on tasks, for options that change the output (`--loopcd`, `--tail-skip`, K/V formats,
+  quants), where KL cannot say whether answers got better or worse. Each config starts its own
+  `bucle serve` with those flags. The code set (`tasks/code_tasks.py`, 41 problems written for
+  Bucle, no download) asks for one function or class at temperature 0 and runs hidden tests on
+  the reply. The agent set (`tasks/agent_tasks.py`, 6 tasks) puts a small repository in a temp
+  directory, runs `opencode run` against the server, and checks the end state, failing a task
+  whose protected files changed. Replies and transcripts land in `OUT/NAME.jsonl`. Greedy
+  replies from `serve` vary between runs ([#108](https://github.com/acidtib/bucle/issues/108)),
+  so run the baseline twice and read differences smaller than its run-to-run spread as noise.
 
 - `tools/compare/route_table.py ROUTES --visits 48 --top 8 --experts 128 --decode N OUT`: turns a
   `--dump-routes` file into the per-visit expert histogram `bucle plan` reads
