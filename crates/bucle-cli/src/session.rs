@@ -310,8 +310,12 @@ impl<'model> Session<'model> {
         } else {
             0
         });
+        let mut greedy = None;
         while generated < max_tokens && !stopped {
-            let anchor = sampler.sample(&logits)?;
+            let anchor = match greedy.take() {
+                Some(id) => id,
+                None => sampler.sample(&logits)?,
+            };
             let want = depth.want(max_tokens - generated - 1);
             let drafts = if want > 0 && anchor != end {
                 self.state.draft(anchor, want)?
@@ -344,9 +348,16 @@ impl<'model> Session<'model> {
                 self.cached.push(anchor);
                 stopped =
                     anchor == end || output.token(self.tokenizer.piece(anchor)?, &mut event)?;
-                logits = self.state.decode(anchor)?;
+                if sampler.greedy() {
+                    greedy = Some(self.state.decode_greedy(anchor)?);
+                } else {
+                    logits = self.state.decode(anchor)?;
+                }
                 depth.record(0, 0);
             }
+        }
+        if greedy.is_some() {
+            logits = self.state.greedy_logits()?;
         }
         // A length limit can cut a tool block short; return what it held as text.
         output.abandon(&mut event)?;

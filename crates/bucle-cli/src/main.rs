@@ -196,6 +196,7 @@ trait Inference {
     fn prefill(&mut self, ids: &[usize]) -> Result<Vec<Vec<f32>>>;
     fn prefill_last(&mut self, ids: &[usize]) -> Result<Vec<f32>>;
     fn decode(&mut self, id: usize) -> Result<Vec<f32>>;
+    fn decode_greedy(&mut self, id: usize) -> Result<usize>;
     fn report_phase(&mut self, phase: &str) -> Result<()>;
     fn verify(&mut self, ids: &[usize]) -> Result<Vec<Vec<f32>>>;
     fn commit(&mut self, accepted: usize) -> Result<()>;
@@ -204,7 +205,7 @@ trait Inference {
 }
 
 macro_rules! inference {
-    ($state:ty, $prefill_last:expr, $profile:expr, $verify:expr, $commit:expr, $draft:expr, $cached:expr) => {
+    ($state:ty, $prefill_last:expr, $greedy:expr, $profile:expr, $verify:expr, $commit:expr, $draft:expr, $cached:expr) => {
         impl Inference for $state {
             fn force_routes(&mut self, ids: &[i32]) -> Result<()> {
                 self.force_routes(ids)
@@ -226,6 +227,9 @@ macro_rules! inference {
             }
             fn decode(&mut self, id: usize) -> Result<Vec<f32>> {
                 self.decode(id)
+            }
+            fn decode_greedy(&mut self, id: usize) -> Result<usize> {
+                ($greedy)(self, id)
             }
             fn report_phase(&mut self, phase: &str) -> Result<()> {
                 ($profile)(self, phase)
@@ -250,6 +254,7 @@ inference!(
     State<'_>,
     // The CPU state projects every row anyway; keep the last one for bench.
     |state: &mut State<'_>, ids: &[usize]| { state.prefill(ids)?.pop().context("empty prefill") },
+    |state: &mut State<'_>, id| Sampler::argmax(&state.decode(id)?),
     |_: &mut State<'_>, _| Ok(()),
     |_: &mut State<'_>, _: &[usize]| bail!("--speculate requires --device cuda"),
     |_: &mut State<'_>, _| bail!("--speculate requires --device cuda"),
@@ -260,6 +265,7 @@ inference!(
 inference!(
     bucle_engine::cuda::CudaState<'_>,
     bucle_engine::cuda::CudaState::prefill_last,
+    bucle_engine::cuda::CudaState::decode_greedy,
     bucle_engine::cuda::CudaState::report_phase,
     bucle_engine::cuda::CudaState::verify,
     bucle_engine::cuda::CudaState::commit,
@@ -589,10 +595,9 @@ fn run(command: &Command, input: &Input, state: &mut impl Inference) -> Result<(
                     };
                     context.pop();
                     if drafts.is_empty() {
-                        let row = state.decode(next)?;
                         decoded_ids.push(next);
                         context.push(next);
-                        next = Sampler::argmax(&row)?;
+                        next = state.decode_greedy(next)?;
                         passes += 1;
                         depth.record(0, 0);
                         continue;
@@ -620,12 +625,17 @@ fn run(command: &Command, input: &Input, state: &mut impl Inference) -> Result<(
                     "speculation: {passes} passes, {drafted} drafted, {accepted_drafts} accepted"
                 );
             }
+            let mut greedy = None;
             for step in 0..if speculate > 0 { 0 } else { *steps } {
-                ensure!(
-                    logits.iter().all(|value| value.is_finite()),
-                    "non-finite logits"
-                );
+                if greedy.is_none() {
+                    ensure!(
+                        logits.iter().all(|value| value.is_finite()),
+                        "non-finite logits"
+                    );
+                }
                 let id = if let Some(&id) = replay.get(step) {
+                    id
+                } else if let Some(id) = greedy.take() {
                     id
                 } else {
                     logits
@@ -638,8 +648,10 @@ fn run(command: &Command, input: &Input, state: &mut impl Inference) -> Result<(
                         .0
                 };
                 decoded_ids.push(id);
-                logits = state.decode(id)?;
-                if !bench {
+                if bench {
+                    greedy = Some(state.decode_greedy(id)?);
+                } else {
+                    logits = state.decode(id)?;
                     write_row(&mut output, &logits, input.binary)?;
                 }
             }

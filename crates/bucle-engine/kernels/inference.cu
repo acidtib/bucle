@@ -3530,6 +3530,57 @@ extern "C" __global__ void expert_subtotal(
     out[size_t(token) * width + column] = sum;
 }
 
+__device__ __forceinline__ int total_order_key(float value) {
+    const int bits = __float_as_int(value);
+    return bits ^ ((bits >> 31) & 0x7fffffff);
+}
+
+extern "C" __global__ void greedy_argmax(const float *logits, uint count, uint *out) {
+    __shared__ int keys[1024];
+    __shared__ uint ids[1024];
+    __shared__ uint nonfinite;
+    const uint lane = threadIdx.x;
+    if (lane == 0) nonfinite = 0;
+    __syncthreads();
+    int best_key = 0;
+    uint best = 0xffffffffu;
+    bool bad = false;
+    for (uint index = lane; index < count; index += blockDim.x) {
+        const float value = logits[index];
+        if (!isfinite(value)) {
+            bad = true;
+            continue;
+        }
+        const int key = total_order_key(value);
+        if (best == 0xffffffffu || key > best_key) {
+            best_key = key;
+            best = index;
+        }
+    }
+    if (bad) atomicOr(&nonfinite, 1u);
+    keys[lane] = best_key;
+    ids[lane] = best;
+    __syncthreads();
+    for (uint stride = blockDim.x / 2; stride > 0; stride /= 2) {
+        if (lane < stride) {
+            const uint other = ids[lane + stride];
+            const int other_key = keys[lane + stride];
+            const uint mine = ids[lane];
+            if (other != 0xffffffffu &&
+                (mine == 0xffffffffu || other_key > keys[lane] ||
+                 (other_key == keys[lane] && other < mine))) {
+                keys[lane] = other_key;
+                ids[lane] = other;
+            }
+        }
+        __syncthreads();
+    }
+    if (lane == 0) {
+        out[0] = ids[0];
+        out[1] = nonfinite;
+    }
+}
+
 extern "C" __global__ void expert_scatter(
     const float *input, const uint *ranks, float *out, uint offset, uint width
 ) {

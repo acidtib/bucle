@@ -801,6 +801,34 @@ impl Chunk {
 /// the slot's four convolutions, and that convolution's input rows.
 type PendingRows = Vec<(usize, usize, Vector)>;
 
+fn launch_greedy_argmax(device: &Device, logits: &Vector, count: usize) -> Result<CudaSlice<u32>> {
+    let count = u32::try_from(count).context("vocabulary outside u32")?;
+    let mut found = device.buffer::<u32>(2)?;
+    launch!(
+        device,
+        greedy_argmax,
+        LaunchConfig {
+            grid_dim: (1, 1, 1),
+            block_dim: (1024, 1, 1),
+            shared_mem_bytes: 0,
+        },
+        logits,
+        &count,
+        &mut found
+    );
+    Ok(found)
+}
+
+fn greedy_token(found: &[u32], count: usize) -> Result<usize> {
+    let &[id, nonfinite] = found else {
+        bail!("greedy argmax result size");
+    };
+    ensure!(nonfinite == 0, "non-finite logits");
+    let id = id as usize;
+    ensure!(id < count, "empty logits");
+    Ok(id)
+}
+
 /// Which logit rows a run returns.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Logits {
@@ -810,12 +838,14 @@ enum Logits {
     Last,
     /// None from this chunk (an earlier chunk of a `Last` run, or a trace).
     Skip,
+    Greedy,
 }
 
 #[derive(Default)]
 struct Output {
     logits: Vec<Vec<f32>>,
     trace: Vec<Vec<Vec<f32>>>,
+    greedy: Option<(usize, Vector)>,
 }
 
 struct ExpertBuffers {
@@ -1163,6 +1193,7 @@ pub struct CudaState<'a> {
     placement: Placement,
     kv_bytes_per_token: usize,
     forced_routes: Option<Routes>,
+    greedy_logits: Option<Vector>,
     tail_skip: Option<usize>,
     loopcd: Option<f32>,
     recorded_routes: Option<Vec<usize>>,
@@ -2667,6 +2698,7 @@ impl<'a> CudaState<'a> {
             placement,
             kv_bytes_per_token,
             forced_routes: None,
+            greedy_logits: None,
             tail_skip: None,
             loopcd: None,
             recorded_routes: None,
@@ -2741,6 +2773,7 @@ impl<'a> CudaState<'a> {
 
     /// Starts a fresh sequence without reloading weights or evicting cached experts.
     pub fn reset(&mut self) -> Result<()> {
+        self.greedy_logits = None;
         // K/V rows are overwritten before use and attention cannot read past the new position.
         // Convolution, in contrast, reads its short history even at the start of a sequence.
         for slot in &mut self.stage.slots {
@@ -2879,6 +2912,7 @@ impl<'a> CudaState<'a> {
     /// Returns to the last checkpoint without reloading weights or evicting cached
     /// experts. The checkpoint stays valid, so the sequence can return to it again.
     pub fn rewind(&mut self) -> Result<()> {
+        self.greedy_logits = None;
         let checkpoint = self
             .checkpoint
             .as_ref()
@@ -3013,6 +3047,7 @@ impl<'a> CudaState<'a> {
 
     /// Keeps the first `accepted` tokens of the last `verify`.
     pub fn commit(&mut self, accepted: usize) -> Result<()> {
+        self.greedy_logits = None;
         let (start, rows) = self.pending.take().context("commit without verify")?;
         ensure!(
             accepted >= 1 && start + accepted <= self.position,
@@ -3133,7 +3168,27 @@ impl<'a> CudaState<'a> {
     }
 
     pub fn decode(&mut self, id: usize) -> Result<Vec<f32>> {
-        let mut output = self.run(&[id], false, Logits::All, true)?;
+        let mut output = self.decode_run(id, Logits::All)?;
+        output.logits.pop().context("missing decoded token")
+    }
+
+    pub fn decode_greedy(&mut self, id: usize) -> Result<usize> {
+        let output = self.decode_run(id, Logits::Greedy)?;
+        let (next, logits) = output.greedy.context("missing greedy token")?;
+        self.greedy_logits = Some(logits);
+        Ok(next)
+    }
+
+    pub fn greedy_logits(&self) -> Result<Vec<f32>> {
+        let logits = self
+            .greedy_logits
+            .as_ref()
+            .context("no greedy decode since the last call")?;
+        Ok(self.stage.pool.primary().stream.clone_dtoh(logits)?)
+    }
+
+    fn decode_run(&mut self, id: usize, logits: Logits) -> Result<Output> {
+        let output = self.run(&[id], false, logits, true)?;
         // The decode worker has joined after issuing this token's uploads. The
         // per-visit decode path has also issued all its admissions by this point.
         if self.pending.is_none()
@@ -3145,7 +3200,7 @@ impl<'a> CudaState<'a> {
             }
             return Err(error);
         }
-        output.logits.pop().context("missing decoded token")
+        Ok(output)
     }
 
     pub fn trace(&mut self, ids: &[usize]) -> Result<Vec<Vec<Vec<f32>>>> {
@@ -3159,6 +3214,7 @@ impl<'a> CudaState<'a> {
         logits: Logits,
         allow_tail_skip: bool,
     ) -> Result<Output> {
+        self.greedy_logits = None;
         if let Some(decode) = &self.stage.decode_hits {
             decode.ensure_usable()?;
         }
@@ -3329,7 +3385,7 @@ impl<'a> CudaState<'a> {
         let mut output = Output::default();
         let chunks: Vec<&[usize]> = ids.chunks(chunk_tokens).collect();
         let rows = |index: usize| match logits {
-            Logits::Last if index + 1 < chunks.len() => Logits::Skip,
+            Logits::Last | Logits::Greedy if index + 1 < chunks.len() => Logits::Skip,
             rows => rows,
         };
         let visits = self.model.schedule.visits().len();
@@ -4564,7 +4620,7 @@ impl<'a> CudaState<'a> {
             )?;
             let projected = match rows {
                 Logits::All => Some((hidden, chunk.batch)),
-                Logits::Last => {
+                Logits::Last | Logits::Greedy => {
                     let width = width as usize;
                     let last = hidden
                         .try_slice((batch - 1) * width..batch * width)
@@ -4583,14 +4639,24 @@ impl<'a> CudaState<'a> {
                     config.vocab as u32,
                     config.softcap,
                 )?;
-                let transfer = timing.event(device)?;
-                let host = device.stream.clone_dtoh(&logits)?;
-                let end = timing.event(device)?;
-                timing.dense += Timing::seconds(&start, &transfer)?;
-                timing.transfers += Timing::seconds(&transfer, &end)?;
-                output
-                    .logits
-                    .extend(host.chunks_exact(config.vocab).map(<[f32]>::to_vec));
+                if rows == Logits::Greedy {
+                    let found = launch_greedy_argmax(device, &logits, config.vocab)?;
+                    let transfer = timing.event(device)?;
+                    let host = device.stream.clone_dtoh(&found)?;
+                    let end = timing.event(device)?;
+                    timing.dense += Timing::seconds(&start, &transfer)?;
+                    timing.transfers += Timing::seconds(&transfer, &end)?;
+                    output.greedy = Some((greedy_token(&host, config.vocab)?, logits));
+                } else {
+                    let transfer = timing.event(device)?;
+                    let host = device.stream.clone_dtoh(&logits)?;
+                    let end = timing.event(device)?;
+                    timing.dense += Timing::seconds(&start, &transfer)?;
+                    timing.transfers += Timing::seconds(&transfer, &end)?;
+                    output
+                        .logits
+                        .extend(host.chunks_exact(config.vocab).map(<[f32]>::to_vec));
+                }
             } else {
                 let end = timing.event(device)?;
                 timing.dense += Timing::seconds(&start, &end)?;
@@ -5142,6 +5208,82 @@ mod tests {
             &[0; 3],
             &[0; 3]
         )?);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a CUDA device"]
+    fn greedy_argmax_breaks_ties_low_and_rejects_nonfinite() -> Result<()> {
+        let device = Device::new(0)?;
+        let pick = |values: &[f32]| -> Result<Result<usize>> {
+            let logits = device.stream.clone_htod(values)?;
+            let found = launch_greedy_argmax(&device, &logits, values.len())?;
+            Ok(greedy_token(
+                &device.stream.clone_dtoh(&found)?,
+                values.len(),
+            ))
+        };
+        let host = |values: &[f32]| {
+            values
+                .iter()
+                .enumerate()
+                .max_by(|(left_id, left), (right_id, right)| {
+                    left.total_cmp(right).then(right_id.cmp(left_id))
+                })
+                .map(|(id, _)| id)
+        };
+        let mut wide: Vec<f32> = (0..200_058)
+            .map(|i| ((i * 7919) % 1000) as f32 * 0.01)
+            .collect();
+        wide[150_000] = 12.5;
+        wide[199_999] = 12.5;
+        let cases: [&[f32]; 5] = [
+            &[1.0, 3.0, -0.0, 3.0, 0.0],
+            &[-0.0, 0.0],
+            &[0.0, -0.0],
+            &[-5.0, -5.0, -7.0],
+            &wide,
+        ];
+        for values in cases {
+            assert_eq!(Some(pick(values)??), host(values));
+        }
+        assert!(pick(&[1.0, f32::NAN, 2.0])?.is_err());
+        assert!(pick(&[1.0, f32::INFINITY])?.is_err());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires the Inkling 2 Mini GGUF and a CUDA device"]
+    fn greedy_decode_matches_host_argmax_of_the_same_row() -> Result<()> {
+        let path =
+            std::env::var_os("BUCLE_TEST_MODEL").context("set BUCLE_TEST_MODEL to the GGUF")?;
+        let model = Model::load(path)?;
+        let mut plain = CudaState::with_expert_cache(&model, 16, false, &[512])?;
+        let mut greedy = CudaState::with_expert_cache(&model, 16, false, &[512])?;
+        let prompt = [13225, 11, 2375];
+        let first = plain.prefill_last(&prompt)?;
+        greedy.prefill_last(&prompt)?;
+        let argmax = |row: &[f32]| {
+            row.iter()
+                .enumerate()
+                .max_by(|(left_id, left), (right_id, right)| {
+                    left.total_cmp(right).then(right_id.cmp(left_id))
+                })
+                .map(|(id, _)| id)
+                .context("empty row")
+        };
+        let mut next = argmax(&first)?;
+        for _ in 0..6 {
+            let row = plain.decode(next)?;
+            let picked = greedy.decode_greedy(next)?;
+            let kept = greedy.greedy_logits()?;
+            let bits = |values: &[f32]| values.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+            assert_eq!(bits(&kept), bits(&row));
+            assert_eq!(picked, argmax(&row)?);
+            next = picked;
+        }
+        greedy.reset()?;
+        assert!(greedy.greedy_logits().is_err());
         Ok(())
     }
 

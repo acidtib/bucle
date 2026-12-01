@@ -208,6 +208,7 @@ kernels!(
     decode_merge,
     decode_signal,
     chunk_merge,
+    greedy_argmax,
 );
 
 impl Device {
