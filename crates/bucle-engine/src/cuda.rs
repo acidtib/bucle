@@ -1563,6 +1563,15 @@ impl Device {
                 &self.experts_batch_iq3xxs,
                 &self.experts_tiled_iq3xxs,
             ),
+            KIND_Q5_K => (
+                if shared_input {
+                    &self.experts_shared_q5k
+                } else {
+                    &self.experts_q5k
+                },
+                &self.experts_batch_q5k,
+                &self.experts_tiled_q5k,
+            ),
             KIND_MX8_REPACKED => (
                 if shared_input {
                     &self.experts_shared_mx8r
@@ -1610,6 +1619,7 @@ impl Device {
                 KIND_IQ2_XS => Some(&self.experts_tiled_iq2xs_dp4a),
                 KIND_IQ2_S => Some(&self.experts_tiled_iq2s_dp4a),
                 KIND_IQ3_XXS => Some(&self.experts_tiled_iq3xxs_dp4a),
+                KIND_Q5_K => Some(&self.experts_tiled_q5k_dp4a),
                 _ => None,
             };
             if let Some(kernel) = dp4a {
@@ -5949,41 +5959,47 @@ mod tests {
         device.prefill_activations = PrefillActivations::Q8;
         let (first, second, rows) = (69u32, 17u32, 67usize);
         let batch = first + second;
-        for (kind, width) in [(Kind::Q8, 1152), (Kind::Nv4, 96)]
+        for (kind, width) in [(Kind::Q8, 1152), (Kind::Nv4, 96), (Kind::Q5K, 512)]
             .into_iter()
             .chain(SMALL_IQ.map(|kind| (kind, 512)))
         {
             let values = samples(71, width * rows);
-            let raw = small_iq_bytes(kind, &values).unwrap_or_else(|| {
-                let mut raw = Vec::new();
-                for (r, values) in values.chunks_exact(width).enumerate() {
-                    if matches!(kind, Kind::Q8) {
-                        for block in values.as_chunks::<32>().0 {
-                            raw.extend(f16::from_f32(block[0] * 0.01).to_le_bytes());
-                            raw.extend(block.iter().map(|x| (x * 128.0) as i8 as u8));
-                        }
-                    } else {
-                        raw.extend((0.5_f32 + r as f32 * 0.03).to_le_bytes());
-                        for block in values.as_chunks::<16>().0 {
-                            raw.push(((block[0].abs() * 128.0) as u8).min(126));
-                            let nibble = |x: f32| ((x + 1.0) * 8.0) as u8 & 15;
-                            raw.extend(
-                                block
-                                    .as_chunks::<2>()
-                                    .0
-                                    .iter()
-                                    .map(|&[a, b]| nibble(a) | (nibble(b) << 4)),
-                            );
+            let k_quant =
+                matches!(kind, Kind::Q5K).then(|| k_dense_bytes(width, rows, 176, &[0, 2]));
+            let raw = k_quant
+                .or_else(|| small_iq_bytes(kind, &values))
+                .unwrap_or_else(|| {
+                    let mut raw = Vec::new();
+                    for (r, values) in values.chunks_exact(width).enumerate() {
+                        if matches!(kind, Kind::Q8) {
+                            for block in values.as_chunks::<32>().0 {
+                                raw.extend(f16::from_f32(block[0] * 0.01).to_le_bytes());
+                                raw.extend(block.iter().map(|x| (x * 128.0) as i8 as u8));
+                            }
+                        } else {
+                            raw.extend((0.5_f32 + r as f32 * 0.03).to_le_bytes());
+                            for block in values.as_chunks::<16>().0 {
+                                raw.push(((block[0].abs() * 128.0) as u8).min(126));
+                                let nibble = |x: f32| ((x + 1.0) * 8.0) as u8 & 15;
+                                raw.extend(
+                                    block
+                                        .as_chunks::<2>()
+                                        .0
+                                        .iter()
+                                        .map(|&[a, b]| nibble(a) | (nibble(b) << 4)),
+                                );
+                            }
                         }
                     }
-                }
-                raw
-            });
+                    raw
+                });
             let raw_len = raw.len();
             let (tensor, raw, matrix) = expert_fixture(&device, kind, (width, rows), raw)?;
             // The independent CPU decoder includes the expert factor and the
             // sub-block scales. Dequantized IQ weights differ only by FP32 rounding.
-            let iq_weights = is_small_iq(kind).then(|| tensor.values(&raw)).transpose()?;
+            let iq_weights = (is_small_iq(kind) || matches!(kind, Kind::Q5K))
+                .then(|| tensor.values(&raw))
+                .transpose()?;
             let raw = &raw[..raw_len];
             let input = samples(73, batch as usize * width);
             let expected: Vec<f64> = input
@@ -6051,6 +6067,7 @@ mod tests {
                 Kind::Iq2Xs => "experts_tiled_iq2xs_dp4a",
                 Kind::Iq2S => "experts_tiled_iq2s_dp4a",
                 Kind::Iq3Xxs => "experts_tiled_iq3xxs_dp4a",
+                Kind::Q5K => "experts_tiled_q5k_dp4a",
                 _ => unreachable!(),
             };
             assert_prefill_dot(
@@ -6263,18 +6280,23 @@ mod tests {
         let Some(device) = device()? else {
             return Ok(());
         };
-        for kind in [Kind::Q8, Kind::Nv4, Kind::Mx8, Kind::Iq4Nl]
+        for kind in [Kind::Q8, Kind::Nv4, Kind::Mx8, Kind::Iq4Nl, Kind::Q5K]
             .into_iter()
             .chain(SMALL_IQ)
         {
-            // The small IQ formats require full 256-value blocks. Keep the
-            // partial final warp step at the model's down width for the others.
-            let width = if is_small_iq(kind) { 1280 } else { 1152 };
+            // The small IQ formats and K-quants require full 256-value blocks. Keep
+            // the partial final warp step at the model's down width for the others.
+            let width = if is_small_iq(kind) || matches!(kind, Kind::Q5K) {
+                1280
+            } else {
+                1152
+            };
             let values = samples(31, rows * width);
             let input = samples(37, batch * width);
             let raw = match kind {
                 Kind::Q8 => q8_expert_bytes(&values),
                 Kind::Iq4Nl => iq4_nl_bytes(&values),
+                Kind::Q5K => k_dense_bytes(width, rows, 176, &[0, 2]),
                 _ => {
                     small_iq_bytes(kind, &values).unwrap_or_else(|| bytes_of(kind, width, &values))
                 }
@@ -6384,11 +6406,11 @@ mod tests {
         };
         device.prefill_activations = PrefillActivations::F32;
         let all = device.stream.clone_htod(&input)?;
-        for kind in [Kind::Q8, Kind::Nv4, Kind::Mx8, Kind::Iq4Nl]
+        for kind in [Kind::Q8, Kind::Nv4, Kind::Mx8, Kind::Iq4Nl, Kind::Q5K]
             .into_iter()
             .chain(SMALL_IQ)
         {
-            let (width, values, input) = if is_small_iq(kind) {
+            let (width, values, input) = if is_small_iq(kind) || matches!(kind, Kind::Q5K) {
                 let width = 1280;
                 (width, samples(41, rows * width), samples(43, batch * width))
             } else {
@@ -6397,6 +6419,7 @@ mod tests {
             let raw = match kind {
                 Kind::Q8 => q8.clone(),
                 Kind::Iq4Nl => iq4_nl_bytes(&values),
+                Kind::Q5K => k_dense_bytes(width, rows, 176, &[0, 2]),
                 _ => small_iq_bytes(kind, &values).unwrap_or_else(|| native(kind, width, &values)),
             };
             let (tensor, bytes, matrix) = expert_fixture(&device, kind, (width, rows), raw)?;
@@ -6440,9 +6463,9 @@ mod tests {
                 &input,
                 &tiled,
             )?;
-            if is_small_iq(kind) || matches!(kind, Kind::Iq4Nl) {
+            if is_small_iq(kind) || matches!(kind, Kind::Iq4Nl | Kind::Q5K) {
                 device.prefill_activations = PrefillActivations::Q8;
-                let reference = if is_small_iq(kind) {
+                let reference = if is_small_iq(kind) || matches!(kind, Kind::Q5K) {
                     // The compact IQ dp4a kernels round the input to Q8.
                     // Compare against one task in the same mode for bit identity;
                     // the FP64 quantized-dot test checks its arithmetic separately.

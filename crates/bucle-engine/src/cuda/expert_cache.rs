@@ -1262,6 +1262,7 @@ impl ExpertCache {
                     let format = match tensor.shape().0 {
                         Kind::Q8 => "Q8_0",
                         Kind::Iq4Nl => "IQ4_NL",
+                        Kind::Q5K => "Q5_K",
                         _ => continue,
                     };
                     ensure!(

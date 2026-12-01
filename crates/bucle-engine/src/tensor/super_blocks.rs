@@ -18,8 +18,12 @@ impl Format {
         Self { bytes, decode }
     }
 
-    pub(super) const fn layout(self) -> (usize, usize, usize) {
+    pub(super) const fn layout(&self) -> (usize, usize, usize) {
         (VALUES, self.bytes, 0)
+    }
+
+    pub(super) fn decode(&self, block: &[u8]) -> Option<[f32; VALUES]> {
+        (self.decode)(block)
     }
 }
 
@@ -51,7 +55,10 @@ pub(super) fn weights(kind: Kind, row: &[u8]) -> impl Iterator<Item = f32> + '_ 
     // The row width and byte count have already been validated with the same layout.
     format
         .into_iter()
-        .flat_map(move |format| row.chunks_exact(format.bytes).filter_map(format.decode))
+        .flat_map(move |format| {
+            row.chunks_exact(format.bytes)
+                .filter_map(move |block| format.decode(block))
+        })
         .flatten()
 }
 

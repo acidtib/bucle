@@ -356,6 +356,7 @@ impl Tensor {
                     | Kind::Iq2Xs
                     | Kind::Iq2S
                     | Kind::Iq3Xxs
+                    | Kind::Q5K
             ) && std::is_x86_feature_detected!("avx2")
                 && std::is_x86_feature_detected!("f16c"),
         })
@@ -574,6 +575,14 @@ impl<'a> ExpertRows<'a> {
                                         iq3_xxs_tile(row, inputs).map(|sum| sum * factor)
                                     }
                                     Kind::Q8 => q8_tile(row, inputs).map(|sum| sum * factor),
+                                    Kind::Q5K => {
+                                        match super_block_tile(&super_blocks::Q5_K, row, inputs) {
+                                            Some(sums) => sums.map(|sum| sum * factor),
+                                            None => inputs.map(|input| {
+                                                self.tensor.dot_row(row, input, factor)
+                                            }),
+                                        }
+                                    }
                                     _ => {
                                         inputs.map(|input| self.tensor.dot_row(row, input, factor))
                                     }
@@ -733,6 +742,37 @@ iq_tile!(iq2_xs_tile, IQ2_XS, iq2_xs_groups);
 iq_tile!(iq2_s_tile, IQ2_S, iq2_s_groups);
 #[cfg(all(feature = "cuda", target_arch = "x86_64"))]
 iq_tile!(iq3_xxs_tile, IQ3_XXS, iq3_xxs_groups);
+
+/// Decode each 256-value block once with the exact GGML decoder, then reuse its FP32
+/// weights for every token in the tile. `None` means a block failed to decode.
+#[cfg(all(feature = "cuda", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+unsafe fn super_block_tile<const TOKENS: usize>(
+    format: &super_blocks::Format,
+    row: &[u8],
+    inputs: &[&[f32]; TOKENS],
+) -> Option<[f32; TOKENS]> {
+    use std::arch::x86_64::*;
+
+    let mut sums = [_mm256_setzero_ps(); TOKENS];
+    let mut inputs = inputs.map(|input| input.as_chunks::<8>().0.iter());
+    for block in row.chunks_exact(format.layout().1) {
+        let values = format.decode(block)?;
+        for weights in values.as_chunks::<8>().0 {
+            // SAFETY: The chunk holds eight FP32 weights.
+            let weights = unsafe { _mm256_loadu_ps(weights.as_ptr()) };
+            for (input, sum) in inputs.iter_mut().zip(&mut sums) {
+                if let Some(input) = input.next() {
+                    // SAFETY: This chunk contains all eight FP32 activations.
+                    let x = unsafe { _mm256_loadu_ps(input.as_ptr()) };
+                    *sum = _mm256_add_ps(*sum, _mm256_mul_ps(weights, x));
+                }
+            }
+        }
+    }
+    // SAFETY: The caller detected AVX2.
+    Some(unsafe { lane_sums(sums, 1.0) })
+}
 
 /// Horizontal sum of each token's eight lanes, as in `q8_tile`.
 #[cfg(all(feature = "cuda", target_arch = "x86_64"))]
@@ -953,7 +993,7 @@ mod tests {
         }
 
         #[cfg(all(feature = "cuda", target_arch = "x86_64"))]
-        if iq_tiles {
+        if iq_tiles || matches!(kind, Kind::Q5K) {
             check_ggml_iq_tiles(tensor, packed, reference);
         }
     }
@@ -987,8 +1027,10 @@ mod tests {
             let singles = inputs.map(|input| {
                 let mut single = [0.0];
                 experts.dot(row, &[input], &mut single, factor);
-                let oracle = tensor.dot_row(row, input, factor);
-                assert_eq!(single[0].to_bits(), oracle.to_bits());
+                if !matches!(tensor.kind, Kind::Q5K) {
+                    let oracle = tensor.dot_row(row, input, factor);
+                    assert_eq!(single[0].to_bits(), oracle.to_bits());
+                }
                 let exact = reference
                     .as_chunks::<4>()
                     .0

@@ -24,6 +24,8 @@ The CPU computes the rest straight from RAM.
 - ggml-org's IQ4_NL GGUF (17.6 GB): `ggml-org/Inkling-2-Mini-GGUF:IQ4_NL`. It runs at the same
   speed as UD-Q4_K_XL.
 - ggml-org's Q8_0 GGUF (27.8 GB): `ggml-org/Inkling-2-Mini-GGUF:Q8_0`.
+- Unsloth's UD-Q4_K_M GGUF (16.6 GB): `unsloth/Inkling-2-Mini-GGUF:UD-Q4_K_M`. Same quality as
+  UD-Q4_K_XL and 1 GB smaller; prefill runs at the same speed, decode is slower for now.
 - Unsloth's UD-IQ3_XXS GGUF (11.7 GB): `unsloth/Inkling-2-Mini-GGUF:UD-IQ3_XXS`. More of its experts
   fit on an 8 GB card. It decodes as fast as UD-Q4_K_XL and agrees with the full model less often
   (86.7% top-1 against 93.1% on an agent prompt).

@@ -270,6 +270,7 @@ pub(super) fn expert_kind(kind: Kind) -> Option<u32> {
         Kind::Iq2Xs => KIND_IQ2_XS,
         Kind::Iq2S => KIND_IQ2_S,
         Kind::Iq3Xxs => KIND_IQ3_XXS,
+        Kind::Q5K => KIND_Q5_K,
         _ => return None,
     })
 }
@@ -443,6 +444,7 @@ pub(super) fn repack_expert(
         Kind::Iq2Xs => repack_iq::<74>(raw, width, rows, out, factor)?,
         Kind::Iq2S => repack_iq::<82>(raw, width, rows, out, factor)?,
         Kind::Iq3Xxs => repack_iq::<98>(raw, width, rows, out, factor)?,
+        Kind::Q5K => out.copy_from_slice(&repack_k(raw, KIND_Q5_K)?),
         _ => anyhow::bail!("unsupported expert format {kind:?}"),
     }
     Ok(code)

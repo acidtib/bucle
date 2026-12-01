@@ -2084,6 +2084,16 @@ IQ_GROUPED_ENTRIES(iq2xs, kind_iq2xs)
 IQ_GROUPED_ENTRIES(iq2s, kind_iq2s)
 IQ_GROUPED_ENTRIES(iq3xxs, kind_iq3xxs)
 
+template <uint tile>
+__device__ void project_q5k(const char *weights, const float *input, float *out, uint width,
+                            uint stored, uint rows, uint batch, float cap) {
+    project_k<kind_q5k, tile>(weights, input, out, width, stored, rows, batch, cap);
+}
+GROUPED_ENTRY(experts_q5k, project_q5k, 1, false)
+GROUPED_ENTRY(experts_batch_q5k, project_q5k, 4, false)
+GROUPED_ENTRY(experts_shared_q5k, project_q5k, 1, true)
+GROUPED_TILED_ENTRY(experts_tiled_q5k, kind_q5k)
+
 #define GROUPED_DP4A_ENTRY(name, format)                                                       \
     extern "C" __global__ void name(const ExpertTask *tasks, const signed char *codes,        \
                                     const float *scales, float *out, uint width, uint rows) { \
@@ -2099,6 +2109,7 @@ GROUPED_DP4A_ENTRY(experts_tiled_iq2xxs_dp4a, kind_iq2xxs)
 GROUPED_DP4A_ENTRY(experts_tiled_iq2xs_dp4a, kind_iq2xs)
 GROUPED_DP4A_ENTRY(experts_tiled_iq2s_dp4a, kind_iq2s)
 GROUPED_DP4A_ENTRY(experts_tiled_iq3xxs_dp4a, kind_iq3xxs)
+GROUPED_DP4A_ENTRY(experts_tiled_q5k_dp4a, kind_q5k)
 
 extern "C" __global__ void normalize(const float *input, const float *weight, float *out,
                                      uint width, uint heads, uint has_weight, uint clip,
