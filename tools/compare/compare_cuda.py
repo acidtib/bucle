@@ -13,10 +13,6 @@ import numpy as np
 
 VOCAB, WIDTH, VISITS, TOP = 200058, 2304, 48, 8
 LIMIT = 1e-4
-# Per-visit activations and the 1,104-token wrap case sum more expert routes in GPU order
-# than the oracle's CPU order once prefill stages misses on the GPU. That drift reaches
-# about 1.3e-4 on a single sensitive row with no argmax change, so those gates allow 2e-4
-# (issue #30, docs/milestone-6-report.md). Real cache or routing bugs show up far larger.
 DRIFT_LIMIT = 2e-4
 SHORT = [13225, 11, 2375, 0]
 SECOND = [47, 787, 4328, 458, 8291, 30]
@@ -76,9 +72,6 @@ def main():
     parser.add_argument("--reuse-cpu", action="store_true",
                         help="Reuse CPU dumps in --out only if model, prompts and oracle are unchanged.")
     args = parser.parse_args()
-    # F16 and Q8_0 store K/V at reduced precision, so the exact F32 oracle gates cannot
-    # pass; keep the same tables as diagnostics and judge quality with
-    # compare_logits_quality.py.
     gate = args.kv_format == "f32" and args.prefill_activations == "f32"
     args.out.mkdir(parents=True, exist_ok=True)
     cpu_dir = args.cpu_dir or args.out
@@ -123,7 +116,6 @@ def main():
         left = np.memmap(expected, dtype="<i4", mode="r", shape=shape)
         right = np.memmap(actual, dtype="<i4", mode="r", shape=shape)
         differences = np.argwhere(np.any(left != right, axis=-1))
-        # Ordering changes affect the FP32 sum but are distinct from picking different experts.
         sets = np.argwhere(np.any(np.sort(left, axis=-1) != np.sort(right, axis=-1), axis=-1))
         first = tuple(map(int, differences[0])) if len(differences) else None
         first_set = tuple(map(int, sets[0])) if len(sets) else None
@@ -180,7 +172,6 @@ def main():
                                             args.out / f"decode.repeated.{suffix}", shallow=False)
                     print(f"cache determinism ({suffix}): {'pass' if identical else 'FAIL'}", flush=True)
                     ok &= identical
-            # Cache off: 16+ token prefills use tiled projections (#26), so decode matches a recompute only within the gate, not bit for bit; the CUDA session tests cover verification chunks.
             if not args.skip_unpinned:
                 unpinned, selected = run("decode.unpinned", "cuda", "decode", SHORT, steps=steps, dump=True)
                 compare("decode unpinned", unpinned[-steps:], oracle[-steps:], gate=False,

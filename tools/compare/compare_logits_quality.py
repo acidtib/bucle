@@ -39,7 +39,6 @@ class Metrics:
 
 
 def read_dump(path, vocab):
-    """Map a binary logit dump as a (rows, vocab) array."""
     if vocab <= 0:
         raise ValueError("--vocab must be positive")
     size = path.stat().st_size
@@ -53,7 +52,6 @@ def read_dump(path, vocab):
 
 
 def parse_rows(text, rows):
-    """Parse a START:END row range, with END exclusive."""
     parts = text.split(":")
     if len(parts) != 2:
         raise ValueError(f"--rows must be START:END, got {text!r}")
@@ -67,13 +65,11 @@ def parse_rows(text, rows):
 
 
 def log_softmax_rows(logits):
-    """Log-softmax each float64 row after subtracting its maximum."""
     shifted = logits - logits.max(axis=1, keepdims=True)
     return shifted - np.log(np.exp(shifted).sum(axis=1, keepdims=True))
 
 
 def measure(reference, candidate, start=0, end=None, block_rows=BLOCK_ROWS):
-    """Compare all selected rows of two (rows, vocab) logit arrays."""
     if reference.shape[0] != candidate.shape[0]:
         raise ValueError(
             f"row counts differ: {reference.shape[0]} != {candidate.shape[0]}")
@@ -104,7 +100,6 @@ def measure(reference, candidate, start=0, end=None, block_rows=BLOCK_ROWS):
         right_log = log_softmax_rows(right)
         kl = np.exp(left_log) * (left_log - right_log)
         kl = kl.sum(axis=1)
-        # Rounding can make a KL that should be zero slightly negative.
         np.maximum(kl, 0.0, out=kl)
 
         reference_top = np.argpartition(left, -TOP, axis=1)[:, -TOP:]

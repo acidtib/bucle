@@ -1,4 +1,3 @@
-/* Generate the CPU dequantization fixtures against ggml's reference decoders. */
 #include <ggml.h>
 
 #include <math.h>
@@ -50,7 +49,7 @@ static int generate(const char *directory, struct fixture fixture) {
             block[j] = (uint8_t)next(&state);
         }
         for (size_t j = 0; j < fixture.scales; j++) {
-            /* Random finite normals, a subnormal, then signed zero. */
+
             uint16_t scale = (uint16_t)next(&state);
             if (i < 2) {
                 unsigned exponent = 1 + ((scale >> 10) & 31) % 30;

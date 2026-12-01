@@ -1,4 +1,3 @@
-// Build with c++ -O3 -march=native -std=c++20 -pthread.
 #include <algorithm>
 #include <atomic>
 #include <cctype>
@@ -25,7 +24,7 @@ struct Range {
 static uint64_t read_range(const char * data, Range range) {
     uint64_t sum = 0;
     const char * begin = data + range.offset;
-    // memcpy lets the compiler vectorize without assuming tensor alignment.
+
     for (size_t offset = 0; offset < range.length; offset += sizeof(uint64_t)) {
         uint64_t value;
         std::memcpy(&value, begin + offset, sizeof(value));
@@ -58,7 +57,7 @@ static void measure(const char * data, const std::vector<Range> & ranges, const 
                 }
             });
         }
-        // Warm the file cache and finish any first-touch faults before timing.
+
         start.arrive_and_wait();
         finish.arrive_and_wait();
         const auto begin = std::chrono::steady_clock::now();
@@ -77,7 +76,7 @@ int main(int argc, char ** argv) {
         std::cerr << "usage: memory_bandwidth MODEL [SAMPLE_MIB, 0 for all] < expert-ranges.tsv\n";
         return 2;
     }
-    // Use the same number of bytes and read size for both mappings.
+
     constexpr size_t block = 8 * 1024 * 1024;
     std::vector<Range> all_ranges;
     std::vector<Range> mapped_ranges;

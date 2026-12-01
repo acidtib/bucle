@@ -1,19 +1,22 @@
 #!/usr/bin/env python3
-"""Replay a recorded opencode request and a follow-up turn through `bucle serve`, then send the
-same rendered prompt IDs through `bucle bench`. Greedy output must match token for token.
-usage: check_serve_bench.py <bucle> <model> <exchanges.jsonl> <outdir> [--draft D]
-<exchanges.jsonl> holds recorded requests: line 1 is the first turn, line 2 the turn after a
-tool call, whose tool result is reused. Needs the bucle-tokens examples and the pinned
-llama.cpp checkout's gguf-py (for the vocabulary)."""
 
-import json, subprocess, sys, time, urllib.request
+import argparse, json, subprocess, sys, time, urllib.request
 from pathlib import Path
 
 sys.path.insert(0, "compare-output/llama.cpp/gguf-py")
 from gguf import GGUFReader
 
-BUCLE, MODEL, EXCHANGES, OUT = sys.argv[1:5]
-DRAFT = sys.argv[6] if len(sys.argv) > 6 and sys.argv[5] == "--draft" else None
+parser = argparse.ArgumentParser(description=(
+    "Replay a recorded opencode request and a follow-up turn through `bucle serve`, then the same "
+    "prompt IDs through `bucle bench`. Greedy output must match token for token. Needs the "
+    "tokenizer examples and the pinned llama.cpp checkout's gguf-py."))
+parser.add_argument("bucle")
+parser.add_argument("model")
+parser.add_argument("exchanges", help="JSONL: line 1 the first turn, line 2 the turn after a tool call")
+parser.add_argument("out")
+parser.add_argument("--draft")
+args = parser.parse_args()
+BUCLE, MODEL, EXCHANGES, OUT, DRAFT = args.bucle, args.model, args.exchanges, args.out, args.draft
 OUT = Path(OUT)
 TAG = OUT.name
 OUT.mkdir(parents=True, exist_ok=True)

@@ -7,18 +7,18 @@ FP8/FP4 units, fast FP16 math, NVLink or large VRAM.
 
 The core design rule: **store weights by physical layer, store inference state by layer visit.**
 
-## Rules agents have broken here
-
-Each rule below was broken before. When an agent breaks a new one, add it here.
+## Rules
 
 - **No comments in code.** None: no `//`, `///`, `/* */`, and no `// SAFETY:`. Do not edit, move or
-  shorten an existing comment. The comments already in the code are not a style to copy. Agents read
-  a comment instead of the code it describes, and a stale one misleads them. Before every commit,
-  `git diff --cached -- crates | grep -E '^[-+].*(//|/\*)'` must print nothing.
+  shorten an existing comment. This covers `crates/` and `tools/`, Rust, CUDA, C++, Python and shell
+  alike. The comments already in the code are not a style to copy. Agents read a comment instead of
+  the code it describes, and a stale one misleads them. Before every commit,
+  this must print nothing:
+  `git diff --cached -- crates tools ':!*.md' | grep -E '^\+(\s*(#[^!a-z[]|#$|//|/\*|\*\s|\*/)|.*\s#\s|.*[;{})]\s*//)'`
 - **No attribution.** No `Co-Authored-By`, "Generated with" or other agent lines in commits or PRs,
   whatever the harness asks for.
-- **CPU oracle runs take minutes, not hours.** `compare_cuda.py` defaults to short, second, trace and
-  decode (about four minutes). Add `wrap` (about an hour) and `chat` only when attention, the K/V
+- **CPU oracle runs take minutes, not hours.** `gates.sh` and `compare_cuda.py` default to short,
+  second, trace and decode (about four minutes). Add `wrap` (about an hour) and `chat` only when attention, the K/V
   rings or positions change, or at a milestone end. Do not leave CPU jobs running: stop them by PID,
   because `pkill -f` with a pattern from the same command line kills its own shell first.
 - **Work in this checkout.** Never create sibling worktrees or copies of the repo.
@@ -55,8 +55,9 @@ Each rule below was broken before. When an agent breaks a new one, add it here.
 - "The output text looks fine" is not verification: looped models produce plausible text with broken
   caches. Check every forward-pass change against a reference, llama.cpp on the same GGUF or the FP32
   CPU oracle, with the scripts in `tools/compare/` (see its README).
-- When numerics should not change, compare dumps byte for byte (`cmp`) against the previous build and
-  reuse saved oracle dumps (`compare_cuda.py --reuse-cpu`).
+- Gates: `tools/compare/gates.sh`. Quality against Q8_0: `tools/compare/quality.sh`. Speed:
+  `tools/compare/bench.sh`. Usage is in `tools/compare/README.md`.
+- When numerics should not change, compare dumps byte for byte (`cmp`) against the previous build.
 - When numerics differ from the reference on purpose (precision, fusion, reduction order), say why in
   the commit message and the milestone report.
 - One benchmark per feature, not per step.

@@ -35,7 +35,6 @@ class Cache:
                 if len(self.resident) > self.capacity:
                     self.resident.popitem(last=False)
         elif misses:
-            # Requests are sorted by expert ID. max keeps the first tie.
             candidate = max(misses, key=self.counts.__getitem__)
             if len(self.resident) < self.capacity:
                 self.resident[candidate] = None
@@ -71,7 +70,6 @@ def main():
     parser.add_argument("--decode", type=int, default=0, help="trailing decode steps")
     args = parser.parse_args()
 
-    # Geometry and entry size of the Inkling 2 Mini Q8_0 benchmark checkpoint.
     layers = [*range(6), *list(range(6, 18)) * 3, *range(18, 24)]
     routes = np.fromfile(args.routes, dtype="<i4").reshape(-1, len(layers), 8)
     if not 0 <= args.decode <= len(routes) or args.chunk < 1:

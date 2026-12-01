@@ -53,7 +53,7 @@ int main(int argc, char ** argv) try {
     llama_backend_init();
     auto model_params = llama_model_default_params();
     model_params.n_gpu_layers = 0;
-    // Use the canonical quantized CPU kernels, rather than backend-specific repacked weights.
+
     model_params.use_extra_bufts = false;
     auto * model = llama_model_load_from_file(argv[2], model_params);
     if (!model) {

@@ -67,7 +67,6 @@ def reduce_stream(lines):
             continue
         delta = choices[0].get("delta") or {}
         text += delta.get("content") or ""
-        # llama-server streams arguments in pieces; Bucle sends each call whole.
         for call in delta.get("tool_calls") or []:
             entry = calls.setdefault(call["index"], ["", ""])
             function = call.get("function") or {}
@@ -116,13 +115,11 @@ def main():
     parser.add_argument("--effort", default="low")
     parser.add_argument("--max-tokens", type=int, default=768)
     args = parser.parse_args()
-    # Full-precision prefill: this compares greedy text against llama.cpp.
     bucle = run([args.bucle, "serve", args.model, "--port", "18081", "--context", "4096",
                  "--prefill-activations", "f32"],
                 18081, args.effort, args.max_tokens)
     llama = run([args.llama_server, "-m", args.model, "--jinja", "--port", "18082",
                  "-c", "4096", "-np", "1", "-ngl", "99", "-ot", "exps=CPU",
-                 # The default micro-batch's compute buffer does not fit in 8 GB.
                  "-b", "32", "-ub", "32", "--no-op-offload"],
                 18082, args.effort, args.max_tokens)
     failed = False

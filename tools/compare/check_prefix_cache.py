@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
-"""Time to first token on a recorded opencode request (its system prompt and tools) from a
-fresh `bucle serve`: without the prefix cache, with an empty one (prefill and save), and after
-a restart (load). The restarted server also answers a different user message, as a new
-conversation in the same agent would send. Greedy replies are compared between the runs.
-usage: check_prefix_cache.py <bucle> <model> <exchanges.jsonl> <outdir> [serve flags...]
-Line 2 of <exchanges.jsonl> is the request replayed (opencode's first turn with tools)."""
 
-import json, shutil, subprocess, sys, time, urllib.request
+import argparse, json, shutil, subprocess, sys, time, urllib.request
 from pathlib import Path
 
-BUCLE, MODEL, EXCHANGES, OUT = sys.argv[1:5]
-EXTRA = sys.argv[5:]
+parser = argparse.ArgumentParser(description=(
+    "Time to first token on a recorded opencode request from a fresh `bucle serve`: without the "
+    "prefix cache, with an empty one, and after a restart. Greedy replies must match."))
+parser.add_argument("bucle")
+parser.add_argument("model")
+parser.add_argument("exchanges", help="JSONL of recorded requests; line 2 is replayed")
+parser.add_argument("out")
+parser.add_argument("serve_flags", nargs=argparse.REMAINDER, help="extra `bucle serve` flags")
+args = parser.parse_args()
+BUCLE, MODEL, EXCHANGES, OUT, EXTRA = args.bucle, args.model, args.exchanges, args.out, args.serve_flags
 OUT = Path(OUT)
 OUT.mkdir(parents=True, exist_ok=True)
 CACHE = OUT / "prefix-cache"

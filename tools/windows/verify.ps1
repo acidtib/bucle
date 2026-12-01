@@ -24,8 +24,6 @@ function Get-RequiredPath {
 function Invoke-Native {
     param([string]$Program, [string[]]$Arguments)
 
-    # Windows PowerShell wraps redirected native stderr in ErrorRecords.
-    # Keep stderr in the log and use the native exit code to judge success.
     $ErrorActionPreference = 'Continue'
     $PSNativeCommandUseErrorActionPreference = $false
     $global:LASTEXITCODE = $null

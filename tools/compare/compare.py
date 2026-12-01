@@ -97,7 +97,6 @@ def main():
         sequence = short + generated
         recompute = bucle("decode-recompute", "logits", sequence)
         reference = llama("decode-llama", "logits", sequence, len(short))
-        # A fresh layer-major causal prefill gives each decode position its full prefix.
         for label, expected in [("recompute", recompute), ("llama", reference)]:
             match, difference = compare(f"decode vs {label}", actual[-steps:], expected[-steps:])
             ok &= match and (label != "recompute" or difference == 0.0)

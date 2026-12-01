@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Tests for compare_logits_quality.py."""
 
 import json
 from pathlib import Path
@@ -51,9 +50,6 @@ class CompareLogitsQualityTest(unittest.TestCase):
         self.assertAlmostEqual(metrics.top5_overlap, 4.75)
 
     def test_known_kl(self):
-        # Row 0 is uniform in the reference. The candidate raises one logit by
-        # ln(3), so KL = (1/8) ln((1/8)/(3/10)) + (7/8) ln((1/8)/(1/10)).
-        # Row 1 is identical.
         reference_rows = np.zeros((2, 8), dtype="<f4")
         reference_rows[1] = np.arange(1, 9)
         candidate_rows = reference_rows.copy()

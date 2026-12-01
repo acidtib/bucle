@@ -27,18 +27,14 @@ from fractions import Fraction
 
 import numpy as np
 
-BATCH = 256  # The engine's PREFILL_CHUNK (crates/bucle-engine/src/cuda.rs).
+BATCH = 256
 AGE_INTERVAL = 128
 TOP = 8
 EXPERTS = 128
 MIB = 1024 * 1024
 
-# Physical layer of each visit for Inkling 2 Mini: prelude 0-5, core 6-17 three
-# times, coda 18-23 (docs/inkling-2-mini.md).
 VISIT_LAYERS = list(range(6)) + list(range(6, 18)) * 3 + list(range(18, 24))
 
-# Bytes per expert (gate/up plus down), repacked. Native: NVFP4 layers 0-19 and MXFP8
-# layers 20-23 (docs/inkling-2-mini.md section 9). Q8_0: every layer.
 FORMATS = {
     "native": [4_497_408] * 20 + [8_211_456] * 4,
     "q8": [8_460_288] * 24,
@@ -46,22 +42,6 @@ FORMATS = {
 
 
 class Policy:
-    """Mirror of `Policy` (plan and install), including its tie rules.
-
-    `recent` ages every AGE_INTERVAL positions and ranks decode visits, which drift
-    away from the prompt. `total` is never aged and ranks prefill visits: a prefill
-    chunk is a slice of the whole prompt, so earlier chunks predict the next one.
-
-    `devices` is one CUDA device per slot, listed in device order and all device 0 by
-    default; when given, its slot counts define the pool and `budget` is ignored.
-    Admissions go to the least-loaded device for the visit's layer, as in the engine:
-    filling slots in device order put a layer's hot experts on one card. In a decode
-    trace on two GTX 1080s GPU 1 ran 7.6 ms of expert kernels per token against 2.9 ms
-    on GPU 0, and each visit waits for the slower card. Replaying the prose prompt's
-    routes (2,000 tokens plus 256 decode steps, 624 + 1,352 slots), the balance cut the
-    per-visit maximum of experts on one device in decode from 74,833 to 64,450 (sum
-    over visits), with hits and uploads unchanged.
-    """
 
     def __init__(self, sizes, budget=None, admissions=1, devices=None):
         self.admissions = admissions
@@ -86,9 +66,6 @@ class Policy:
                 counts = {size: amount * demand[size] // total_demand // size
                           for size in formats}
             else:
-                # The engine splits a device's byte budget by each format's share of
-                # expert bytes, which is a split by how many layers use the format.
-                # Largest remainders keep the device's given slot count.
                 counts = {size: amount * layers[size] // total_layers for size in formats}
                 leftover = amount - sum(counts.values())
                 order = sorted(formats,
@@ -112,7 +89,7 @@ class Policy:
                 slot_devices.extend([device] * count)
         self.devices = slot_devices
         self.classes = [self.class_of.get(size) for size in sizes]
-        self.resident = [None] * len(slot_devices)  # (key, last_visit)
+        self.resident = [None] * len(slot_devices)
         self.lookup = {}
         self.recent = [[0] * EXPERTS for _ in sizes]
         self.total = [[0] * EXPERTS for _ in sizes]
@@ -120,18 +97,6 @@ class Policy:
         self.epoch = 0
 
     def preload(self):
-        """Fill the empty slots of every class on every device, in (expert, layer) order.
-
-        Mirrors `Policy::preload`: expert 0 of every layer in the class, then expert
-        1, and so on. Each key goes to a device whose share of this layer's preloaded
-        experts is lowest against that device's slot count in the class, ties to the
-        lower ordinal, so every layer splits across devices in proportion to their
-        slots.
-
-        This replay no longer matches the engine's upload counts exactly (a 2,000-token
-        code prompt: 3,048 simulated against 3,094 engine prefill uploads), so use it
-        for direction, not exact counts.
-        """
         for cls, slots in enumerate(self.class_slots):
             devices = sorted({self.devices[slot] for slot in slots})
             device_slots = {device: sum(1 for slot in slots if self.devices[slot] == device)
@@ -158,10 +123,6 @@ class Policy:
                 placed[layer][device] += 1
 
     def plan(self, layer, position, prefill, groups):
-        """groups: (expert, routes) sorted by expert.
-
-        Returns (hit routes, admissions, hit experts per device).
-        """
         self.visit += 1
         cls = self.classes[layer]
         if cls is None:
@@ -177,8 +138,6 @@ class Policy:
         total = self.total[layer]
         ranking = total if prefill else recent
         slots = self.class_slots[cls]
-        # This layer's load on every device of the class: the ranking counts of its
-        # experts resident there, as in the engine.
         loads = {}
         for slot in slots:
             device = self.devices[slot]
@@ -201,15 +160,11 @@ class Policy:
                 self.resident[slot] = (key, self.visit)
             else:
                 candidates.append((ranking[expert], expert))
-        # The engine keeps the first expert with the highest count; a stable sort on
-        # descending count gives the same first choice.
         candidates.sort(key=lambda candidate: -candidate[0])
         admissions = []
         taken = set()
         for count, expert in candidates[: self.admissions]:
             key = (layer, expert)
-            # Empty slots go to the least-loaded device for this layer; ties to the
-            # lower device, and the first empty slot on it (the engine's rule).
             empty = None
             for slot in slots:
                 if self.resident[slot] is not None or slot in taken:
@@ -254,15 +209,11 @@ def simulate(routes, prefill, sizes, budget=None, admissions=1, decode_admission
     if preload:
         policy.preload()
     tokens = routes.shape[0]
-    # Hits, routes, uploads, and the sum over visits of the maximum number of hit
-    # experts on one device.
     phases = {"prefill": [0, 0, 0, 0], "decode": [0, 0, 0, 0]}
-    # Prefill runs in chunks of BATCH tokens, then decode one token at a time.
     chunks = [(start, min(start + BATCH, prefill)) for start in range(0, prefill, BATCH)]
     chunks += [(token, token + 1) for token in range(prefill, tokens)]
     for begin, end in chunks:
         phase = phases["prefill" if begin < prefill else "decode"]
-        # The engine admits more per visit only for chunks of more than one token.
         policy.admissions = admissions if end - begin > 1 else decode_admissions
         for visit, layer in enumerate(VISIT_LAYERS):
             counts = defaultdict(int)

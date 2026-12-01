@@ -1,13 +1,5 @@
 #!/usr/bin/env python3
-"""Chart Bucle against llama.cpp from a benchmark log (compare-output/m61/bench.sh).
-
-usage: bench_chart.py <bench.log> <out.png> [--dark] [--bucle VERSION]
-
-Reads lines like
-  bucle IQ4_NL c1 r1: prefill: 145.2 tokens/s (...) decode: 23.4 tokens/s (...)
-  r1 m61-c1: prefill 45.150 decode 10.500 (4096 + 128)
-and draws prompt processing and generation as two panels (one axis each), averaging rounds.
-"""
+import argparse
 import re
 import statistics
 import sys
@@ -16,11 +8,18 @@ from collections import defaultdict
 import matplotlib
 
 matplotlib.use("Agg")
-import matplotlib.pyplot as plt  # noqa: E402
+import matplotlib.pyplot as plt
 
-log, out = sys.argv[1], sys.argv[2]
-dark = "--dark" in sys.argv
-bucle = sys.argv[sys.argv.index("--bucle") + 1] if "--bucle" in sys.argv else "v0.1.3"
+parser = argparse.ArgumentParser(description=(
+    "Chart Bucle against llama.cpp for the README: prompt processing and generation as two "
+    "panels, averaging rounds. Reads 'bucle QUANT cN rN: prefill: X ... decode: Y' and "
+    "'rN m61-cN: prefill X decode Y' lines."))
+parser.add_argument("log")
+parser.add_argument("out")
+parser.add_argument("--dark", action="store_true")
+parser.add_argument("--bucle", default="v0.1.3", help="Bucle version for the legend")
+args = parser.parse_args()
+log, out, dark, bucle = args.log, args.out, args.dark, args.bucle
 
 runs = defaultdict(lambda: {"prefill": [], "decode": []})
 for line in open(log):
@@ -34,7 +33,6 @@ for line in open(log):
         runs[key]["decode"].append(float(m[3]))
 mean = {key: {k: statistics.mean(v) for k, v in run.items()} for key, run in runs.items()}
 
-# Reference palette (dataviz references/palette.md), slots 1 and 2, validated for both modes.
 if dark:
     surface, text, muted, grid = "#191919", "#efefef", "#9c9c9c", "#333333"
     colors = {"bucle": "#338ced", "llama": "#e76624"}

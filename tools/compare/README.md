@@ -1,4 +1,27 @@
-# Compare the CPU reference
+# Compare and measure
+
+## Everyday checks
+
+Run these from the workspace root after
+`RUSTFLAGS="-C target-cpu=native" cargo build --release --features cuda`.
+
+- `tools/compare/gates.sh MODEL ORACLE_DIR OUT [CASE ...]`: pinned CUDA gates against the FP32 CPU
+  oracle with the expert cache off, on with two cards and on with one card. Default cases are
+  short, second, trace and decode. Missing oracle dumps are generated first (about four minutes);
+  existing ones are reused. Exits nonzero on a failed gate.
+- `tools/compare/bench.sh ROUNDS MODEL [BUCLE ...]`: the opencode prompt (8,451 tokens) with 128
+  decode steps, one card then two, alternating the binaries given. The prompt IDs default to
+  `compare-output/bench/opencode.ids` (a local recording, not committed because it holds local
+  paths); set `BENCH_IDS` to use another file.
+- `tools/compare/quality.sh REFERENCE_GGUF OUT GGUF ...`: mean KL and top-1 agreement of each GGUF
+  against the reference on 2,000 teacher-forced tokens of prose, code and agent text, with F32
+  prefill activations so only the weights differ. The agent text defaults to
+  `compare-output/m78/agent.txt` (local); set `AGENT_TEXT` to use another file.
+
+When a change should not alter numerics, compare the new dumps with `cmp` against the previous
+build's instead of rerunning the oracle.
+
+## Compare the CPU reference
 
 Build Bucle and the external llama.cpp checkout, then run the harness from the
 workspace root:
