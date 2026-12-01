@@ -128,7 +128,7 @@ pub(crate) fn with_session(
     prefix_args: &PrefixCacheArgs,
     run: impl FnOnce(&mut Session<'_>, &[usize]) -> Result<()>,
 ) -> Result<()> {
-    let model_path = hub::local_or_pull(&args.model, Role::Model)?;
+    let model_path = crate::plan::resolve_model(&args.model, false)?;
     let draft = args
         .draft
         .as_deref()
@@ -221,14 +221,14 @@ pub(crate) fn with_session(
 // This leaves about 370 MiB spare. Measured with F32 sliding-window rings.
 // The DSpark drafter adds its own (`DRAFTER_VRAM_MIB`), and rings sized for large
 // prefill chunks add `CudaState::large_chunk_ring_bytes`.
-const FIXED_MIB: usize = 2900;
+pub(crate) const FIXED_MIB: usize = 2900;
 // Keep room for desktop use on GPU 0 even if the current usage is low.
 const DESKTOP_RESERVE_MIB: usize = 768;
 // Peer GPUs keep this much VRAM for their desktop, CUDA context and work buffers.
 const PEER_RESERVE_MIB: usize = 1024;
-const MIB: usize = 1024 * 1024;
+pub(crate) const MIB: usize = 1024 * 1024;
 
-fn available_bytes(ordinal: usize, free: usize, total: usize, fixed: usize) -> usize {
+pub(crate) fn available_bytes(ordinal: usize, free: usize, total: usize, fixed: usize) -> usize {
     if ordinal == 0 {
         total
             .saturating_sub(fixed + DESKTOP_RESERVE_MIB * MIB)

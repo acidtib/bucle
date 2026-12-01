@@ -23,6 +23,11 @@ Run these from the workspace root after
   `compare-output/m78/agent.txt` (local); set `AGENT_TEXT` to use another file. Exits nonzero
   when any run or comparison fails, and never prints a result left over from an earlier run.
 
+- `tools/compare/route_table.py ROUTES --visits 48 --top 8 --experts 128 --decode N OUT`: turns a
+  `--dump-routes` file into the per-visit expert histogram `bucle plan` reads
+  (`crates/bucle-cli/src/plan_routes.txt`, recorded from the opencode prompt plus 128 decode steps
+  on the Q8_0 GGUF).
+
 When a change should not alter numerics, compare the new dumps with `cmp` against the previous
 build's instead of rerunning the oracle.
 

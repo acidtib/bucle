@@ -1,5 +1,6 @@
 mod forward;
 mod gguf;
+pub mod layout;
 mod model;
 mod native;
 #[cfg(test)]

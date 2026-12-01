@@ -77,10 +77,19 @@ tar xzf bucle-v0.1.3-x86_64-linux.tar.gz
 ```
 
 `serve` takes a GGUF path or a Hugging Face model, and downloads the model on first use:
-`owner/repo` (the UD-Q4_K_XL file), `owner/repo:QUANT` (the root GGUF ending in that
-quantization) or `owner/repo/path/file.gguf`. `--draft` takes the same forms and picks only
+`owner/repo` (the file `bucle plan` picks for this machine), `owner/repo:QUANT` (the root GGUF
+ending in that quantization) or `owner/repo/path/file.gguf`. `--draft` takes the same forms and picks only
 DSpark files (`--draft unsloth/Inkling-2-Mini-GGUF` is its Q8_0 drafter). `bucle pull MODEL`
 (`bucle pull --draft MODEL` for a drafter) only downloads and prints the path.
+
+`bucle plan owner/repo` reads only the header of each root GGUF in the repository and prints,
+for the GPUs and RAM of this machine, how many experts each file keeps on each GPU, the expected
+decode hit rate and speed, and the measured quality where we have it, then picks the file with
+the lowest measured KL against Q8_0 among those within 20% of the fastest. Files whose expert
+formats have no CUDA kernel, or that do not fit in RAM next to the GPU caches, are listed with
+the reason. `bucle pull owner/repo` plans again and records the pick in the cache; `serve
+owner/repo` uses the recorded pick, and plans when there is none. `--ram-gib` and `--gpu-mib`
+plan for another machine. On two GTX 1080s and 64 GB it picks UD-Q4_K_M.
 
 Models go into the standard Hugging Face cache (`~/.cache/huggingface/hub`; `HF_HUB_CACHE` or
 `HF_HOME` move it), the one the `hf` CLI and llama.cpp's `-hf` use, so a model either of them

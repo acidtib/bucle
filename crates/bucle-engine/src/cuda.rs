@@ -96,6 +96,7 @@ const PREFILL_CHUNK: usize = 256;
 /// prompt prefilled at 141.0 tokens/s with 256-token chunks, 147.4 at 512, 152.0 at
 /// 1,024 and 162.2 at 2,048 (#58).
 const PREFILL_CHUNK_MAX: usize = 2048;
+pub const LARGE_CHUNK_GROWTH: usize = PREFILL_CHUNK_MAX - PREFILL_CHUNK;
 /// Transient prefill VRAM per token beyond the 256-token chunk, per routed expert and
 /// hidden channel, with both chunks in flight: expert gathers, gate and value scratch,
 /// hit outputs, projections, the AttnRes stack and dense intermediates. Measured on
@@ -2349,6 +2350,11 @@ impl<'a> CudaState<'a> {
         Ok(())
     }
 
+    pub fn host_memory() -> Result<(u64, u64, u64)> {
+        let memory = host_memory::HostMemory::read()?;
+        Ok((memory.total, memory.available, host_memory::HEADROOM))
+    }
+
     /// Host pages have first claim on RAM not needed for the model and headroom.
     pub fn host_kv_device(model: &Model) -> Result<KvDevice> {
         let memory = host_memory::HostMemory::read()?;
@@ -2391,7 +2397,7 @@ impl<'a> CudaState<'a> {
                 })
             })
             .sum::<Result<usize>>()?;
-        row.checked_mul(PREFILL_CHUNK_MAX - PREFILL_CHUNK)
+        row.checked_mul(LARGE_CHUNK_GROWTH)
             .context("sliding ring size overflow")
     }
 

@@ -2,6 +2,8 @@ mod draft_depth;
 #[cfg(feature = "cuda")]
 mod http;
 pub mod hub;
+#[cfg(feature = "cuda")]
+pub mod plan;
 pub mod pool;
 #[cfg(feature = "cuda")]
 mod prefix_cache;

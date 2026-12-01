@@ -26,6 +26,9 @@ enum Command {
     /// Serve the OpenAI and Anthropic chat APIs on localhost (CUDA).
     #[cfg(feature = "cuda")]
     Serve(ServeArgs),
+    #[cfg(feature = "cuda")]
+    #[command(about = "Recommend a GGUF of a repository for this machine's GPUs and RAM")]
+    Plan(bucle_cli::plan::PlanArgs),
     /// Dump one logit row per input token.
     Logits(Input),
     /// Prefill and append one logit row per decode step.
@@ -342,12 +345,20 @@ fn main() -> Result<()> {
         Command::Pool(args) => return args.run(),
         #[cfg(feature = "cuda")]
         Command::Serve(args) => return bucle_cli::serve(args),
+        #[cfg(feature = "cuda")]
+        Command::Plan(args) => return bucle_cli::plan::plan(args),
         Command::Pull { model, draft } => {
             let role = if *draft {
                 bucle_cli::hub::Role::Drafter
             } else {
                 bucle_cli::hub::Role::Model
             };
+            #[cfg(feature = "cuda")]
+            if !*draft {
+                let path = bucle_cli::plan::resolve_model(std::ffi::OsStr::new(model), true)?;
+                println!("{}", path.display());
+                return Ok(());
+            }
             println!("{}", bucle_cli::hub::pull(model, role)?.display());
             return Ok(());
         }

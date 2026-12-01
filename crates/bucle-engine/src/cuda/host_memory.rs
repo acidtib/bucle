@@ -139,7 +139,7 @@ pub(super) struct MirrorPlan {
 }
 
 /// Room left for the process's other host buffers after the pin and the page cache.
-const HEADROOM: u64 = 2 * GIB;
+pub(super) const HEADROOM: u64 = 2 * GIB;
 
 pub(super) fn pin_budget(memory: HostMemory, mapped_bytes: u64, reserved_kv: u64) -> u64 {
     memory

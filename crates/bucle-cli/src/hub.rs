@@ -177,6 +177,109 @@ fn pull_ref(reference: &ModelRef) -> Result<PathBuf> {
     Ok(snapshot)
 }
 
+const MAX_HEADER: u64 = 128 << 20;
+const PLAN_FILE: &str = "bucle-plan";
+
+fn plan_path(repo: &str) -> Result<PathBuf> {
+    let reference = ModelRef::parse(repo, Role::Model)
+        .filter(|reference| reference.selector == Selector::Default)
+        .with_context(|| format!("{repo} is not owner/repo"))?;
+    Ok(RepoCache::new(&hub_cache()?, &reference.repo)
+        .dir
+        .join(PLAN_FILE))
+}
+
+pub fn planned(repo: &str) -> Option<String> {
+    let name = fs::read_to_string(plan_path(repo).ok()?).ok()?;
+    let name = name.trim();
+    (Role::Model.holds(name) && is_safe_path(name)).then(|| name.to_string())
+}
+
+pub fn remember_plan(repo: &str, name: &str) -> Result<()> {
+    let path = plan_path(repo)?;
+    fs::create_dir_all(path.parent().context("plan directory")?)?;
+    fs::write(&path, name).with_context(|| format!("write {}", path.display()))
+}
+
+pub struct RepoFile<T> {
+    pub name: String,
+    pub size: u64,
+    pub parsed: Result<T>,
+}
+
+pub fn read_header<T>(
+    mut reader: impl Read,
+    size: u64,
+    parse: impl Fn(&[u8], u64) -> Result<T>,
+) -> Result<T> {
+    let mut bytes = Vec::new();
+    let mut limit: u64 = 1 << 20;
+    loop {
+        let want = limit.min(size).min(MAX_HEADER) - bytes.len() as u64;
+        let read = (&mut reader).take(want).read_to_end(&mut bytes)? as u64;
+        match parse(&bytes, size) {
+            Ok(parsed) => return Ok(parsed),
+            Err(error) if read < want || bytes.len() as u64 >= size.min(MAX_HEADER) => {
+                return Err(error.context("could not read the GGUF header"));
+            }
+            Err(_) => limit *= 2,
+        }
+    }
+}
+
+pub fn read_file_header<T>(path: &Path, parse: impl Fn(&[u8], u64) -> Result<T>) -> Result<T> {
+    let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
+    let size = file.metadata()?.len();
+    read_header(file, size, parse)
+}
+
+pub fn read_repo_headers<T>(
+    repo: &str,
+    parse: impl Fn(&[u8], u64) -> Result<T>,
+) -> Result<Vec<RepoFile<T>>> {
+    let reference = ModelRef::parse(repo, Role::Model)
+        .filter(|reference| reference.selector == Selector::Default)
+        .with_context(|| format!("{repo} is not owner/repo"))?;
+    let client = Client::new();
+    let revision = client.revision(&reference.repo)?;
+    let cache = RepoCache::new(&hub_cache()?, &reference.repo);
+    let mut files = Vec::new();
+    for remote in revision
+        .files
+        .iter()
+        .filter(|file| Role::Model.holds(&file.path))
+    {
+        let local = [
+            cache.snapshot(&revision.commit).join(&remote.path),
+            cache.blob(&remote.etag),
+        ]
+        .into_iter()
+        .find(|path| file_has_size(path, remote.size));
+        let parsed = match local {
+            Some(path) => read_file_header(&path, &parse),
+            None => {
+                let url = format!(
+                    "{}/{}/resolve/{}/{}",
+                    client.endpoint,
+                    reference.repo,
+                    revision.commit,
+                    encode_path(&remote.path)
+                );
+                client
+                    .get_from(&url, 0)
+                    .and_then(|(_, body)| read_header(body, remote.size, &parse))
+            }
+        };
+        files.push(RepoFile {
+            name: remote.path.clone(),
+            size: remote.size,
+            parsed,
+        });
+    }
+    ensure!(!files.is_empty(), "{repo} has no root GGUF model files");
+    Ok(files)
+}
+
 fn file_has_size(path: &Path, size: u64) -> bool {
     fs::metadata(path).is_ok_and(|metadata| metadata.is_file() && metadata.len() == size)
 }

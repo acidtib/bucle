@@ -136,18 +136,18 @@ pub(crate) struct LoopWeights {
     pub controllers: [(Tensor, Tensor, Tensor); 4],
 }
 
-struct Metadata<'a>(&'a Gguf<'a>);
+pub(crate) struct Metadata<'a>(pub(crate) &'a Gguf<'a>);
 
 impl Metadata<'_> {
-    fn get(&self, key: &str) -> Option<&Value<'_>> {
+    pub(crate) fn get(&self, key: &str) -> Option<&Value<'_>> {
         self.0.metadata.get(format!("inkling2_loop.{key}").as_str())
     }
 
-    fn count(&self, key: &str) -> Result<usize> {
+    pub(crate) fn count(&self, key: &str) -> Result<usize> {
         self.count_or(key, None)
     }
 
-    fn count_or(&self, key: &str, default: Option<usize>) -> Result<usize> {
+    pub(crate) fn count_or(&self, key: &str, default: Option<usize>) -> Result<usize> {
         match self.get(key) {
             Some(Value::U32(value)) => Ok(*value as usize),
             None if default.is_some() => default.context("missing count default"),
@@ -155,7 +155,12 @@ impl Metadata<'_> {
         }
     }
 
-    fn counts(&self, key: &str, layers: usize, default: Option<usize>) -> Result<Vec<usize>> {
+    pub(crate) fn counts(
+        &self,
+        key: &str,
+        layers: usize,
+        default: Option<usize>,
+    ) -> Result<Vec<usize>> {
         match self.get(key) {
             Some(Value::List(kind @ (4 | 5), count, bytes)) if *count == layers => {
                 let mut reader = Reader(bytes);
@@ -197,7 +202,7 @@ impl Metadata<'_> {
 }
 
 /// Bytes per token from each slot's `(sliding, K/V width)`, excluding sliding rings.
-fn kv_bytes_per_token(
+pub(crate) fn kv_bytes_per_token(
     slots: impl IntoIterator<Item = (bool, usize)>,
     format: KvFormat,
 ) -> Result<usize> {

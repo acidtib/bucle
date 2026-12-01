@@ -94,6 +94,22 @@ pub(crate) fn e8m0(byte: u8) -> f32 {
 }
 
 impl Kind {
+    pub(crate) fn cuda_expert(self) -> bool {
+        matches!(
+            self,
+            Self::Q8
+                | Self::Nv4
+                | Self::GgmlNv4
+                | Self::Mx8
+                | Self::Iq4Nl
+                | Self::Iq2Xxs
+                | Self::Iq2Xs
+                | Self::Iq2S
+                | Self::Iq3Xxs
+                | Self::Q5K
+        )
+    }
+
     pub fn from_ggml(kind: u32) -> Result<Self> {
         match kind {
             0 => Ok(Self::F32),
@@ -156,6 +172,10 @@ pub(crate) struct Tensor {
 impl Tensor {
     pub fn rows(self) -> usize {
         self.rows
+    }
+
+    pub(crate) fn kind(self) -> Kind {
+        self.kind
     }
 
     #[cfg(feature = "cuda")]

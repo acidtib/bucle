@@ -115,6 +115,10 @@ impl<'a> Gguf<'a> {
 
     /// Parses a GGUF of `architecture` (the DSpark drafter is `dflash`).
     pub fn parse_as(bytes: &'a [u8], architecture: &str) -> Result<Self> {
+        Self::parse_header(bytes, bytes.len(), architecture)
+    }
+
+    pub fn parse_header(bytes: &'a [u8], file_len: usize, architecture: &str) -> Result<Self> {
         let mut reader = Reader(bytes);
         ensure!(
             reader.take(4)? == b"GGUF" && reader.u32()? == 3,
@@ -165,7 +169,7 @@ impl<'a> Gguf<'a> {
         let mut ranges = Vec::with_capacity(tensors.len());
         for (&name, (_, tensor)) in &mut tensors {
             tensor
-                .locate(data_start, bytes.len())
+                .locate(data_start, file_len)
                 .with_context(|| name.to_owned())?;
             ranges.push(tensor.range());
         }

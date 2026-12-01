@@ -807,6 +807,16 @@ impl Device {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
+
+    #[test]
+    fn layout_and_kernels_agree_on_expert_kinds() {
+        let kinds = (0..64)
+            .filter_map(|id| Kind::from_ggml(id).ok())
+            .chain([Kind::Nv4, Kind::Mx8]);
+        for kind in kinds {
+            assert_eq!(expert_kind(kind).is_some(), kind.cuda_expert(), "{kind:?}");
+        }
+    }
     use crate::tensor::IQ4_NL_VALUES;
 
     fn cuda_iq_grid(name: &str, size: usize) -> Vec<u64> {
