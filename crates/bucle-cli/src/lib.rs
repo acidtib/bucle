@@ -28,6 +28,13 @@ pub struct ServeArgs {
     model: ModelArgs,
     #[arg(long, default_value_t = 8080)]
     port: u16,
+    #[arg(
+        long,
+        default_value_t = 32,
+        value_parser = clap::value_parser!(u64).range(1..=1024),
+        help = "Largest request body to accept, in MiB; larger ones get HTTP 413"
+    )]
+    max_request_mib: u64,
     #[command(flatten)]
     prefix_cache: startup::PrefixCacheArgs,
 }
@@ -35,6 +42,6 @@ pub struct ServeArgs {
 #[cfg(feature = "cuda")]
 pub fn serve(args: &ServeArgs) -> Result<()> {
     with_session(&args.model, &args.prefix_cache, |session, _| {
-        http::serve(session, args.port)
+        http::serve(session, args.port, args.max_request_mib * 1024 * 1024)
     })
 }

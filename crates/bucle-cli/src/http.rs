@@ -11,7 +11,6 @@ use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
 use crate::session::{Channel, Completion, GenerationEvent, Options, Prepared, Session, ToolCall};
 
 const MODEL: &str = "inkling-2-mini";
-const MAX_BODY: u64 = 2 * 1024 * 1024;
 
 #[derive(Clone, Copy)]
 enum Api {
@@ -82,6 +81,7 @@ impl ChatRequest {
                 }
             }
         }
+        unsupported_controls(body, api)?;
         let stops = match body.remove(match api {
             Api::OpenAi => "stop",
             Api::Anthropic => "stop_sequences",
@@ -225,20 +225,25 @@ fn tool_result_text(block: &Value) -> Result<Value> {
     }
 }
 
-pub(crate) fn serve(session: &mut Session<'_>, port: u16) -> Result<()> {
+pub(crate) fn serve(session: &mut Session<'_>, port: u16, max_body: u64) -> Result<()> {
     let server = Server::http(("127.0.0.1", port))
         .map_err(|error| anyhow!("{error}"))
         .with_context(|| format!("listen on 127.0.0.1:{port}"))?;
     eprintln!("Bucle listening on http://{}", server.server_addr());
     for (index, request) in server.incoming_requests().enumerate() {
-        if let Err(error) = handle(session, request, index) {
+        if let Err(error) = handle(session, request, index, max_body) {
             eprintln!("request failed: {error:#}");
         }
     }
     Ok(())
 }
 
-fn handle(session: &mut Session<'_>, mut request: Request, index: usize) -> Result<()> {
+fn handle(
+    session: &mut Session<'_>,
+    mut request: Request,
+    index: usize,
+    max_body: u64,
+) -> Result<()> {
     let endpoint = request.url().split('?').next().unwrap_or_default();
     let api = match (request.method(), endpoint) {
         (&Method::Get, "/v1/models") => {
@@ -258,21 +263,35 @@ fn handle(session: &mut Session<'_>, mut request: Request, index: usize) -> Resu
         (&Method::Post, "/v1/messages") => Api::Anthropic,
         _ => return failure(request, Api::OpenAi, 404, "unknown endpoint"),
     };
-    let parsed = (|| -> Result<ChatRequest> {
-        let mut bytes = Vec::new();
-        request
-            .as_reader()
-            .take(MAX_BODY + 1)
-            .read_to_end(&mut bytes)?;
-        ensure!(
-            bytes.len() as u64 <= MAX_BODY,
-            "request body exceeds {MAX_BODY} bytes"
-        );
-        ChatRequest::parse(
-            serde_json::from_slice(&bytes).context("invalid request JSON")?,
+    let too_large = format!(
+        "request body exceeds {} MiB; raise --max-request-mib",
+        max_body / (1024 * 1024)
+    );
+    if request
+        .body_length()
+        .is_some_and(|length| length as u64 > max_body)
+    {
+        return failure(request, api, 413, &too_large);
+    }
+    let mut bytes = Vec::new();
+    if let Err(error) = request
+        .as_reader()
+        .take(max_body + 1)
+        .read_to_end(&mut bytes)
+    {
+        return failure(
+            request,
             api,
-        )
-    })();
+            400,
+            &format!("could not read the request: {error}"),
+        );
+    }
+    if bytes.len() as u64 > max_body {
+        return failure(request, api, 413, &too_large);
+    }
+    let parsed = serde_json::from_slice(&bytes)
+        .context("invalid request JSON")
+        .and_then(|body| ChatRequest::parse(body, api));
     let parsed = match parsed {
         Ok(parsed) => parsed,
         Err(error) => return failure(request, api, 400, &format!("{error:#}")),
@@ -337,11 +356,54 @@ fn respond_json(request: Request, code: u16, body: Value) -> Result<()> {
     Ok(())
 }
 
+fn unsupported_controls(body: &Map<String, Value>, api: Api) -> Result<()> {
+    let present = |name: &str| body.get(name).filter(|value| !value.is_null());
+    if let Some(choice) = present("tool_choice") {
+        let auto = match api {
+            Api::OpenAi => choice == "auto",
+            Api::Anthropic => {
+                choice.get("type").and_then(Value::as_str) == Some("auto")
+                    && choice
+                        .get("disable_parallel_tool_use")
+                        .is_none_or(|value| value == false)
+            }
+        };
+        ensure!(auto, "tool_choice is not supported; only auto is: {choice}");
+    }
+    if let Some(parallel) = present("parallel_tool_calls") {
+        ensure!(
+            parallel == true,
+            "parallel_tool_calls false is not supported"
+        );
+    }
+    if let Some(format) = present("response_format") {
+        ensure!(
+            format.get("type").and_then(Value::as_str) == Some("text"),
+            "response_format is not supported; only text is: {format}"
+        );
+    }
+    if let Some(bias) = present("logit_bias") {
+        ensure!(
+            bias.as_object().is_some_and(Map::is_empty),
+            "logit_bias is not supported"
+        );
+    }
+    if let Some(count) = present("n") {
+        ensure!(count == 1, "n must be 1");
+    }
+    for penalty in ["presence_penalty", "frequency_penalty"] {
+        if let Some(value) = present(penalty) {
+            ensure!(value.as_f64() == Some(0.0), "{penalty} is not supported");
+        }
+    }
+    Ok(())
+}
+
 fn error_body(api: Api, code: u16, message: &str) -> Value {
-    let kind = if code < 500 {
-        "invalid_request_error"
-    } else {
-        "api_error"
+    let kind = match (api, code) {
+        (Api::Anthropic, 413) => "request_too_large",
+        (_, code) if code < 500 => "invalid_request_error",
+        _ => "api_error",
     };
     let error = json!({"type": kind, "message": message});
     match api {
@@ -679,6 +741,72 @@ mod tests {
             body.extend(fields);
         }
         ChatRequest::parse(body, api)
+    }
+
+    #[test]
+    fn default_controls_are_accepted() -> Result<()> {
+        request(
+            Api::OpenAi,
+            json!({"tool_choice": "auto", "parallel_tool_calls": true,
+                   "response_format": {"type": "text"}, "logit_bias": {}, "n": 1,
+                   "presence_penalty": 0, "frequency_penalty": 0.0}),
+        )?;
+        request(Api::Anthropic, json!({"tool_choice": {"type": "auto"}}))?;
+        request(
+            Api::OpenAi,
+            json!({"tool_choice": null, "logit_bias": null}),
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn controls_that_change_generation_are_rejected() {
+        for (api, fields, name) in [
+            (
+                Api::OpenAi,
+                json!({"tool_choice": "required"}),
+                "tool_choice",
+            ),
+            (Api::OpenAi, json!({"tool_choice": "none"}), "tool_choice"),
+            (
+                Api::Anthropic,
+                json!({"tool_choice": {"type": "any"}}),
+                "tool_choice",
+            ),
+            (
+                Api::Anthropic,
+                json!({"tool_choice": {"type": "auto", "disable_parallel_tool_use": true}}),
+                "tool_choice",
+            ),
+            (
+                Api::OpenAi,
+                json!({"parallel_tool_calls": false}),
+                "parallel_tool_calls",
+            ),
+            (
+                Api::OpenAi,
+                json!({"response_format": {"type": "json_object"}}),
+                "response_format",
+            ),
+            (Api::OpenAi, json!({"logit_bias": {"42": 5}}), "logit_bias"),
+            (Api::OpenAi, json!({"n": 2}), "n must be 1"),
+            (
+                Api::OpenAi,
+                json!({"presence_penalty": 0.5}),
+                "presence_penalty",
+            ),
+            (
+                Api::OpenAi,
+                json!({"frequency_penalty": 1}),
+                "frequency_penalty",
+            ),
+        ] {
+            let error = request(api, fields).err().map(|error| error.to_string());
+            assert!(
+                error.as_deref().is_some_and(|error| error.contains(name)),
+                "{name}: {error:?}"
+            );
+        }
     }
 
     #[test]
