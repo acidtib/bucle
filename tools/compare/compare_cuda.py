@@ -57,7 +57,7 @@ def main():
     parser.add_argument("--out", type=Path, default=Path("compare-output/milestone-2"))
     parser.add_argument("--threads", type=int, default=8)
     parser.add_argument("--cases", nargs="+", choices=("short", "second", "trace", "decode", "wrap", *REALISTIC),
-                        default=("short", "second", "trace", "decode", "wrap"))
+                        default=("short", "second", "trace", "decode"))
     parser.add_argument("--expert-cache-mib", type=int, default=0,
                         help="Expert cache budget in MiB on GPU 0; every other GPU is sized "
                              "automatically. Zero keeps every expert on the CPU.")

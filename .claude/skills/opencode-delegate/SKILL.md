@@ -108,9 +108,6 @@ writes `summary.json`, but does not undo edits already made.
 
 ## In this repository
 
-Work comes from pstack (`tools/agents/pstack`), whose Bucle overrides send every subagent here. Put
-the pstack brief's goal and bar in the task, and the `worker.md` line in `Context:`.
-
 - **Workers never touch the GPUs.** No CUDA tests (`--ignored`), `bench`, `serve`, `chat`,
   `compare_cuda.py` or other comparison scripts: they share two 8 GB cards with the orchestrator's
   gates and benchmarks and would run out of memory or distort timings. A worker's `done-when` is
@@ -127,8 +124,8 @@ the pstack brief's goal and bar in the task, and the `worker.md` line in `Contex
   `CARGO_TARGET_DIR` to a directory on disk (for example `target/delegate`) in the launch
   environment and in each `--verify` command. A cold build with the CUDA feature takes minutes:
   pass a long `--timeout` and `--verify-timeout`.
-- pstack's **unslop** rules apply to everything a worker writes (no em or en dashes, plain ASCII
-  punctuation), and AGENTS.md bans attribution trailers. Workers never commit.
+- AGENTS.md applies to workers: no code comments, no attribution trailers, no em or en dashes.
+  Workers never commit.
 - Models: the default (`opencode-go/deepseek-v4.1-flash#max`) for most work;
   `opencode/deepseek-v4.1-flash-free` for simple, well-specified tasks; `openai/gpt-6.2-sol` for
   harder ones, which uses the user's ChatGPT allowance.

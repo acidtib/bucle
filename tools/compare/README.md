@@ -153,8 +153,11 @@ OPENBLAS_NUM_THREADS=1 python3 tools/compare/compare_cuda.py \
   compare-output/Inkling-2-Mini-Q8_0.gguf
 ```
 
-The script runs both short prompts, a 67-token per-visit trace, a 32-step
-greedy continuation and the 1,104-token sliding-window wrap. For each case,
+By default the script runs both short prompts, a 67-token per-visit trace and
+a 32-step greedy continuation, about four minutes of CPU oracle. Add `wrap`
+(the 1,104-token sliding-window wrap, about an hour on the CPU) and `chat`
+to `--cases` only when attention, the K/V rings or positions change, or at a
+milestone end. For each case,
 the CPU oracle dumps its own expert IDs with `--dump-routes`. The CUDA run
 pins those IDs with `--routes` and writes back its selected IDs to check
 their order exactly. The gates use maximum relative L2 per row

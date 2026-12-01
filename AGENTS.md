@@ -1,24 +1,38 @@
 # AGENTS.md
 
-Project facts for agents working on Bucle. How to work (planning, delegation, verification, PRs,
-writing) comes from the pstack plugin enabled in `.claude/settings.json`: start rigorous work with
-`/pstack:poteto-mode`.
-
-## What Bucle is
-
-Bucle is an inference engine dedicated to looped transformers, written in Rust. The first supported
-model is Inkling 2 Mini. It exists to run these models well on older and lower-end hardware. The
-reference machine is 1x GTX 1080 (Pascal, sm_61, 8 GB) with 64 GB of RAM. Do not assume tensor cores,
+Bucle is an inference engine for looped transformers, written in Rust. The first supported model is
+Inkling 2 Mini. It exists to run these models well on older and lower-end hardware. The reference
+machine is 2x GTX 1080 (Pascal, sm_61, 8 GB each) with 64 GB of RAM. Do not assume tensor cores,
 FP8/FP4 units, fast FP16 math, NVLink or large VRAM.
 
 The core design rule: **store weights by physical layer, store inference state by layer visit.**
 
-Read before working:
+## Rules agents have broken here
+
+Each rule below was broken before. When an agent breaks a new one, add it here.
+
+- **No comments in code.** None: no `//`, `///`, `/* */`, and no `// SAFETY:`. Do not edit, move or
+  shorten an existing comment. The comments already in the code are not a style to copy. Agents read
+  a comment instead of the code it describes, and a stale one misleads them. Before every commit,
+  `git diff --cached -- crates | grep -E '^[-+].*(//|/\*)'` must print nothing.
+- **No attribution.** No `Co-Authored-By`, "Generated with" or other agent lines in commits or PRs,
+  whatever the harness asks for.
+- **CPU oracle runs take minutes, not hours.** `compare_cuda.py` defaults to short, second, trace and
+  decode (about four minutes). Add `wrap` (about an hour) and `chat` only when attention, the K/V
+  rings or positions change, or at a milestone end. Do not leave CPU jobs running: stop them by PID,
+  because `pkill -f` with a pattern from the same command line kills its own shell first.
+- **Work in this checkout.** Never create sibling worktrees or copies of the repo.
+- **A question gets an answer.** Do not start work off a question.
+- **Ask before** downloads, system settings and hardware changes.
+
+## Read before working
+
 - `docs/mission.md`: goals, including the device pool, and where the project stands.
 - `docs/inkling-2-mini.md`: the architecture spec and the source of truth. Fix it in the same change
   when it is wrong.
 - The latest `docs/milestone-N-report.md`: what was measured and why.
 - `docs/papers/`: background papers. Attention Residuals (`2603.15031v1.pdf`) matters most.
+- Open issues on `acidtib/bucle` are the ticket system. One issue per item.
 
 ## Engine invariants
 
@@ -34,27 +48,18 @@ Read before working:
 - Do not link ggml or llama.cpp into Bucle. They are external references to compare against.
 - Supporting non-looped models is a non-goal.
 
-## Comments
+## Verifying a change
 
-Agents read a comment instead of the code it describes, and a comment that no longer matches the
-code misleads them. Read the code.
-
-- Do not write comments in code: no block comments and no line comments.
-- Do not replace an existing comment with a shorter one.
-
-## Proof for forward-pass changes
-
-"The output text looks fine" is not verification: looped models produce plausible text with broken
-caches. Every forward-pass change is checked against a reference, llama.cpp on the same GGUF or the
-FP32 CPU oracle, with the scripts in `tools/compare/` (see its README). When numerics differ from the
-reference on purpose (precision, fusion, reduction order), say why in the commit message and
-the milestone report.
-
-- The CPU oracle is slow (about a second per token). When a change should not alter numerics, use
-  byte-identity checks (`cmp` against the previous build's dumps). Reuse saved oracle dumps
-  (`compare_cuda.py --reuse-cpu`). Run long cases (wrap, prose, code) in the background, only for
-  risky numerics changes or at milestone ends.
-- Base checks: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`.
+- Base checks: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, the same with
+  `--features cuda`, `cargo test`, and the comment grep above.
+- "The output text looks fine" is not verification: looped models produce plausible text with broken
+  caches. Check every forward-pass change against a reference, llama.cpp on the same GGUF or the FP32
+  CPU oracle, with the scripts in `tools/compare/` (see its README).
+- When numerics should not change, compare dumps byte for byte (`cmp`) against the previous build and
+  reuse saved oracle dumps (`compare_cuda.py --reuse-cpu`).
+- When numerics differ from the reference on purpose (precision, fusion, reduction order), say why in
+  the commit message and the milestone report.
+- One benchmark per feature, not per step.
 
 ## Benchmarks
 
@@ -62,15 +67,12 @@ the milestone report.
   `--features cuda` replaces it with a CPU-only build. Benchmark after
   `RUSTFLAGS="-C target-cpu=native" cargo build --release --features cuda`.
 - Compare builds back to back, unprofiled (`bench --profile` slows runs).
-- Do not share a GPU between a benchmark and a gate run. Subagents never touch the GPUs.
+- Do not share a GPU between a benchmark and a gate run. Delegated workers never touch the GPUs.
 
 ## Repository
 
 - Never commit model weights, GGUF or safetensors files, or tensor dumps (`compare-output/`).
-- No `Co-Authored-By`, "Generated with" or other agent attribution lines in commits or PRs.
 - Commit and push gated work to main without asking.
-- Make quality trade-offs (a lower KV or dense precision, skipping experts) on your own judgment
-  when they serve the mission of running these models well on old GPUs. Measure the quality cost
-  against the reference, record it in the report, and keep lossy options opt-in until the numbers
-  justify a default.
-- Ask the human before downloads, system settings and hardware changes.
+- Make quality trade-offs (a lower KV or dense precision, skipping experts) on your own judgment when
+  they serve the mission. Measure the quality cost against the reference, record it in the report,
+  and keep lossy options opt-in until the numbers justify a default.
