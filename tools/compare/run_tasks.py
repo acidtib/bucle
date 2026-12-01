@@ -96,6 +96,7 @@ def run_code_task(args, base, task):
         finish=choice.get("finish_reason"),
         tokens=response.get("usage", {}).get("completion_tokens"),
         reply=text,
+        reasoning=choice["message"].get("reasoning_content") or "",
     )
 
 
