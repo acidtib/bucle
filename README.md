@@ -1,6 +1,6 @@
 # Bucle
 
-Bucle runs looped transformers on old GPUs. It is written in Rust. The first model it
+Bucle runs looped transformers on Pascal and other GPUs without tensor cores. It is written in Rust. The first model it
 supports is Inkling 2 Mini.
 
 It targets Pascal (GTX 10-series) cards and other older or lower-end GPUs, with 8 GB of VRAM
