@@ -1,4 +1,5 @@
 use std::cmp::Ordering;
+use std::net::SocketAddr;
 
 use ed25519_dalek::{Signer, SigningKey};
 use serde::{Deserialize, Serialize};
@@ -19,6 +20,8 @@ pub struct Member {
     pub node: NodeId,
     pub name: String,
     pub devices: Vec<Device>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link_addr: Option<SocketAddr>,
 }
 
 impl Member {
@@ -30,8 +33,23 @@ impl Member {
         for device in &self.devices {
             validate_name(&device.name, "device")?;
         }
+        if let Some(addr) = self.link_addr {
+            validate_link_addr(addr)?;
+        }
         Ok(())
     }
+}
+
+pub fn validate_link_addr(addr: SocketAddr) -> Result<()> {
+    let ip = addr.ip().to_canonical();
+    if addr.port() == 0
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || matches!(ip, std::net::IpAddr::V4(ip) if ip.is_broadcast())
+    {
+        return Err(PoolError::InvalidLinkAddress(addr));
+    }
+    Ok(())
 }
 
 fn validate_name(name: &str, kind: &'static str) -> Result<()> {

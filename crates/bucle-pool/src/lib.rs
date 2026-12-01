@@ -4,12 +4,15 @@ mod identity;
 pub mod link;
 mod membership;
 pub mod net;
+pub mod node;
 mod owner;
 pub mod store;
 mod token;
 
 pub use identity::{ConnectProof, NodeId, NodeIdentity, Nonce, OwnerKey, PoolId, generate_nonce};
-pub use membership::{Device, Member, Membership, SignedMembership, VerifiedMembership};
+pub use membership::{
+    Device, Member, Membership, SignedMembership, VerifiedMembership, validate_link_addr,
+};
 pub use owner::OwnerState;
 pub use store::{PoolDir, default_config_dir};
 pub use token::{JoinRequest, JoinRequestBody, JoinToken, TokenId, TokenRecord};
@@ -71,6 +74,8 @@ pub enum PoolError {
     InvalidTokenEncoding,
     #[error("invalid owner address; expected a host and port")]
     InvalidAddress,
+    #[error("invalid link address {0}; expected a unicast IP address and a nonzero port")]
+    InvalidLinkAddress(std::net::SocketAddr),
     #[error("join token lifetime and use count must both be positive")]
     InvalidTokenLimits,
     #[error("join token expiry is out of range")]

@@ -223,8 +223,9 @@ impl LinkEndpoint {
             .await
             .ok_or_else(|| LinkError::Accept("endpoint is closed".into()))?;
         let address = incoming.remote_address();
-        let connection = incoming
+        let connection = tokio::time::timeout(ACCEPT_TIMEOUT, incoming)
             .await
+            .map_err(|_| LinkError::Accept(format!("authentication timed out at {address}")))?
             .map_err(|error| LinkError::Accept(format!("peer at {address}: {error}")))?;
         let certificates = connection
             .peer_identity()
@@ -270,6 +271,14 @@ pub struct Link(Arc<LinkConnection>);
 impl Link {
     pub fn peer(&self) -> NodeId {
         self.0.peer
+    }
+
+    pub fn remote_addr(&self) -> SocketAddr {
+        self.0.connection.remote_address()
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.0.connection.close_reason().is_none()
     }
 
     pub fn close(&self) {

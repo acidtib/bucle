@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::net::SocketAddr;
 
 use ed25519_dalek::SigningKey;
 use serde::{Deserialize, Serialize};
@@ -39,6 +40,7 @@ impl OwnerState {
                 node: owner_node,
                 name: name.into(),
                 devices,
+                link_addr: None,
             }],
         };
         let membership = SignedMembership::sign(&membership, &owner_key)?.verify()?;
@@ -138,10 +140,11 @@ impl OwnerState {
         }
         request.authenticate(&record.secret, body.node)?;
 
-        let member = Member {
+        let mut member = Member {
             node: body.node,
             name: body.name,
             devices: body.devices,
+            link_addr: None,
         };
         let mut membership = self.membership.membership().clone();
         if let Some(existing) = membership
@@ -149,6 +152,7 @@ impl OwnerState {
             .iter_mut()
             .find(|old| old.node == member.node)
         {
+            member.link_addr = existing.link_addr;
             *existing = member;
         } else {
             membership.members.push(member);
@@ -172,6 +176,22 @@ impl OwnerState {
         membership.members.retain(|member| member.node != *node);
         self.membership = sign_next(membership, &self.owner_key)?;
         Ok(self.membership.signed().clone())
+    }
+
+    pub fn record_link_addr(&mut self, node: NodeId, addr: SocketAddr) -> Result<bool> {
+        let current = self.membership.authorize(&node)?;
+        if current.link_addr == Some(addr) {
+            return Ok(false);
+        }
+        let mut membership = self.membership.membership().clone();
+        let member = membership
+            .members
+            .iter_mut()
+            .find(|member| member.node == node)
+            .ok_or_else(|| self.membership.not_member(&node))?;
+        member.link_addr = Some(addr);
+        self.membership = sign_next(membership, &self.owner_key)?;
+        Ok(true)
     }
 
     pub fn rename(&mut self, node: &NodeId, name: impl Into<String>) -> Result<SignedMembership> {

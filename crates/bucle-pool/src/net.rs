@@ -2,16 +2,17 @@
 
 use std::borrow::Cow;
 use std::io::{self, BufRead, BufReader, Write};
-use std::net::{TcpListener, TcpStream, ToSocketAddrs};
+use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
+use crate::identity::encode_hex;
 use crate::{
-    ConnectProof, Device, JoinRequest, JoinToken, NodeIdentity, Nonce, PoolDir, PoolError, Result,
-    SignedMembership, VerifiedMembership, generate_nonce, json,
+    ConnectProof, Device, JoinRequest, JoinToken, NodeIdentity, Nonce, PoolDir, PoolError, PoolId,
+    Result, SignedMembership, VerifiedMembership, generate_nonce, json,
 };
 
 const LINE_LIMIT: usize = 64 * 1024;
@@ -22,11 +23,22 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 enum Message<'a> {
     HelloJoin,
     HelloConnect,
-    Challenge { nonce: Nonce },
+    HelloLinkAddress,
+    Challenge {
+        nonce: Nonce,
+    },
     Join(JoinRequest),
-    Connect { proof: ConnectProof },
+    Connect {
+        proof: ConnectProof,
+    },
+    LinkAddress {
+        proof: ConnectProof,
+        addr: SocketAddr,
+    },
     Membership(Cow<'a, SignedMembership>),
-    Refused { reason: String },
+    Refused {
+        reason: String,
+    },
 }
 
 pub(crate) fn check_membership_size(membership: &SignedMembership) -> Result<()> {
@@ -90,9 +102,8 @@ pub fn serve_until(
 }
 
 fn handle(wire: &mut Wire, dir: &PoolDir) -> Result<(SignedMembership, String)> {
-    let joining = match wire.receive()? {
-        Message::HelloJoin => true,
-        Message::HelloConnect => false,
+    let hello = match wire.receive()? {
+        hello @ (Message::HelloJoin | Message::HelloConnect | Message::HelloLinkAddress) => hello,
         _ => return Err(PoolError::Protocol("a join or connect hello")),
     };
     let nonce = generate_nonce()?;
@@ -100,8 +111,8 @@ fn handle(wire: &mut Wire, dir: &PoolDir) -> Result<(SignedMembership, String)> 
     let request = wire.receive()?;
     let _lock = dir.lock_owner()?;
     let mut owner = dir.load_owner()?.ok_or(PoolError::NotOwner)?;
-    match request {
-        Message::Join(request) if joining => {
+    match (hello, request) {
+        (Message::HelloJoin, Message::Join(request)) => {
             let now = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map_err(|_| PoolError::Clock)?
@@ -114,15 +125,75 @@ fn handle(wire: &mut Wire, dir: &PoolDir) -> Result<(SignedMembership, String)> 
                 format!("admitted node {node} (generation {generation})"),
             ))
         }
-        Message::Connect { proof } if !joining => {
+        (Message::HelloConnect, Message::Connect { proof }) => {
             let held = owner.membership();
             let member = held.authorize_connect(&proof, &nonce)?;
             let generation = held.membership().generation;
             let event = format!("served node {} (generation {generation})", member.node);
             Ok((held.signed().clone(), event))
         }
+        (Message::HelloLinkAddress, Message::LinkAddress { proof, addr }) => {
+            let pool = owner.membership().membership().pool;
+            if !proof.node.verify_signature(
+                &link_address_message(pool, &nonce, proof.node, addr),
+                &proof.signature,
+            ) {
+                return Err(PoolError::ConnectSignature);
+            }
+            if owner.record_link_addr(proof.node, addr)? {
+                dir.save_owner(&owner)?;
+            }
+            Ok((
+                owner.membership().signed().clone(),
+                format!("served link address for node {} at {addr}", proof.node),
+            ))
+        }
         _ => Err(PoolError::Protocol("a proof matching the hello")),
     }
+}
+
+fn link_address_message(
+    pool: PoolId,
+    nonce: &Nonce,
+    node: crate::NodeId,
+    addr: SocketAddr,
+) -> Vec<u8> {
+    [
+        b"bucle-link-address-v1\0".as_slice(),
+        pool.as_bytes(),
+        nonce,
+        node.as_bytes(),
+        addr.to_string().as_bytes(),
+    ]
+    .concat()
+}
+
+pub fn publish_link_addr(
+    owner_addr: &str,
+    node: &NodeIdentity,
+    held: &VerifiedMembership,
+    addr: SocketAddr,
+    timeout: Duration,
+) -> Result<VerifiedMembership> {
+    let mut wire = Wire::connect(owner_addr, timeout)?;
+    let nonce = wire.challenge(&Message::HelloLinkAddress)?;
+    let proof = ConnectProof {
+        node: node.id(),
+        signature: encode_hex(&node.sign(&link_address_message(
+            held.membership().pool,
+            &nonce,
+            node.id(),
+            addr,
+        ))),
+    };
+    let signed = wire.membership(&Message::LinkAddress { proof, addr })?;
+    let updated = held.accept_update(&signed)?;
+    if updated.authorize(&node.id())?.link_addr != Some(addr) {
+        return Err(PoolError::Protocol(
+            "membership with the published link address",
+        ));
+    }
+    Ok(updated)
 }
 
 pub fn join(

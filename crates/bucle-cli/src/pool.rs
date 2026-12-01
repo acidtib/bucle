@@ -1,11 +1,13 @@
-use std::net::{SocketAddr, TcpListener, UdpSocket};
+use std::net::{IpAddr, SocketAddr, TcpListener, UdpSocket};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use std::{env, fs};
 
 use anyhow::{Context, Result, bail, ensure};
 use bucle_pool::{
-    Device, JoinToken, NodeId, OwnerState, PoolDir, PoolError, TokenId, VerifiedMembership,
-    default_config_dir, net,
+    Device, JoinToken, NodeId, NodeIdentity, OwnerState, PoolDir, PoolError, TokenId,
+    VerifiedMembership, default_config_dir, link::LinkEndpoint, net, node as pool_node,
+    validate_link_addr,
 };
 use clap::Subcommand;
 
@@ -25,6 +27,15 @@ pub enum PoolCommand {
     Serve {
         #[arg(long, value_name = "ADDR")]
         listen: Option<String>,
+    },
+    #[command(about = "Connect to pool members and report link profiles")]
+    Node {
+        #[arg(long, default_value = "0.0.0.0:7741", help = "QUIC listen address")]
+        listen: SocketAddr,
+        #[arg(long, value_name = "IP", help = "IP address to publish to the pool")]
+        advertise: Option<IpAddr>,
+        #[arg(long, help = "Report one result per peer, then exit")]
+        once: bool,
     },
     /// Issue a join token from the owner machine.
     Token {
@@ -58,6 +69,11 @@ impl PoolCommand {
         let dir = PoolDir::new(default_config_dir().context("locate Bucle config directory")?);
         match self {
             Self::Serve { listen } => serve(dir, listen.as_deref()),
+            Self::Node {
+                listen,
+                advertise,
+                once,
+            } => run_node(dir, *listen, *advertise, *once),
             Self::Status => status(&dir),
             command => {
                 let _lock = dir.lock_owner().context("lock pool state")?;
@@ -113,7 +129,7 @@ impl PoolCommand {
                 Ok(())
             }
             Self::Revoke { .. } => bail!("specify a node or --token ID"),
-            Self::Serve { .. } | Self::Status => {
+            Self::Serve { .. } | Self::Node { .. } | Self::Status => {
                 bail!("this pool command does not change pool state")
             }
         }
@@ -169,6 +185,148 @@ fn serve(dir: PoolDir, listen: Option<&str>) -> Result<()> {
     let listener = TcpListener::bind(listen).with_context(|| format!("listen on {listen}"))?;
     println!("Listening for pool requests on {}", listener.local_addr()?);
     net::serve(listener, dir, |event| println!("{event}")).context("serve pool requests")
+}
+
+fn run_node(dir: PoolDir, listen: SocketAddr, advertise: Option<IpAddr>, once: bool) -> Result<()> {
+    let dir = Arc::new(dir);
+    let (identity, held) = {
+        let _lock = dir.lock_owner().context("lock pool state")?;
+        let held = match dir.load_owner().context("load pool owner state")? {
+            Some(owner) => owner.membership().clone(),
+            None => dir
+                .load_membership()
+                .context("load pool membership")?
+                .context("this machine does not hold a pool")?,
+        };
+        let identity = dir
+            .load_or_create_identity()
+            .context("load node identity")?;
+        (Arc::new(identity), held)
+    };
+    let id = identity.id();
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .context("start pool link runtime")?
+        .block_on(async {
+            let endpoint = LinkEndpoint::bind(listen, &identity, held.clone())?;
+            let bound = endpoint.local_addr()?;
+            let ip = match advertise {
+                Some(ip) => ip,
+                None if bound.ip().is_unspecified() => {
+                    lan_ip().context("pass --advertise IP to select the published address")?
+                }
+                None => bound.ip(),
+            };
+            ensure!(
+                ip.is_ipv4() == bound.is_ipv4(),
+                "advertised IP family does not match the listen address; pass --advertise IP"
+            );
+            let addr = match (advertise, bound.ip().is_unspecified()) {
+                (None, false) => bound,
+                _ => SocketAddr::new(ip, bound.port()),
+            };
+            validate_link_addr(addr)?;
+            eprintln!("Listening for pool links on {bound}; publishing {addr}");
+            let (send, membership) = tokio::sync::watch::channel(held);
+            tokio::select! {
+                result = pool_node::run(endpoint, id, membership, once, print_peer) => {
+                    result.context("run pool node")
+                }
+                result = refresh_link_membership(dir, identity, addr, send) => result,
+            }
+        })
+}
+
+async fn refresh_link_membership(
+    dir: Arc<PoolDir>,
+    identity: Arc<NodeIdentity>,
+    addr: SocketAddr,
+    send: tokio::sync::watch::Sender<VerifiedMembership>,
+) -> Result<()> {
+    let mut interval = tokio::time::interval(Duration::from_secs(1));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut last_failure = None;
+    loop {
+        interval.tick().await;
+        let dir = dir.clone();
+        let identity = identity.clone();
+        match tokio::task::spawn_blocking(move || update_link_membership(&dir, &identity, addr))
+            .await
+            .context("join membership refresh task")?
+        {
+            Ok(updated) => {
+                last_failure = None;
+                send.send_if_modified(|held| {
+                    if held.signed() == updated.signed() {
+                        return false;
+                    }
+                    *held = updated;
+                    true
+                });
+            }
+            Err(error @ PoolError::Network { .. }) => {
+                let detail = error.to_string();
+                if last_failure.as_ref() != Some(&detail) {
+                    eprintln!("Pool membership refresh failed: {detail}");
+                    last_failure = Some(detail);
+                }
+            }
+            Err(error) => return Err(error).context("refresh pool link membership"),
+        }
+    }
+}
+
+fn update_link_membership(
+    dir: &PoolDir,
+    identity: &NodeIdentity,
+    addr: SocketAddr,
+) -> bucle_pool::Result<VerifiedMembership> {
+    let _lock = dir.lock_owner()?;
+    if let Some(mut owner) = dir.load_owner()? {
+        if owner.record_link_addr(identity.id(), addr)? {
+            dir.save_owner(&owner)?;
+        }
+        return Ok(owner.membership().clone());
+    }
+    let held = dir
+        .load_membership()?
+        .ok_or(PoolError::Protocol("stored pool membership"))?;
+    let owner = dir
+        .load_member_addr()?
+        .ok_or(PoolError::Protocol("stored owner address"))?;
+    let updated = if held.authorize(&identity.id())?.link_addr == Some(addr) {
+        net::fetch_with_timeout(&owner, identity, &held, STATUS_TIMEOUT)?
+    } else {
+        net::publish_link_addr(&owner, identity, &held, addr, STATUS_TIMEOUT)?
+    };
+    if updated.membership().generation > held.membership().generation {
+        dir.save_membership(updated.signed())?;
+    }
+    Ok(updated)
+}
+
+fn print_peer(peer: &pool_node::PeerStatus) {
+    let addr = peer
+        .addr
+        .map_or_else(|| "unknown".into(), |addr| addr.to_string());
+    let node = peer.node;
+    match &peer.result {
+        Ok(profile) => {
+            let rtt_ms = profile.round_trip.as_secs_f64() * 1e3;
+            let throughput = profile
+                .transfers
+                .iter()
+                .map(|transfer| {
+                    let mb_per_s = transfer.round_trip_bytes_per_second / 1e6;
+                    format!("{} B: {mb_per_s:.2} MB/s", transfer.payload_bytes)
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            println!("{node} {addr} RTT {rtt_ms:.3} ms throughput {throughput}");
+        }
+        Err(error) => println!("{node} {addr} error {}", error.escape_debug()),
+    }
 }
 
 fn join(dir: &PoolDir, token: &JoinToken, name: Option<&str>) -> Result<()> {
@@ -326,14 +484,19 @@ fn truncate_name(name: &str) -> &str {
 }
 
 fn lan_addr() -> Result<String> {
+    let ip = lan_ip().context("pass --addr HOST:PORT to select the owner address")?;
+    Ok(SocketAddr::new(ip, DEFAULT_PORT).to_string())
+}
+
+fn lan_ip() -> Result<IpAddr> {
     // UDP connect only selects an interface and does not send a packet.
     let addr = UdpSocket::bind("0.0.0.0:0")
         .and_then(|socket| {
             socket.connect("192.0.2.1:9")?;
             socket.local_addr()
         })
-        .context("could not determine a LAN address; pass --addr HOST:PORT")?;
-    Ok(SocketAddr::new(addr.ip(), DEFAULT_PORT).to_string())
+        .context("could not determine a LAN address")?;
+    Ok(addr.ip())
 }
 
 fn devices() -> Result<Vec<Device>> {
