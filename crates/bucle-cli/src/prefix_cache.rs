@@ -5,12 +5,6 @@
 //! on (the identity: model and drafter files, the bucle binary, K/V and prefill
 //! formats). Its header repeats the identity and the tokens, so a hash collision cannot
 //! load the wrong state, and the engine checks the state's shape again before using it.
-//!
-//! File layout, little-endian: magic, identity (32 bytes), token count and tokens
-//! (u32), position, shape length and shape (u64), blob count, then each blob's length
-//! and bytes, then a trailer of magic and the length of everything before it. A file
-//! is written under a temporary name and renamed once complete, so a crash leaves no
-//! file that looks valid.
 
 use std::{
     fs::{self, File},

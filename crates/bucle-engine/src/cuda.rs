@@ -1171,14 +1171,12 @@ pub struct CudaState<'a> {
     checkpoint: Option<Checkpoint>,
 }
 
-/// Host copies of the state that tokens after `position` overwrite. Full-length K/V
-/// caches keep every row below `position`; sliding rings and convolution histories do
-/// not. The buffers are allocated on the first checkpoint and reused.
 struct Checkpoint {
     /// None after `reset`: the next sequence overwrites the full-length rows.
     position: Option<usize>,
     stage: StageCheckpoint,
     drafter: Option<(usize, Vec<f32>)>,
+    rings_saved: bool,
 }
 
 #[derive(Default)]
@@ -2758,22 +2756,12 @@ impl<'a> CudaState<'a> {
         Ok(())
     }
 
-    /// Saves the state at the current position for `rewind`, replacing any earlier
-    /// checkpoint.
     pub fn checkpoint(&mut self) -> Result<()> {
         ensure!(self.pending.is_none(), "checkpoint while verifying");
         if self.checkpoint.is_none() {
             let stage = &self.stage;
             let mut saved = StageCheckpoint::default();
             for (index, slot) in stage.slots.iter().enumerate() {
-                if slot.sliding && (slot.kv.capacity as usize) < self.context.limit {
-                    let page = slot.kv.pages.first().context("checkpoint ring page")?;
-                    saved.rings.push((
-                        index,
-                        page.keys.checkpoint(stage.pool.primary())?,
-                        page.values.checkpoint(stage.pool.primary())?,
-                    ));
-                }
                 for (history_index, history) in slot.conv.iter().enumerate() {
                     if !history.is_empty() {
                         saved.conv.push((
@@ -2788,21 +2776,12 @@ impl<'a> CudaState<'a> {
                 position: None,
                 stage: saved,
                 drafter: None,
+                rings_saved: false,
             });
         }
         let checkpoint = self.checkpoint.as_mut().context("checkpoint buffers")?;
         let stage = &self.stage;
-        let device = stage.pool.primary();
-        let stream = &device.stream;
-        for (index, keys, values) in &mut checkpoint.stage.rings {
-            let page = stage
-                .slots
-                .get(*index)
-                .and_then(|slot| slot.kv.pages.first())
-                .context("checkpoint ring page")?;
-            page.keys.save(keys, device)?;
-            page.values.save(values, device)?;
-        }
+        let stream = &stage.pool.primary().stream;
         for (index, history_index, saved) in &mut checkpoint.stage.conv {
             let history = stage
                 .slots
@@ -2813,6 +2792,68 @@ impl<'a> CudaState<'a> {
         }
         checkpoint.drafter = self.drafter.as_ref().map(dspark::Dspark::saved);
         checkpoint.position = Some(self.position);
+        checkpoint.rings_saved = false;
+        Ok(())
+    }
+
+    fn checkpointed_rings(&self) -> impl Iterator<Item = (usize, &Slot)> {
+        let limit = self.context.limit;
+        self.stage
+            .slots
+            .iter()
+            .enumerate()
+            .filter(move |(_, slot)| slot.sliding && (slot.kv.capacity as usize) < limit)
+    }
+
+    fn save_rings_before(&mut self, len: usize) -> Result<()> {
+        let Some(checkpoint) = &self.checkpoint else {
+            return Ok(());
+        };
+        let Some(position) = checkpoint.position else {
+            return Ok(());
+        };
+        if checkpoint.rings_saved || len == 0 {
+            return Ok(());
+        }
+        let Some(capacity) = self
+            .checkpointed_rings()
+            .map(|(_, slot)| slot.kv.capacity as usize)
+            .min()
+        else {
+            return Ok(());
+        };
+        let last = self.position + len - 1;
+        if last + self.model.config.window + 1 < position + capacity {
+            return Ok(());
+        }
+        let device = self.stage.pool.primary();
+        let allocate = checkpoint.stage.rings.is_empty();
+        let mut rings = Vec::new();
+        if allocate {
+            for (index, slot) in self.checkpointed_rings() {
+                let page = slot.kv.pages.first().context("checkpoint ring page")?;
+                rings.push((
+                    index,
+                    page.keys.checkpoint(device)?,
+                    page.values.checkpoint(device)?,
+                ));
+            }
+        }
+        let checkpoint = self.checkpoint.as_mut().context("checkpoint buffers")?;
+        if allocate {
+            checkpoint.stage.rings = rings;
+        }
+        for (index, keys, values) in &mut checkpoint.stage.rings {
+            let page = self
+                .stage
+                .slots
+                .get(*index)
+                .and_then(|slot| slot.kv.pages.first())
+                .context("checkpoint ring page")?;
+            page.keys.save(keys, device)?;
+            page.values.save(values, device)?;
+        }
+        checkpoint.rings_saved = true;
         Ok(())
     }
 
@@ -2838,7 +2879,12 @@ impl<'a> CudaState<'a> {
         let stage = &mut self.stage;
         let device = stage.pool.primary();
         let stream = &device.stream;
-        for (index, keys, values) in &checkpoint.stage.rings {
+        let rings: &[_] = if checkpoint.rings_saved {
+            &checkpoint.stage.rings
+        } else {
+            &[]
+        };
+        for (index, keys, values) in rings {
             let page = stage
                 .slots
                 .get_mut(*index)
@@ -3109,6 +3155,7 @@ impl<'a> CudaState<'a> {
             "token ID outside unpadded vocabulary"
         );
         check_route_coverage(self.forced_routes.as_ref(), self.position + ids.len())?;
+        self.save_rings_before(ids.len())?;
         if pages > self.context.pages {
             // Verify may request growth before it writes any rows. An already
             // written verification chunk must be committed or rewound first.
@@ -5062,7 +5109,8 @@ mod tests {
         let pattern = [13225, 11, 2375, 0, 198, 47, 787, 4328];
         let tokens: Vec<usize> = pattern.iter().copied().cycle().take(ring + 700).collect();
         let (prompt, tail) = tokens.split_at(ring + 100);
-        let limit = tokens.len() + 16;
+        let long: Vec<usize> = pattern.iter().copied().cycle().skip(3).take(ring).collect();
+        let limit = prompt.len() + long.len() + 16;
         let page_rows = ATTEND_SPLIT as usize;
         for format in [KvFormat::F32, KvFormat::F16] {
             let run = |sliding_rows: Option<usize>| -> Result<(Vec<u32>, bool)> {
@@ -5101,6 +5149,20 @@ mod tests {
                         assert_eq!(state.position, prompt.len());
                     }
                 }
+                let saved = |state: &CudaState| {
+                    state
+                        .checkpoint
+                        .as_ref()
+                        .is_some_and(|checkpoint| checkpoint.rings_saved)
+                };
+                assert!(!saved(&state));
+                state.rewind()?;
+                for piece in long.chunks(500) {
+                    record(state.prefill_last(piece)?);
+                }
+                assert_eq!(saved(&state), wraps);
+                state.rewind()?;
+                assert_eq!(state.position, prompt.len());
                 for piece in tail.chunks(300) {
                     record(state.prefill_last(piece)?);
                 }
@@ -5147,15 +5209,8 @@ mod tests {
                 let mut record = |row: Vec<f32>| bits.extend(row.into_iter().map(f32::to_bits));
                 record(state.prefill_last(&[13225; ATTEND_SPLIT as usize - 1])?);
                 state.checkpoint()?;
-                assert!(
-                    !state
-                        .checkpoint
-                        .as_ref()
-                        .context("test checkpoint")?
-                        .stage
-                        .rings
-                        .is_empty()
-                );
+                let saved = state.checkpoint.as_ref().context("test checkpoint")?;
+                assert!(saved.stage.rings.is_empty() && !saved.rings_saved);
                 for replay in [false, true] {
                     record(state.prefill_last(&[2375, 198])?);
                     assert_eq!(state.context.pages, pages.max(if replay { 3 } else { 2 }));
