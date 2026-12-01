@@ -171,6 +171,16 @@ pub(crate) fn with_session(
         state
             .attach_drafter(draft)
             .context("load DSpark drafter; reduce the first GPU cache if VRAM is low")?;
+        if let Some(drafter) = state.drafter_context() {
+            eprintln!(
+                "DSpark drafter: drafts up to position {drafter} of {context}{}",
+                if drafter < context {
+                    "; later tokens decode without drafts"
+                } else {
+                    ""
+                }
+            );
+        }
     }
     print_expert_pool(&state, &model, args.attn_format, args.prefill_activations)?;
     let mut session = Session::new(state, tokenizer, template, context, draft.is_some());

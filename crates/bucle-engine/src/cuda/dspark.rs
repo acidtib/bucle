@@ -386,6 +386,14 @@ impl Dspark {
         self.context + rows + self.block > self.capacity
     }
 
+    pub(super) fn can_draft(&self) -> bool {
+        !self.exhausted(0)
+    }
+
+    pub(super) fn usable_context(&self) -> usize {
+        self.capacity - self.block
+    }
+
     pub(super) fn restore(&mut self, (context, feature): &(usize, Vec<f32>)) {
         self.context = *context;
         self.feature.clone_from(feature);

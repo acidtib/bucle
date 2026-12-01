@@ -2905,6 +2905,10 @@ impl<'a> CudaState<'a> {
         self.drafter.is_some()
     }
 
+    pub fn drafter_context(&self) -> Option<usize> {
+        self.drafter.as_ref().map(dspark::Dspark::usable_context)
+    }
+
     /// Every device that holds expert slots, for startup output.
     pub fn expert_pool(&self) -> Vec<PoolDevice> {
         self.stage
@@ -2929,6 +2933,9 @@ impl<'a> CudaState<'a> {
         let Some(drafter) = &self.drafter else {
             bail!("no DSpark drafter attached");
         };
+        if !drafter.can_draft() {
+            return Ok(Vec::new());
+        }
         let device = self.stage.pool.primary();
         let width = self.model.config.width as u32;
         let raw = device.gather(&self.embedding, &[anchor])?;

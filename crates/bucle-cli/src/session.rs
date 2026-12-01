@@ -313,8 +313,12 @@ impl<'model> Session<'model> {
         while generated < max_tokens && !stopped {
             let anchor = sampler.sample(&logits)?;
             let want = depth.want(max_tokens - generated - 1);
-            if want > 0 && anchor != end {
-                let drafts = self.state.draft(anchor, want)?;
+            let drafts = if want > 0 && anchor != end {
+                self.state.draft(anchor, want)?
+            } else {
+                Vec::new()
+            };
+            if !drafts.is_empty() {
                 let drafted = drafts.len();
                 let mut proposed = vec![anchor];
                 proposed.extend(drafts);

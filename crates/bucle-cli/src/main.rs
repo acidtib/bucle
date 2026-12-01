@@ -567,6 +567,15 @@ fn run(command: &Command, input: &Input, state: &mut impl Inference) -> Result<(
                         }
                     };
                     context.pop();
+                    if drafts.is_empty() {
+                        let row = state.decode(next)?;
+                        decoded_ids.push(next);
+                        context.push(next);
+                        next = Sampler::argmax(&row)?;
+                        passes += 1;
+                        depth.record(0, 0);
+                        continue;
+                    }
                     let mut ids = vec![next];
                     ids.extend(&drafts);
                     let rows = state.verify(&ids)?;
