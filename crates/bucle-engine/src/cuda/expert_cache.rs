@@ -1197,6 +1197,101 @@ impl PrefillLease {
     }
 }
 
+struct PrefillPlan {
+    lent: Vec<(usize, usize, usize, usize, usize)>,
+    want: Vec<usize>,
+    extra: Vec<usize>,
+    freed: Vec<usize>,
+}
+
+impl PrefillPlan {
+    fn lent_slots(&self) -> usize {
+        self.lent.len()
+    }
+
+    fn lend(
+        &self,
+        policy: &mut Policy,
+        mut take: impl FnMut(usize) -> Result<()>,
+    ) -> Result<usize> {
+        let mut lent = 0;
+        for &(slot, class, _, _, _) in &self.lent {
+            ensure!(policy.lend(slot)? == class, "planned prefill slot class");
+            take(slot)?;
+            lent += 1;
+        }
+        Ok(lent)
+    }
+}
+
+fn prefill_loan_plan(
+    policy: &Policy,
+    slot: impl Fn(usize) -> Option<(usize, usize, usize)>,
+    staged: impl IntoIterator<Item = Option<usize>>,
+    stride: usize,
+    shares: &[usize],
+    bytes: usize,
+) -> Result<PrefillPlan> {
+    ensure!(stride != 0, "expert staging slot size is zero");
+    let mut held = vec![0usize; shares.len()];
+    for device in staged {
+        let device = device.context("staging slot")?;
+        *held.get_mut(device).context("staging device")? += 1;
+    }
+    let extra: Vec<_> = shares
+        .iter()
+        .zip(&held)
+        .map(|(&share, &held)| share.saturating_mul(2).saturating_sub(held))
+        .collect();
+    let want: Vec<_> = extra
+        .iter()
+        .enumerate()
+        .map(|(ordinal, &extra)| {
+            extra
+                .saturating_mul(stride)
+                .saturating_add(if ordinal == 0 { bytes } else { 0 })
+        })
+        .collect();
+    let mut lent = Vec::new();
+    let mut freed = vec![0usize; want.len()];
+    for index in (0..policy.resident.len()).rev() {
+        let Some((device, gate, down)) = slot(index) else {
+            continue;
+        };
+        let (Some(&need), Some(have)) = (want.get(device), freed.get_mut(device)) else {
+            continue;
+        };
+        if *have >= need {
+            continue;
+        }
+        let class = policy
+            .class_slots
+            .iter()
+            .position(|slots| slots.contains(&index))
+            .context("lent cache slot class")?;
+        *have = have.saturating_add(gate.saturating_add(down));
+        lent.push((index, class, device, gate, down));
+    }
+    let extra: Vec<_> = extra
+        .iter()
+        .enumerate()
+        .map(|(device, &extra)| {
+            let spare = freed
+                .get(device)
+                .copied()
+                .unwrap_or(0)
+                .saturating_sub(if device == 0 { bytes } else { 0 });
+            extra.min(spare / stride)
+        })
+        .collect();
+    Ok(PrefillPlan {
+        lent,
+        want,
+        extra,
+        freed,
+    })
+}
+
 pub(super) struct ExpertCache {
     policy: Policy,
     slots: Vec<Option<Slot>>,
@@ -1678,21 +1773,10 @@ impl ExpertCache {
             .sum()
     }
 
-    pub(super) fn lend_for_prefill(
-        &mut self,
-        pool: &Pool,
-        bytes: usize,
-        model: &Model,
-        workload: PrefillWork<'_>,
-    ) -> Result<PrefillLease> {
-        ensure!(self.prefill_rings.is_none(), "expert cache already lent");
-        self.refill_queue.clear();
-        let (gate, down) = self.staging_shape;
-        let stride = gate + down;
+    fn prefill_shares(&self, model: &Model, workload: PrefillWork<'_>) -> Result<Vec<usize>> {
         let active: Vec<_> = self.uploaders.iter().map(Option::is_some).collect();
         let mut shares = vec![0; active.len()];
         if self.peers.is_empty() {
-            // Keep the existing whole-layer ring when only one cache can stage.
             let experts = model
                 .layers
                 .iter()
@@ -1703,8 +1787,6 @@ impl ExpertCache {
                 *share = if active { experts } else { 0 };
             }
         } else {
-            // Full and sliding visits, and different expert formats, can favor
-            // different devices. Keep the largest predicted share on each.
             for layer in &model.layers {
                 let (gate, down) = expert_part_bytes(model, layer);
                 let predicted = prefill_ring_shares(
@@ -1717,6 +1799,66 @@ impl ExpertCache {
                 for (share, predicted) in shares.iter_mut().zip(predicted) {
                     *share = (*share).max(predicted);
                 }
+            }
+        }
+        Ok(shares)
+    }
+
+    fn prefill_plan(
+        &self,
+        bytes: usize,
+        model: &Model,
+        workload: PrefillWork<'_>,
+    ) -> Result<PrefillPlan> {
+        let (gate, down) = self.staging_shape;
+        let stride = gate
+            .checked_add(down)
+            .context("expert staging slot size overflow")?;
+        let shares = self.prefill_shares(model, workload)?;
+        prefill_loan_plan(
+            &self.policy,
+            |index| {
+                self.slots
+                    .get(index)
+                    .and_then(Option::as_ref)
+                    .map(|slot| (slot.device, slot.gate_up.data.len(), slot.down.data.len()))
+            },
+            self.staged.iter().map(|&index| {
+                self.slots
+                    .get(index)
+                    .and_then(Option::as_ref)
+                    .map(|slot| slot.device)
+            }),
+            stride,
+            &shares,
+            bytes,
+        )
+    }
+
+    pub(super) fn predicted_lent_slots(
+        &self,
+        bytes: usize,
+        model: &Model,
+        workload: PrefillWork<'_>,
+    ) -> Result<usize> {
+        Ok(self.prefill_plan(bytes, model, workload)?.lent_slots())
+    }
+
+    pub(super) fn lend_for_prefill(
+        &mut self,
+        pool: &Pool,
+        bytes: usize,
+        model: &Model,
+        workload: PrefillWork<'_>,
+    ) -> Result<PrefillLease> {
+        ensure!(self.prefill_rings.is_none(), "expert cache already lent");
+        self.refill_queue.clear();
+        let (gate, down) = self.staging_shape;
+        let stride = gate + down;
+        let plan = self.prefill_plan(bytes, model, workload)?;
+        for (ordinal, &bytes) in plan.want.iter().enumerate() {
+            if bytes != 0 {
+                self.drain(pool, ordinal)?;
             }
         }
         let mut rings: Vec<_> = self
@@ -1736,53 +1878,18 @@ impl ExpertCache {
                 .positions
                 .push(position);
         }
-        let extra: Vec<_> = rings
-            .iter()
-            .zip(shares)
-            .map(|(ring, share)| (2 * share).saturating_sub(ring.positions.len()))
-            .collect();
-        let want: Vec<_> = extra
-            .iter()
-            .enumerate()
-            .map(|(ordinal, &extra)| {
-                extra
-                    .saturating_mul(stride)
-                    .saturating_add(if ordinal == 0 { bytes } else { 0 })
-            })
-            .collect();
-        for (ordinal, &bytes) in want.iter().enumerate() {
-            if bytes != 0 {
-                self.drain(pool, ordinal)?;
-            }
+        {
+            let ExpertCache { policy, slots, .. } = self;
+            plan.lend(policy, |index| {
+                slots
+                    .get_mut(index)
+                    .and_then(Option::take)
+                    .map(|_| ())
+                    .context("lent expert slot")
+            })?;
         }
-        let mut lent = Vec::new();
-        let mut freed = vec![0usize; want.len()];
-        let policy_slots = self.policy.resident.len();
-        for index in (0..policy_slots).rev() {
-            let Some(device) = self
-                .slots
-                .get(index)
-                .and_then(Option::as_ref)
-                .map(|slot| slot.device)
-            else {
-                continue;
-            };
-            let (Some(&need), Some(have)) = (want.get(device), freed.get_mut(device)) else {
-                continue;
-            };
-            if *have >= need {
-                continue;
-            }
-            let class = self.policy.lend(index)?;
-            let slot = self
-                .slots
-                .get_mut(index)
-                .and_then(Option::take)
-                .context("lent expert slot")?;
-            let (gate, down) = (slot.gate_up.data.len(), slot.down.data.len());
-            *have += gate + down;
-            lent.push((index, class, device, gate, down));
-        }
+        let extra = plan.extra;
+        let freed = plan.freed;
         let mut extra_staging = 0;
         for (device, ((ring, extra), freed)) in rings.iter_mut().zip(extra).zip(freed).enumerate() {
             // A small cache might not cover the whole loan. Do not grow the
@@ -1822,7 +1929,7 @@ impl ExpertCache {
         }
         self.prefill_rings = Some(rings);
         Ok(PrefillLease {
-            lent,
+            lent: plan.lent,
             extra_staging,
         })
     }
@@ -3511,6 +3618,45 @@ mod tests {
                 }
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn prefill_plan_lends_the_slots_it_counts_on_both_devices() -> Result<()> {
+        let mut loads = vec![StreamLoad::default(), StreamLoad::default()];
+        for load in &mut loads {
+            load.free.extend(0..4);
+        }
+        let shares = prefill_ring_shares(loads, &[true, true], 2, 8, 2 * 64)?;
+        assert_eq!(shares, [1, 1]);
+        let devices = [0usize, 0, 0, 0, 1, 1, 1, 1];
+        let mut policy = Policy::new(
+            [4],
+            vec![Some(0)],
+            vec![(0..devices.len()).collect()],
+            devices.to_vec(),
+        );
+        let plan = prefill_loan_plan(
+            &policy,
+            |index| devices.get(index).map(|&device| (device, 4, 4)),
+            std::iter::empty::<Option<usize>>(),
+            8,
+            &shares,
+            16,
+        )?;
+        assert_eq!(plan.lent_slots(), 6);
+        assert_eq!(plan.extra, [2, 2]);
+        assert!(plan.lent.iter().any(|&(_, _, device, _, _)| device == 0));
+        assert!(plan.lent.iter().any(|&(_, _, device, _, _)| device == 1));
+        let mut free = vec![true; devices.len()];
+        let lent = plan.lend(&mut policy, |slot| {
+            let free = free.get_mut(slot).context("planned prefill slot")?;
+            assert!(*free, "prefill plan lends a slot twice");
+            *free = false;
+            Ok(())
+        })?;
+        assert_eq!(lent, plan.lent_slots());
+        assert_eq!(policy.class_slots[0].len(), devices.len() - lent);
         Ok(())
     }
 

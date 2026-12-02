@@ -45,6 +45,35 @@ fn page_len(capacity: usize, page_rows: usize, page: usize) -> usize {
     (capacity - page * page_rows).min(page_rows)
 }
 
+fn prefill_loan_chunk(
+    len: usize,
+    per_token: usize,
+    lendable: usize,
+    mut lent_slots: impl FnMut(usize, usize) -> Result<usize>,
+) -> Result<Option<usize>> {
+    let largest = len
+        .next_power_of_two()
+        .clamp(PREFILL_CHUNK, PREFILL_CHUNK_MAX);
+    let (min_slots, slot_units) = PREFILL_LOAN_SLOT_RATIO;
+    let mut chosen = None;
+    let mut previous = 0;
+    let mut tokens = PREFILL_CHUNK.saturating_mul(2);
+    while tokens <= largest {
+        let bytes = (tokens - PREFILL_CHUNK).saturating_mul(per_token);
+        if bytes <= lendable {
+            let slots = lent_slots(tokens, bytes)?;
+            if slots > previous
+                && slots.saturating_mul(slot_units) >= tokens.saturating_mul(min_slots)
+            {
+                chosen = Some(tokens);
+            }
+            previous = slots;
+        }
+        tokens = tokens.saturating_mul(2);
+    }
+    Ok(chosen)
+}
+
 #[derive(Clone, Copy)]
 struct ContextCapacity<'a> {
     limit: usize,
@@ -97,6 +126,7 @@ const PREFILL_CHUNK: usize = 256;
 /// 1,024 and 162.2 at 2,048 (#58).
 const PREFILL_CHUNK_MAX: usize = 2048;
 pub const LARGE_CHUNK_GROWTH: usize = PREFILL_CHUNK_MAX - PREFILL_CHUNK;
+const PREFILL_LOAN_SLOT_RATIO: (usize, usize) = (11, 50);
 /// Transient prefill VRAM per token beyond the 256-token chunk, per routed expert and
 /// hidden channel, with both chunks in flight: expert gathers, gate and value scratch,
 /// hit outputs, projections, the AttnRes stack and dense intermediates. Measured on
@@ -3264,9 +3294,6 @@ impl<'a> CudaState<'a> {
         let Some(cache) = self.stage.expert_cache.as_mut() else {
             return Ok(None);
         };
-        let mut tokens = len
-            .next_power_of_two()
-            .clamp(PREFILL_CHUNK, PREFILL_CHUNK_MAX);
         let top = model
             .layers
             .iter()
@@ -3284,14 +3311,19 @@ impl<'a> CudaState<'a> {
             * pages;
         let per_token = PREFILL_LEND_BYTES_PER_ROUTE_WIDTH * top * config.width + 2 * partials;
         let lendable = cache.lendable_bytes(0);
-        while tokens > PREFILL_CHUNK
-            && (tokens - PREFILL_CHUNK).saturating_mul(per_token) > lendable
-        {
-            tokens /= 2;
-        }
-        if tokens == PREFILL_CHUNK {
+        let Some(tokens) = prefill_loan_chunk(len, per_token, lendable, |tokens, bytes| {
+            let batch = tokens.min(len);
+            let workload = PrefillWork {
+                placement: &self.placement,
+                page_rows: self.context.page_rows,
+                position: self.position + len - batch,
+                tokens: batch,
+            };
+            cache.predicted_lent_slots(bytes, model, workload)
+        })?
+        else {
             return Ok(None);
-        }
+        };
         let bytes = (tokens - PREFILL_CHUNK)
             .checked_mul(per_token)
             .context("prefill loan overflow")?;
@@ -4789,6 +4821,77 @@ mod tests {
     use crate::tensor::{Kind, Tensor};
     use cudarc::driver::CudaContext;
     use half::{bf16, f16};
+
+    #[test]
+    fn prefill_loan_chunk_matches_the_measured_cache_table() {
+        let per_token = 1 << 20;
+        let slot_bytes = 4 << 20;
+        let staging = 1024 << 20;
+        let cases = [
+            (512usize, 67usize, None),
+            (768, 123, Some(512)),
+            (1024, 178, Some(512)),
+            (1536, 290, Some(512)),
+            (2048, 402, Some(1024)),
+            (3072, 624, Some(2048)),
+        ];
+        for (cache_mib, slots, expected) in cases {
+            let lendable = slots * slot_bytes;
+            let chosen = prefill_loan_chunk(8451, per_token, lendable, |_, bytes| {
+                Ok(bytes
+                    .saturating_add(staging)
+                    .div_ceil(slot_bytes)
+                    .min(slots))
+            })
+            .unwrap();
+            assert_eq!(chosen, expected, "cache {cache_mib} MiB");
+        }
+    }
+
+    #[test]
+    fn prefill_loan_chunk_needs_more_slots_for_a_larger_chunk() {
+        let slots = [300usize; 3];
+        let mut next = slots.iter();
+        let chosen = prefill_loan_chunk(8451, 1 << 20, usize::MAX, |_, _| {
+            Ok(next.next().copied().unwrap_or(usize::MAX))
+        })
+        .unwrap();
+        assert_eq!(chosen, Some(512));
+    }
+
+    #[test]
+    fn prefill_loan_chunk_enforces_the_slot_ratio() {
+        let lendable = 1 << 30;
+        assert_eq!(
+            prefill_loan_chunk(8451, 1, lendable, |_, _| Ok(112)).unwrap(),
+            None
+        );
+        assert_eq!(
+            prefill_loan_chunk(8451, 1, lendable, |_, _| Ok(113)).unwrap(),
+            Some(512)
+        );
+    }
+
+    #[test]
+    fn prefill_loan_chunk_uses_the_largest_fitting_chunk_with_enough_slots() {
+        let per_token = 1 << 20;
+        let slot_bytes = 4 << 20;
+        let staging = 1024 << 20;
+        let lendable = 2048 << 20;
+        let chosen = prefill_loan_chunk(8451, per_token, lendable, |_, bytes| {
+            Ok(bytes.saturating_add(staging).div_ceil(slot_bytes).min(402))
+        })
+        .unwrap();
+        assert_eq!(chosen, Some(1024));
+        assert_eq!(
+            prefill_loan_chunk(8451, per_token, slot_bytes, |_, _| Ok(402)).unwrap(),
+            None
+        );
+        assert_eq!(
+            prefill_loan_chunk(PREFILL_CHUNK, per_token, lendable, |_, _| Ok(402)).unwrap(),
+            None
+        );
+    }
 
     /// CPU-only throughput of the decode miss path: one token, `misses` experts on the
     /// CPU per visit, cycling through every expert of every layer so weights come from
