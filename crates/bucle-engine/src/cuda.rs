@@ -2820,7 +2820,7 @@ impl<'a> CudaState<'a> {
             cache.restart_at(0);
         }
         if let Some(drafter) = &mut self.drafter {
-            drafter.context = 0;
+            drafter.reset();
         }
         if let Some(routes) = &mut self.recorded_routes {
             routes.clear();
@@ -3078,11 +3078,16 @@ impl<'a> CudaState<'a> {
     /// Keeps the first `accepted` tokens of the last `verify`.
     pub fn commit(&mut self, accepted: usize) -> Result<()> {
         self.greedy_logits = None;
-        let (start, rows) = self.pending.take().context("commit without verify")?;
+        let start = self
+            .pending
+            .as_ref()
+            .map(|(start, _)| *start)
+            .context("commit without verify")?;
         ensure!(
             accepted >= 1 && start + accepted <= self.position,
             "commit count outside the verified tokens"
         );
+        let (start, rows) = self.pending.take().context("commit without verify")?;
         let kernel = self.model.config.kernel as u32;
         let (position, count) = (start as u32, accepted as u32);
         for (slot, index, input) in &rows {
@@ -3107,9 +3112,9 @@ impl<'a> CudaState<'a> {
             );
         }
         self.position = start;
-        self.extend_drafter(accepted)?;
+        let extended = self.extend_drafter(accepted);
         self.position = start + accepted;
-        Ok(())
+        extended
     }
 
     pub fn force_routes(&mut self, ids: &[i32]) -> Result<()> {
@@ -3185,12 +3190,22 @@ impl<'a> CudaState<'a> {
         self.recorded_routes.take().unwrap_or_default()
     }
 
+    fn ensure_resolved(&self) -> Result<()> {
+        ensure!(
+            self.pending.is_none(),
+            "forward call during an unresolved verification; commit it first"
+        );
+        Ok(())
+    }
+
     pub fn prefill(&mut self, ids: &[usize]) -> Result<Vec<Vec<f32>>> {
+        self.ensure_resolved()?;
         Ok(self.run(ids, false, Logits::All, false)?.logits)
     }
 
     /// Like `prefill`, but returns only the last token's logits.
     pub fn prefill_last(&mut self, ids: &[usize]) -> Result<Vec<f32>> {
+        self.ensure_resolved()?;
         self.run(ids, false, Logits::Last, false)?
             .logits
             .pop()
@@ -3218,6 +3233,7 @@ impl<'a> CudaState<'a> {
     }
 
     fn decode_run(&mut self, id: usize, logits: Logits) -> Result<Output> {
+        self.ensure_resolved()?;
         let output = self.run(&[id], false, logits, true)?;
         // The decode worker has joined after issuing this token's uploads. The
         // per-visit decode path has also issued all its admissions by this point.
@@ -3234,6 +3250,7 @@ impl<'a> CudaState<'a> {
     }
 
     pub fn trace(&mut self, ids: &[usize]) -> Result<Vec<Vec<Vec<f32>>>> {
+        self.ensure_resolved()?;
         Ok(self.run(ids, true, Logits::Skip, false)?.trace)
     }
 

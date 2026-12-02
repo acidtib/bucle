@@ -13,7 +13,7 @@ use cudarc::driver::{CudaSlice, DeviceRepr};
 use super::{CudaState, Device, KvBuffer, KvFormat, KvPages};
 
 /// Bump when the blob layout changes.
-const SHAPE_VERSION: u64 = 1;
+const SHAPE_VERSION: u64 = 2;
 
 /// A prefix's state, as plain bytes in a fixed order that `CudaState::prefix_shape`
 /// describes.
@@ -237,7 +237,7 @@ impl CudaState<'_> {
             .iter()
             .map(|slot| {
                 let rows = if slot.sliding {
-                    slot.kv.capacity as usize
+                    position.min(slot.kv.capacity as usize)
                 } else {
                     position
                 };
@@ -268,7 +268,7 @@ impl CudaState<'_> {
         for slot in &stage.slots {
             if slot.sliding {
                 let page = slot.kv.pages.first().context("sliding K/V ring")?;
-                let elements = slot.kv.capacity as usize * slot.kv.width;
+                let elements = position.min(slot.kv.capacity as usize) * slot.kv.width;
                 for buffer in [&page.keys, &page.values] {
                     blobs.push(buffer.read_prefix(primary, slot.kv.format, elements)?);
                 }
@@ -356,7 +356,7 @@ impl CudaState<'_> {
         };
         for slot in &mut stage.slots {
             if slot.sliding {
-                let elements = slot.kv.capacity as usize * slot.kv.width;
+                let elements = position.min(slot.kv.capacity as usize) * slot.kv.width;
                 let format = slot.kv.format;
                 let page = slot.kv.pages.first_mut().context("sliding K/V ring")?;
                 page.keys.write_prefix(primary, format, elements, next()?)?;
@@ -539,6 +539,88 @@ mod tests {
         for format in [KvFormat::Q8, KvFormat::Q6] {
             round_trip(&model, format, (host.clone(), host.clone()))?;
         }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires BUCLE_TEST_MODEL and one CUDA device"]
+    fn saved_prefix_holds_only_this_sequence() -> Result<()> {
+        let Some(model) = model()? else {
+            return Ok(());
+        };
+        let vocab = model.config.vocab.min(30_000);
+        let gpu = || vec![KvLocation::Gpu(0); 4];
+        let fresh_state = |format| -> Result<CudaState> {
+            let mut state = state(&model, format, gpu(), &[0])?;
+            if let Some(drafter) = state.drafter.as_mut() {
+                drafter.cap_context(160);
+            }
+            Ok(state)
+        };
+        let probe = fresh_state(KvFormat::F16)?;
+        let usable = probe.drafter_context().unwrap_or(150);
+        drop(probe);
+        assert!(
+            usable + 4 <= 256,
+            "drafter context {usable} leaves no room past it"
+        );
+        let earlier: Vec<usize> = prompt(usable, model.config.vocab)
+            .into_iter()
+            .map(|id| (id + 101) % vocab)
+            .collect();
+        let ids = prompt(usable + 4, model.config.vocab);
+        let short = usable / 2;
+        let shapes: [&[usize]; 2] = [&[short], &[64, usable + 4 - 64]];
+        for format in [KvFormat::F16, KvFormat::Q8] {
+            for chunks in shapes {
+                let run = |state: &mut CudaState| -> Result<PrefixState> {
+                    let mut start = 0;
+                    for &len in chunks {
+                        state.prefill_last(&ids[start..start + len])?;
+                        start += len;
+                    }
+                    state.save_prefix()
+                };
+                let mut fresh = fresh_state(format)?;
+                let expected = run(&mut fresh)?;
+                drop(fresh);
+                let mut dirty = fresh_state(format)?;
+                dirty.prefill_last(&earlier)?;
+                dirty.reset()?;
+                let actual = run(&mut dirty)?;
+                assert_eq!(actual.shape, expected.shape, "{format:?} {chunks:?}");
+                for (index, (left, right)) in actual.blobs.iter().zip(&expected.blobs).enumerate() {
+                    assert!(
+                        left == right,
+                        "{format:?} {chunks:?}: blob {index} holds rows of the earlier sequence"
+                    );
+                }
+                assert_eq!(actual.blobs.len(), expected.blobs.len());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires BUCLE_TEST_MODEL and one CUDA device"]
+    fn invalid_commit_keeps_the_verification() -> Result<()> {
+        let Some(model) = model()? else {
+            return Ok(());
+        };
+        let ids = prompt(48, model.config.vocab);
+        let mut state = state(&model, KvFormat::F16, vec![KvLocation::Gpu(0); 4], &[0])?;
+        state.prefill_last(&ids[..40])?;
+        state.verify(&ids[40..42])?;
+        assert!(state.commit(3).is_err());
+        assert!(state.commit(0).is_err());
+        assert!(state.decode(ids[42]).is_err());
+        assert!(state.prefill_last(&ids[42..44]).is_err());
+        assert!(state.save_prefix().is_err());
+        state.commit(2)?;
+        assert_eq!(state.position, 42);
+        assert!(state.commit(1).is_err());
+        state.decode(ids[42])?;
+        assert_eq!(state.save_prefix()?.position, 43);
         Ok(())
     }
 

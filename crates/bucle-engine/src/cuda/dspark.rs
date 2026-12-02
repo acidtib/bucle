@@ -82,6 +82,7 @@ pub(crate) struct Dspark {
     hidden_out_bias: Vec<f32>,
     /// Committed tokens whose context keys and values are cached.
     pub context: usize,
+    written: usize,
     /// The recurrent head's conditioning: the last committed token's mixed taps.
     feature: Vec<f32>,
 }
@@ -258,6 +259,7 @@ impl Dspark {
                 .matrix_raw(&map, tensor("dspark_hidden_out.weight", &[rank, width])?)?,
             hidden_out_bias: values("dspark_hidden_out.bias", &[width])?,
             context: 0,
+            written: 0,
             feature: vec![0.0; width],
             map,
         })
@@ -334,9 +336,10 @@ impl Dspark {
     /// little-endian), for a prefix saved to disk. Unlike `saved`, which only marks a
     /// rewind point, this includes the K/V rows.
     pub(super) fn save_prefix(&self, device: &Device) -> Result<Vec<Vec<u8>>> {
-        let rows = self.context.min(self.capacity);
+        let rows = self.written.min(self.context);
         let len = rows * (self.kv_heads * self.head_width) as usize;
         let mut head = (self.context as u64).to_le_bytes().to_vec();
+        head.extend((rows as u64).to_le_bytes());
         head.extend(Plain::encode(&self.feature));
         let mut blobs = vec![head];
         for layer in &self.layers {
@@ -357,12 +360,18 @@ impl Dspark {
         );
         let (head, caches) = blobs.split_first().context("saved prefix: DSpark state")?;
         ensure!(
-            head.len() == 8 + 4 * self.width,
+            head.len() == 16 + 4 * self.width,
             "saved prefix: wrong DSpark feature size"
         );
-        let (context, feature) = head.split_at(8);
+        let (context, rest) = head.split_at(8);
+        let (written, feature) = rest.split_at(8);
         let context = usize::try_from(u64::from_le_bytes(context.try_into()?))?;
-        let len = context.min(self.capacity) * (self.kv_heads * self.head_width) as usize;
+        let written = usize::try_from(u64::from_le_bytes(written.try_into()?))?;
+        ensure!(
+            written <= context && written <= self.capacity,
+            "saved prefix: DSpark rows past its context"
+        );
+        let len = written * (self.kv_heads * self.head_width) as usize;
         for (layer, pair) in self.layers.iter_mut().zip(caches.as_chunks::<2>().0) {
             for (cache, bytes) in [&mut layer.keys, &mut layer.values].into_iter().zip(pair) {
                 ensure!(
@@ -378,7 +387,13 @@ impl Dspark {
         }
         self.feature = f32::decode(feature)?;
         self.context = context;
+        self.written = written;
         Ok(())
+    }
+
+    pub(super) fn reset(&mut self) {
+        self.context = 0;
+        self.written = 0;
     }
 
     /// Whether `rows` more context tokens, plus a draft block, would pass the K/V.
@@ -390,12 +405,18 @@ impl Dspark {
         !self.exhausted(0)
     }
 
+    #[cfg(test)]
+    pub(super) fn cap_context(&mut self, rows: usize) {
+        self.capacity = self.capacity.min(rows).max(self.block + 1);
+    }
+
     pub(super) fn usable_context(&self) -> usize {
         self.capacity - self.block
     }
 
     pub(super) fn restore(&mut self, (context, feature): &(usize, Vec<f32>)) {
         self.context = *context;
+        self.written = self.written.min(*context);
         self.feature.clone_from(feature);
     }
 
@@ -469,6 +490,9 @@ impl Dspark {
             self.epsilon,
         )?;
         self.feature = device.stream.clone_dtoh(&row)?;
+        if self.written == position {
+            self.written = position + rows;
+        }
         self.context += rows;
         Ok(())
     }

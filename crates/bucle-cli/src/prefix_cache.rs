@@ -86,9 +86,13 @@ impl PrefixCache {
         })
     }
 
-    fn path(&self, tokens: &[usize]) -> PathBuf {
+    fn path(&self, tokens: &[usize], shape: &[u64]) -> PathBuf {
         let mut hasher = Sha256::new();
         hasher.update(self.identity);
+        hasher.update((shape.len() as u64).to_le_bytes());
+        for &word in shape {
+            hasher.update(word.to_le_bytes());
+        }
         for &token in tokens {
             hasher.update((token as u64).to_le_bytes());
         }
@@ -102,8 +106,8 @@ impl PrefixCache {
 
     /// The saved state for exactly `tokens`, if a valid file exists. Problems are
     /// logged; an invalid file is removed.
-    pub fn load(&mut self, tokens: &[usize]) -> Option<PrefixState> {
-        let path = self.path(tokens);
+    pub fn load(&mut self, tokens: &[usize], shape: &[u64]) -> Option<PrefixState> {
+        let path = self.path(tokens, shape);
         if self
             .writer
             .as_ref()
@@ -115,7 +119,14 @@ impl PrefixCache {
             return None;
         }
         let start = Instant::now();
-        match read_file(&path, &self.identity, tokens) {
+        let read = read_file(&path, &self.identity, tokens).and_then(|state| {
+            ensure!(
+                state.shape == shape,
+                "state shape differs from this engine's"
+            );
+            Ok(state)
+        });
+        match read {
             Ok(state) => {
                 // Mark it recently used for eviction.
                 if let Err(error) = File::options()
@@ -150,9 +161,19 @@ impl PrefixCache {
         bytes <= self.max_bytes
     }
 
+    pub fn discard(&mut self, tokens: &[usize], shape: &[u64]) {
+        self.wait_for_writer();
+        let path = self.path(tokens, shape);
+        if let Err(error) = fs::remove_file(&path)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            eprintln!("prefix cache: could not remove {}: {error}", path.display());
+        }
+    }
+
     pub fn store(&mut self, tokens: Vec<usize>, state: PrefixState) {
         self.wait_for_writer();
-        let path = self.path(&tokens);
+        let path = self.path(&tokens, &state.shape);
         if path.exists() {
             return;
         }
@@ -442,13 +463,15 @@ mod tests {
     fn round_trips_and_rejects_other_tokens() -> Result<()> {
         let dir = temp_dir("round")?;
         let mut cache = cache(&dir, 64)?;
-        assert!(cache.load(&[1, 2, 3]).is_none());
+        assert!(cache.load(&[1, 2, 3], &state().shape).is_none());
         cache.store(vec![1, 2, 3], state());
-        let loaded = cache.load(&[1, 2, 3]).context("saved state")?;
+        let loaded = cache
+            .load(&[1, 2, 3], &state().shape)
+            .context("saved state")?;
         assert_eq!(loaded.position, 3);
         assert_eq!(loaded.shape, state().shape);
         assert_eq!(loaded.blobs, state().blobs);
-        assert!(cache.load(&[1, 2, 4]).is_none());
+        assert!(cache.load(&[1, 2, 4], &state().shape).is_none());
         fs::remove_dir_all(&dir)?;
         Ok(())
     }
@@ -459,10 +482,10 @@ mod tests {
         let mut cache = cache(&dir, 64)?;
         cache.store(vec![5; 10], state());
         cache.wait_for_writer();
-        let path = cache.path(&[5; 10]);
+        let path = cache.path(&[5; 10], &state().shape);
         let bytes = fs::read(&path)?;
         fs::write(&path, &bytes[..bytes.len() - 1])?;
-        assert!(cache.load(&[5; 10]).is_none());
+        assert!(cache.load(&[5; 10], &state().shape).is_none());
         assert!(!path.exists());
         // A different identity (another model file) names a different file.
         let model = dir.join("model.gguf");
@@ -470,7 +493,7 @@ mod tests {
         cache.wait_for_writer();
         fs::write(&model, b"other weights")?;
         let mut other = PrefixCache::new(dir.join("cache"), 64, &[&model], "f16")?;
-        assert!(other.load(&[5; 10]).is_none());
+        assert!(other.load(&[5; 10], &state().shape).is_none());
         assert!(path.exists());
         fs::write(dir.join("cache/left.tmp"), b"partial")?;
         drop(PrefixCache::new(dir.join("cache"), 64, &[&model], "f16")?);
@@ -486,7 +509,7 @@ mod tests {
         let tokens = vec![7; 3];
         cache.store(tokens.clone(), state());
         cache.wait_for_writer();
-        let path = cache.path(&tokens);
+        let path = cache.path(&tokens, &state().shape);
         let mut bytes = fs::read(&path)?;
         let blob = bytes.len() - 16 - 32 - 10;
         bytes[blob] ^= 1;
@@ -498,7 +521,7 @@ mod tests {
             error.as_deref().is_some_and(|e| e.contains("checksum")),
             "{error:?}"
         );
-        assert!(cache.load(&tokens).is_none());
+        assert!(cache.load(&tokens, &state().shape).is_none());
         assert!(!path.exists());
         let moved = PrefixState {
             position: 4,
@@ -518,6 +541,49 @@ mod tests {
     }
 
     #[test]
+    fn other_shapes_get_their_own_file_and_rejected_files_are_replaced() -> Result<()> {
+        let dir = temp_dir("shape")?;
+        let mut cache = cache(&dir, 64)?;
+        let tokens = vec![4; 3];
+        cache.store(tokens.clone(), state());
+        cache.wait_for_writer();
+        let wider = PrefixState {
+            shape: vec![1, 3, 128],
+            blobs: vec![vec![8; 20]],
+            ..state()
+        };
+        assert!(cache.load(&tokens, &wider.shape).is_none());
+        cache.store(tokens.clone(), wider);
+        cache.wait_for_writer();
+        let loaded = cache.load(&tokens, &[1, 3, 128]).context("wider state")?;
+        assert_eq!(loaded.blobs, vec![vec![8; 20]]);
+        assert_eq!(
+            cache.load(&tokens, &state().shape).map(|state| state.blobs),
+            Some(state().blobs)
+        );
+        let path = cache.path(&tokens, &state().shape);
+        fs::write(&path, fs::read(cache.path(&tokens, &[1, 3, 128]))?)?;
+        assert!(cache.load(&tokens, &state().shape).is_none());
+        assert!(!path.exists());
+        cache.store(tokens.clone(), state());
+        cache.wait_for_writer();
+        cache.discard(&tokens, &state().shape);
+        assert!(!path.exists());
+        let fresh = PrefixState {
+            blobs: vec![vec![6; 5]],
+            ..state()
+        };
+        cache.store(tokens.clone(), fresh);
+        cache.wait_for_writer();
+        assert_eq!(
+            cache.load(&tokens, &state().shape).map(|state| state.blobs),
+            Some(vec![vec![6; 5]])
+        );
+        fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    #[test]
     fn states_over_the_budget_are_not_written() -> Result<()> {
         let dir = temp_dir("budget")?;
         let mut cache = cache(&dir, 1)?;
@@ -528,7 +594,7 @@ mod tests {
         assert!(!cache.admits(2 << 20));
         cache.store(vec![1, 2, 3], large);
         assert!(cache.writer.is_none());
-        assert!(!cache.path(&[1, 2, 3]).exists());
+        assert!(!cache.path(&[1, 2, 3], &state().shape).exists());
         fs::remove_dir_all(&dir)?;
         Ok(())
     }

@@ -163,6 +163,10 @@ pub(crate) fn with_session(
         args.attn_format,
     )?;
     let context = plan.kv.limit;
+    let placement = format!(
+        "experts {:?} loan {:?}",
+        plan.expert_base_bytes, plan.expert_loan_bytes
+    );
     let budgets: Vec<_> = plan
         .expert_base_bytes
         .iter()
@@ -209,7 +213,7 @@ pub(crate) fn with_session(
         // Everything else the stored rows depend on. Tail skip is decode-only and the
         // engine checks the context-dependent ring sizes itself.
         let settings = format!(
-            "kv {format:?} attention {:?} prefill {:?} loopcd {:?} passes {}",
+            "kv {format:?} attention {:?} prefill {:?} loopcd {:?} passes {} {placement}",
             args.attn_format,
             args.prefill_activations,
             args.loopcd,

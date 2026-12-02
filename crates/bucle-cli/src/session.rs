@@ -212,10 +212,14 @@ impl<'model> Session<'model> {
             return Ok(0);
         };
         let tokens = ids.get(..prefix).context("invalid shared prefix")?;
-        if let Some(saved) = cache.load(tokens) {
+        let shape = self.state.prefix_shape(prefix);
+        if let Some(saved) = cache.load(tokens, &shape) {
             match self.state.load_prefix(&saved) {
                 Ok(()) => return Ok(prefix),
-                Err(error) => eprintln!("prefix cache: could not load: {error:#}; prefilling"),
+                Err(error) => {
+                    eprintln!("prefix cache: could not load: {error:#}; prefilling");
+                    cache.discard(tokens, &shape);
+                }
             }
         }
         self.state.prefill_last(tokens)?;
