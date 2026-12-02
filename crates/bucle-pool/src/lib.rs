@@ -1,5 +1,6 @@
 //! Node identity, signed pool membership, and transport-independent enrollment.
 
+pub mod discovery;
 mod identity;
 pub mod link;
 mod membership;
@@ -119,6 +120,8 @@ pub enum PoolError {
         action: &'static str,
         source: std::io::Error,
     },
+    #[error("mDNS discovery unavailable: {0}")]
+    Discovery(String),
     #[error("pool message exceeds the 64 KiB line limit")]
     LineTooLong,
     #[error("pool protocol: expected {0}")]

@@ -6,8 +6,8 @@ use std::{env, fs};
 use anyhow::{Context, Result, bail, ensure};
 use bucle_pool::{
     Device, JoinToken, NodeId, NodeIdentity, OwnerState, PoolDir, PoolError, TokenId,
-    VerifiedMembership, default_config_dir, link::LinkEndpoint, net, node as pool_node,
-    validate_link_addr,
+    VerifiedMembership, default_config_dir, discovery as mdns_discovery, link::LinkEndpoint, net,
+    node as pool_node, validate_link_addr,
 };
 use clap::Subcommand;
 
@@ -36,6 +36,8 @@ pub enum PoolCommand {
         advertise: Option<IpAddr>,
         #[arg(long, help = "Report one result per peer, then exit")]
         once: bool,
+        #[arg(long, help = "Disable mDNS discovery of pool members")]
+        no_mdns: bool,
     },
     /// Issue a join token from the owner machine.
     Token {
@@ -73,7 +75,8 @@ impl PoolCommand {
                 listen,
                 advertise,
                 once,
-            } => run_node(dir, *listen, *advertise, *once),
+                no_mdns,
+            } => run_node(dir, *listen, *advertise, *once, !*no_mdns),
             Self::Status => status(&dir),
             command => {
                 let _lock = dir.lock_owner().context("lock pool state")?;
@@ -187,7 +190,13 @@ fn serve(dir: PoolDir, listen: Option<&str>) -> Result<()> {
     net::serve(listener, dir, |event| println!("{event}")).context("serve pool requests")
 }
 
-fn run_node(dir: PoolDir, listen: SocketAddr, advertise: Option<IpAddr>, once: bool) -> Result<()> {
+fn run_node(
+    dir: PoolDir,
+    listen: SocketAddr,
+    advertise: Option<IpAddr>,
+    once: bool,
+    mdns: bool,
+) -> Result<()> {
     let dir = Arc::new(dir);
     let (identity, held) = {
         let _lock = dir.lock_owner().context("lock pool state")?;
@@ -228,13 +237,29 @@ fn run_node(dir: PoolDir, listen: SocketAddr, advertise: Option<IpAddr>, once: b
             };
             validate_link_addr(addr)?;
             eprintln!("Listening for pool links on {bound}; publishing {addr}");
+            let pool = held.membership().pool;
             let (send, membership) = tokio::sync::watch::channel(held);
-            tokio::select! {
-                result = pool_node::run(endpoint, id, membership, once, print_peer) => {
+            let (discovery, hints) = if mdns {
+                match mdns_discovery::start(pool, id, addr, |warning| eprintln!("{warning}")) {
+                    Ok((discovery, hints)) => (Some(discovery), Some(hints)),
+                    Err(error) => {
+                        eprintln!("mDNS discovery unavailable: {error}; using recorded addresses");
+                        (None, None)
+                    }
+                }
+            } else {
+                (None, None)
+            };
+            let result = tokio::select! {
+                result = pool_node::run(endpoint, id, membership, hints, once, print_peer) => {
                     result.context("run pool node")
                 }
                 result = refresh_link_membership(dir, identity, addr, send) => result,
+            };
+            if let Some(discovery) = discovery {
+                discovery.shutdown();
             }
+            result
         })
 }
 

@@ -7,6 +7,7 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::{AbortHandle, JoinSet};
 use tokio::time::{Instant, interval, sleep, timeout};
 
+use crate::discovery;
 use crate::link::{Link, LinkEndpoint, LinkError, LinkProfile, Message, Result};
 use crate::{NodeId, VerifiedMembership};
 
@@ -25,6 +26,7 @@ pub struct PeerStatus {
 
 struct Peer {
     recorded_addr: Option<SocketAddr>,
+    discovered_addr: Option<SocketAddr>,
     dial: Option<AbortHandle>,
     link: Option<Link>,
     retry_at: Instant,
@@ -36,6 +38,7 @@ impl Peer {
     fn new(node: NodeId, addr: Option<SocketAddr>) -> Self {
         Self {
             recorded_addr: addr,
+            discovered_addr: None,
             dial: None,
             link: None,
             retry_at: Instant::now(),
@@ -89,6 +92,7 @@ pub async fn run(
     endpoint: LinkEndpoint,
     local: NodeId,
     mut membership: watch::Receiver<VerifiedMembership>,
+    mut hints: Option<mpsc::UnboundedReceiver<discovery::Record>>,
     once: bool,
     report: impl Fn(&PeerStatus),
 ) -> Result<()> {
@@ -99,6 +103,7 @@ pub async fn run(
     let mut peers = BTreeMap::new();
     let initial = membership.borrow_and_update().clone();
     sync_peers(&endpoint, local, &initial, &mut peers, once, &report)?;
+    let mut current = initial;
     let mut tick = interval(Duration::from_millis(100));
     let deadline = sleep(ONCE_WINDOW);
     tokio::pin!(deadline);
@@ -108,6 +113,15 @@ pub async fn run(
             Ok(()) = membership.changed() => {
                 let updated = membership.borrow_and_update().clone();
                 sync_peers(&endpoint, local, &updated, &mut peers, once, &report)?;
+                current = updated;
+            }
+            record = next_record(&mut hints), if hints.is_some() => {
+                match record {
+                    Some(record) => {
+                        apply_hint(&current, local, &mut peers, &record);
+                    }
+                    None => hints = None,
+                }
             }
             Some(event) = events.recv() => {
                 handle_event(event, &mut peers, &send, &mut tasks, once, &report);
@@ -187,11 +201,53 @@ fn sync_peers(
     Ok(())
 }
 
+async fn next_record(
+    hints: &mut Option<mpsc::UnboundedReceiver<discovery::Record>>,
+) -> Option<discovery::Record> {
+    match hints {
+        Some(receiver) => receiver.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+fn apply_hint(
+    membership: &VerifiedMembership,
+    local: NodeId,
+    peers: &mut BTreeMap<NodeId, Peer>,
+    record: &discovery::Record,
+) -> bool {
+    if record.pool != membership.membership().pool
+        || record.node == local
+        || membership.member(&record.node).is_none()
+    {
+        return false;
+    }
+    let Some(peer) = peers.get_mut(&record.node) else {
+        return false;
+    };
+    if peer.discovered_addr == Some(record.addr) {
+        return false;
+    }
+    peer.discovered_addr = Some(record.addr);
+    if peer.recorded_addr.is_none() {
+        peer.retry_at = Instant::now();
+        peer.backoff = RETRY_INITIAL;
+    }
+    true
+}
+
 fn dial_address(peer: &Peer, now: Instant) -> Option<SocketAddr> {
     if peer.link.is_some() || peer.dial.is_some() || now < peer.retry_at {
         return None;
     }
-    peer.recorded_addr
+    preferred_addr(peer.recorded_addr, peer.discovered_addr)
+}
+
+fn preferred_addr(
+    recorded: Option<SocketAddr>,
+    discovered: Option<SocketAddr>,
+) -> Option<SocketAddr> {
+    recorded.or(discovered)
 }
 
 async fn dial(
