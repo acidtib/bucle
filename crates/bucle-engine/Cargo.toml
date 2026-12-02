@@ -9,6 +9,7 @@ cuda = ["dep:cudarc"]
 
 [dependencies]
 anyhow = "1"
+bucle-gguf = { path = "../bucle-gguf" }
 half = "2"
 memmap2 = "0.9"
 rayon = "1"

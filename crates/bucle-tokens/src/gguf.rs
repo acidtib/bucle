@@ -1,13 +1,7 @@
-use std::{collections::HashMap, fs::File, path::Path};
+use std::collections::HashMap;
 
-use anyhow::{Context, Result, bail, ensure};
-use memmap2::{Mmap, MmapOptions};
-
-pub(crate) fn map(path: &Path) -> Result<Mmap> {
-    let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
-    // The model file must remain unchanged while its metadata is mapped.
-    Ok(unsafe { MmapOptions::new().map(&file)? })
-}
+use anyhow::{Context, Result};
+use bucle_gguf::{Reader, Value as Metadata, parse_header};
 
 #[derive(Debug)]
 pub(crate) enum Value<'a> {
@@ -17,91 +11,79 @@ pub(crate) enum Value<'a> {
     Integers(&'a [u8]),
 }
 
-struct Reader<'a>(&'a [u8]);
-
-impl<'a> Reader<'a> {
-    fn take(&mut self, count: usize) -> Result<&'a [u8]> {
-        let (bytes, rest) = self.0.split_at_checked(count).context("truncated GGUF")?;
-        self.0 = rest;
-        Ok(bytes)
-    }
-
-    fn u32(&mut self) -> Result<u32> {
-        Ok(u32::from_le_bytes(self.take(4)?.try_into()?))
-    }
-
-    fn count(&mut self) -> Result<usize> {
-        Ok(u64::from_le_bytes(self.take(8)?.try_into()?).try_into()?)
-    }
-
-    fn text(&mut self) -> Result<&'a str> {
-        let count = self.count()?;
-        Ok(std::str::from_utf8(self.take(count)?)?)
-    }
-
-    fn value(&mut self, kind: u32, keep: bool) -> Result<Option<Value<'a>>> {
-        match kind {
-            4 => Ok(keep.then_some(Value::U32(self.u32()?))),
-            8 => Ok(keep.then_some(Value::String(self.text()?))),
-            9 => {
-                let element = self.u32()?;
-                let count = self.count()?;
-                if element == 8 {
-                    ensure!(count <= self.0.len() / 8, "truncated GGUF string array");
-                    if keep {
-                        let strings = (0..count).map(|_| self.text()).collect::<Result<_>>()?;
-                        return Ok(Some(Value::Strings(strings)));
-                    }
-                    for _ in 0..count {
-                        self.text()?;
-                    }
-                    return Ok(None);
-                }
-                let length = count
-                    .checked_mul(scalar_size(element)?)
-                    .context("GGUF array size overflow")?;
-                let bytes = self.take(length)?;
-                Ok((keep && element == 5).then_some(Value::Integers(bytes)))
-            }
-            _ => {
-                self.take(scalar_size(kind)?)?;
-                Ok(None)
-            }
-        }
-    }
-}
-
-fn scalar_size(kind: u32) -> Result<usize> {
-    match kind {
-        0 | 1 | 7 => Ok(1),
-        2 | 3 => Ok(2),
-        4..=6 => Ok(4),
-        10..=12 => Ok(8),
-        _ => bail!("unsupported GGUF metadata type {kind}"),
-    }
-}
-
 pub(crate) fn tokenizer_metadata(bytes: &[u8]) -> Result<HashMap<&str, Value<'_>>> {
-    let mut reader = Reader(bytes);
-    ensure!(
-        reader.take(4)? == b"GGUF" && reader.u32()? == 3,
-        "expected little-endian GGUF v3"
-    );
-    reader.count()?;
-    let count = reader.count()?;
+    let header = parse_header(bytes)?;
     let mut metadata = HashMap::new();
-    for _ in 0..count {
-        let key = reader.text()?;
-        let kind = reader.u32()?;
-        if let Some(value) = reader
-            .value(kind, key.starts_with("tokenizer."))
-            .with_context(|| format!("read GGUF metadata {key}"))?
-        {
-            ensure!(
-                metadata.insert(key, value).is_none(),
-                "duplicate GGUF metadata key {key}"
-            );
+    for (key, value) in header.metadata {
+        if !key.starts_with("tokenizer.") {
+            continue;
         }
+        let value = match value {
+            Metadata::U32(value) => Value::U32(value),
+            Metadata::Text(value) => Value::String(value),
+            Metadata::List(8, count, bytes) => {
+                let mut reader = Reader(bytes);
+                let strings = (0..count)
+                    .map(|_| reader.text())
+                    .collect::<Result<Vec<_>>>()
+                    .with_context(|| format!("read GGUF metadata {key}"))?;
+                Value::Strings(strings)
+            }
+            Metadata::List(5, _, bytes) => Value::Integers(bytes),
+            _ => continue,
+        };
+        metadata.insert(key, value);
     }
     Ok(metadata)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn text(bytes: &mut Vec<u8>, value: &str) {
+        bytes.extend((value.len() as u64).to_le_bytes());
+        bytes.extend(value.as_bytes());
+    }
+
+    fn key(bytes: &mut Vec<u8>, key: &str, kind: u32) {
+        text(bytes, key);
+        bytes.extend(kind.to_le_bytes());
+    }
+
+    #[test]
+    fn reads_tokenizer_metadata_without_tensor_infos() {
+        let mut bytes = b"GGUF".to_vec();
+        bytes.extend(3u32.to_le_bytes());
+        bytes.extend(1u64.to_le_bytes());
+        bytes.extend(4u64.to_le_bytes());
+        key(&mut bytes, "general.architecture", 8);
+        text(&mut bytes, "inkling2_loop");
+        key(&mut bytes, "tokenizer.ggml.model", 8);
+        text(&mut bytes, "gpt2");
+        key(&mut bytes, "tokenizer.ggml.tokens", 9);
+        bytes.extend(8u32.to_le_bytes());
+        bytes.extend(2u64.to_le_bytes());
+        text(&mut bytes, "a");
+        text(&mut bytes, "b");
+        key(&mut bytes, "tokenizer.ggml.token_type", 9);
+        bytes.extend(5u32.to_le_bytes());
+        bytes.extend(2u64.to_le_bytes());
+        bytes.extend([1i32, 3].map(i32::to_le_bytes).concat());
+
+        let metadata = tokenizer_metadata(&bytes).unwrap();
+        assert_eq!(metadata.len(), 3);
+        assert!(matches!(
+            metadata.get("tokenizer.ggml.model"),
+            Some(Value::String("gpt2"))
+        ));
+        assert!(matches!(
+            metadata.get("tokenizer.ggml.tokens"),
+            Some(Value::Strings(values)) if *values == ["a", "b"]
+        ));
+        assert!(matches!(
+            metadata.get("tokenizer.ggml.token_type"),
+            Some(Value::Integers(values)) if *values == [1i32, 3].map(i32::to_le_bytes).concat()
+        ));
+    }
 }
