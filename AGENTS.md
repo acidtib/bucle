@@ -71,7 +71,13 @@ The core design rule: **store weights by physical layer, store inference state b
 ## Repository
 
 - Never commit model weights, GGUF or safetensors files, or tensor dumps (`compare-output/`).
-- Commit and push gated work to main without asking.
+- Never commit or push to main. Work on a branch named `<type>/<issue>-<slug>` (for example
+  `fix/123-ring-reset`), one branch and one pull request per issue.
+- Push the branch and open the pull request without asking once its gates pass. The body says what
+  changed, how it was checked (gates, quality and bench numbers) and `Closes #N` for each issue it
+  fixes.
+- The maintainer reviews and merges. Do not merge your own pull requests. Address review comments
+  with new commits on the same branch.
 - Make quality trade-offs (a lower KV or dense precision, skipping experts) on your own judgment when
   they serve the mission. Measure the quality cost against the reference, record it in the pull
   request, and keep lossy options opt-in until the numbers justify a default.
