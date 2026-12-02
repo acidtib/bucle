@@ -110,6 +110,7 @@ def run_agent_task(args, base, task):
     shutil.rmtree(repo, ignore_errors=True)
     repo.mkdir(parents=True)
     for name, text in task["files"].items():
+        (repo / name).parent.mkdir(parents=True, exist_ok=True)
         (repo / name).write_text(text)
     provider = {
         "npm": "@ai-sdk/openai-compatible",
