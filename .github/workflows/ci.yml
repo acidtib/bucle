@@ -41,6 +41,7 @@ jobs:
           BEFORE: ${{ github.event.before }}
         shell: bash
         run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
           if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
             changed=$(git diff "origin/$BASE_REF...HEAD" -- crates tools ':!*.md')
           else
