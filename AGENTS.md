@@ -27,11 +27,11 @@ The core design rule: **store weights by physical layer, store inference state b
 
 ## Read before working
 
-- `docs/mission.md`: goals, including the device pool, and where the project stands.
-- `docs/inkling-2-mini.md`: the architecture spec and the source of truth. Fix it in the same change
-  when it is wrong.
-- The latest `docs/milestone-N-report.md`: what was measured and why.
-- `docs/papers/`: background papers. Attention Residuals (`2603.15031v1.pdf`) matters most.
+- `../bucle-docs/mission.md`: goals, including the device pool, and where the project stands.
+- `../bucle-docs/inkling-2-mini.md`: the architecture spec and the source of truth. Fix it in the
+  same change when it is wrong.
+- The latest `../bucle-docs/milestone-N-report.md`: what was measured and why.
+- `../bucle-docs/papers/`: background papers. Attention Residuals (`2603.15031v1.pdf`) matters most.
 - Open issues on `acidtib/bucle` are the ticket system. One issue per item.
 
 ## Engine invariants

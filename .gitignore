@@ -1,5 +1,3 @@
 /target/
 /compare-output/
 __pycache__/
-# Papers are cited by arXiv ID; redistribution rights vary.
-/docs/papers/*.pdf

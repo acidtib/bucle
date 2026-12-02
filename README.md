@@ -42,8 +42,8 @@ You can also pass a local path or `owner/repo/path/file.gguf`.
 ## Speed
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/images/bench-dark.png">
-  <img alt="Bucle against llama.cpp on one and two GTX 1080s: prompt processing 227 against 44.4 and 382 against 50.7 tokens/s, generation 16.6 against 10.4 and 26.8 against 6.0 tokens/s" src="docs/images/bench.png">
+  <source media="(prefers-color-scheme: dark)" srcset=".github/bench-dark.png">
+  <img alt="Bucle against llama.cpp on one and two GTX 1080s: prompt processing 227 against 44.4 and 382 against 50.7 tokens/s, generation 16.6 against 10.4 and 26.8 against 6.0 tokens/s" src=".github/bench.png">
 </picture>
 
 Opencode's first 4,096 prompt tokens, then 128 greedy tokens, tokens/s (Bucle 4ea878f, i7-9700K):
@@ -56,8 +56,7 @@ Opencode's first 4,096 prompt tokens, then 128 greedy tokens, tokens/s (Bucle 4e
 | IQ4_NL | Two GTX 1080s | 382 | 26.8 | 50.7 | 6.0 |
 
 llama.cpp 07ba74b, built for sm_61, run through `llama-server` with the same tokens, F16 K/V and
-flash attention, in its fastest expert placement for each card count. Details and later numbers
-are in `docs/milestone-5-report.md` and `docs/milestone-8-report.md`.
+flash attention, in its fastest expert placement for each card count.
 
 ## Using it from opencode
 
@@ -123,9 +122,6 @@ RUSTFLAGS="-C target-cpu=native" cargo build --release --features cuda
 ## Docs
 
 - `AGENTS.md`: rules for contributors and coding agents.
-- `docs/mission.md`: goals and status.
-- `docs/inkling-2-mini.md`: the architecture spec.
-- `docs/milestone-*-report.md`: what each milestone changed and measured.
 - `tools/compare/README.md`: correctness checks and benchmarks.
 - Open work: GitHub issues on `acidtib/bucle`.
 
