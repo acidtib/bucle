@@ -1,3 +1,4 @@
 /target/
-/compare-output/
+/compare-output
 __pycache__/
+/.worktrees/

@@ -47,6 +47,8 @@ with the scripts in `tools/compare/`. See `tools/compare/README.md` for usage.
 byte for byte with `cmp` against the previous build. When they change on purpose, say why in the
 pull request.
 
-## Commits
+## Pull requests
 
-Do not commit model weights, GGUF or safetensors files, or tensor dumps (`compare-output/`).
+Branch from `main`, one pull request per change, and fill in the pull request template: what
+changed, how you checked it, and `Closes #N` for the issue it fixes. Do not commit model weights,
+GGUF or safetensors files, or tensor dumps (`compare-output/`).

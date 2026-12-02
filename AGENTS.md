@@ -21,7 +21,12 @@ The core design rule: **store weights by physical layer, store inference state b
   second, trace and decode (about four minutes). Add `wrap` (about an hour) and `chat` only when attention, the K/V
   rings or positions change, or at a milestone end. Do not leave CPU jobs running: stop them by PID,
   because `pkill -f` with a pattern from the same command line kills its own shell first.
-- **Work in this checkout.** Never create sibling worktrees or copies of the repo.
+- **One worktree per branch.** Keep this checkout on `main` and do each branch in its own worktree
+  under `.worktrees/`, never in a sibling directory or a copy of the repo:
+  `git worktree add .worktrees/<slug> -b <branch> origin/main`, then
+  `ln -s ../../compare-output .worktrees/<slug>/compare-output` to share the models and dumps. Each
+  worktree builds its own `target/`. Run `git worktree remove .worktrees/<slug>` once the pull
+  request merges.
 - **A question gets an answer.** Do not start work off a question.
 - **Ask before** downloads, system settings and hardware changes.
 
@@ -71,7 +76,13 @@ The core design rule: **store weights by physical layer, store inference state b
 ## Repository
 
 - Never commit model weights, GGUF or safetensors files, or tensor dumps (`compare-output/`).
-- Commit and push gated work to main without asking.
+- Never commit or push to main. Work on a branch named `<type>/<issue>-<slug>` (for example
+  `fix/123-ring-reset`), one branch and one pull request per issue.
+- Push the branch and open the pull request without asking once its gates pass. Fill in
+  `.github/pull_request_template.md`: what changed, how it was checked (gates, quality and bench
+  numbers) and `Closes #N` for each issue it fixes.
+- The maintainer reviews and merges. Do not merge your own pull requests. Address review comments
+  with new commits on the same branch.
 - Make quality trade-offs (a lower KV or dense precision, skipping experts) on your own judgment when
   they serve the mission. Measure the quality cost against the reference, record it in the pull
   request, and keep lossy options opt-in until the numbers justify a default.
