@@ -19,7 +19,7 @@ use crate::{Model, model::Config};
 use super::{
     Vector, compute_experts,
     device::{Device, THREADS, grid, launch},
-    expert_cache::{ExpertCache, Key},
+    expert_cache::{Admission, ExpertCache, Key},
     experts::ExpertWork,
     pool::{PeerAccess, Pool},
     weights::expert_kind,
@@ -422,8 +422,37 @@ impl Ring {
             }
         }
         let mut release = ReleaseOnError(Some(self));
-        let mut reserved = cache.decode_reservations();
         let mut admissions = Vec::new();
+        let released = self.serve_visits(
+            (&messages, &served),
+            cache,
+            work,
+            (model, table),
+            (position, first),
+            &mut admissions,
+        );
+        let uploaded = match released {
+            Ok(released) => cache.upload_decode(model, &admissions, released),
+            Err(error) => {
+                cache.abandon_decode(&admissions);
+                Err(error)
+            }
+        };
+        uploaded?;
+        release.0 = None;
+        Ok(())
+    }
+
+    fn serve_visits(
+        &self,
+        (messages, served): (&Receiver<Message>, &Sender<usize>),
+        cache: &mut ExpertCache,
+        work: &mut ExpertWork,
+        (model, table): (&Model, &SlotTable),
+        (position, first): (usize, u64),
+        admissions: &mut Vec<Admission>,
+    ) -> Result<Vec<(usize, CudaEvent)>> {
+        let mut reserved = cache.decode_reservations();
         for (index, visit) in model.schedule.visits().iter().enumerate() {
             let Message::Visit(sent) = messages.recv().context("decode visit channel")? else {
                 anyhow::bail!("decode uploads arrived before last visit");
@@ -440,7 +469,7 @@ impl Ring {
                     work,
                     table,
                     &mut reserved,
-                    &mut admissions,
+                    admissions,
                 )?;
                 if work.groups.iter().any(|group| group.cache_slot.is_none()) {
                     compute_experts(model, layer, work, None, Vec::new(), input, None)?;
@@ -448,7 +477,6 @@ impl Ring {
                 Ok(())
             })?;
             entry.ring(first + index as u64);
-            // The main thread may have stopped early with an error; it reports that.
             if served.send(index).is_err() {
                 break;
             }
@@ -456,9 +484,7 @@ impl Ring {
         let Message::Upload(released) = messages.recv().context("decode upload channel")? else {
             anyhow::bail!("unexpected decode visit after last visit");
         };
-        cache.upload_decode(model, admissions, released)?;
-        release.0 = None;
-        Ok(())
+        Ok(released)
     }
 }
 

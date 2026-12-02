@@ -623,6 +623,25 @@ impl Policy {
         Ok(())
     }
 
+    fn clear_slot(&mut self, slot: usize) {
+        if let Some(resident) = self.resident.get_mut(slot).and_then(Option::take)
+            && self.lookup.get(&resident.key) == Some(&slot)
+        {
+            self.lookup.remove(&resident.key);
+        }
+    }
+
+    fn forget(&mut self, admission: Admission) {
+        if self
+            .resident
+            .get(admission.slot)
+            .and_then(Option::as_ref)
+            .is_some_and(|resident| resident.key == admission.key)
+        {
+            self.clear_slot(admission.slot);
+        }
+    }
+
     /// Takes `slot` out of its class while a long prefill borrows its VRAM, and drops
     /// what it held. Returns the class so `restore` can put it back.
     fn lend(&mut self, slot: usize) -> Result<usize> {
@@ -2193,7 +2212,33 @@ impl ExpertCache {
     pub(super) fn upload_decode(
         &mut self,
         model: &Model,
-        admissions: Vec<Admission>,
+        admissions: &[Admission],
+        released: Vec<(usize, CudaEvent)>,
+    ) -> Result<()> {
+        let uploaded = self.upload_decode_admissions(model, admissions, released);
+        if uploaded.is_err() {
+            self.abandon_decode(admissions);
+        }
+        uploaded
+    }
+
+    pub(super) fn abandon_decode(&mut self, admissions: &[Admission]) {
+        for &admission in admissions {
+            let uploaded = self
+                .slots
+                .get(admission.slot)
+                .and_then(Option::as_ref)
+                .is_some_and(|slot| slot.content == Some(admission.key));
+            if !uploaded {
+                self.policy.forget(admission);
+            }
+        }
+    }
+
+    fn upload_decode_admissions(
+        &mut self,
+        model: &Model,
+        admissions: &[Admission],
         released: Vec<(usize, CudaEvent)>,
     ) -> Result<()> {
         if admissions.is_empty() {
@@ -2207,7 +2252,7 @@ impl ExpertCache {
                 .stream
                 .wait(&event)?;
         }
-        for admission in admissions {
+        for &admission in admissions {
             let layer = model
                 .layers
                 .get(admission.key.0)
@@ -2259,8 +2304,18 @@ impl ExpertCache {
             _ => 0,
         };
         for group in &mut work.groups {
-            if let Some(index) = group.cache_slot {
-                group.cache_device = self.slot_device(index)?;
+            let Some(index) = group.cache_slot else {
+                continue;
+            };
+            let slot = self
+                .slots
+                .get(index)
+                .and_then(Option::as_ref)
+                .context("GPU expert slot")?;
+            if slot.content == Some((layer, group.expert)) {
+                group.cache_device = slot.device;
+            } else {
+                group.cache_slot = None;
             }
         }
         self.stats.record_routes(work, top)?;
@@ -2872,6 +2927,34 @@ impl ExpertCache {
     /// Copies one expert from the pinned mirror (or the fallback staging buffers).
     /// The slot's `ready` event orders hits after the upload. Returns copied bytes.
     fn copy_expert(
+        &mut self,
+        model: &Model,
+        layer: &Layer,
+        slot_index: usize,
+        key: Key,
+    ) -> Result<usize> {
+        let copied = self.copy_expert_bytes(model, layer, slot_index, key);
+        if copied.is_err() {
+            self.forget_slot(slot_index);
+        }
+        copied
+    }
+
+    fn forget_slot(&mut self, slot_index: usize) {
+        self.policy.clear_slot(slot_index);
+        for (position, &slot) in self.staged.iter().enumerate() {
+            if slot == slot_index
+                && let Some(entry) = self.staged_keys.get_mut(position)
+            {
+                *entry = None;
+            }
+        }
+        if let Some(slot) = self.slots.get_mut(slot_index).and_then(Option::as_mut) {
+            slot.content = None;
+        }
+    }
+
+    fn copy_expert_bytes(
         &mut self,
         model: &Model,
         layer: &Layer,
@@ -4384,6 +4467,87 @@ mod tests {
         let mut groups = group(0, 0..4);
         assert!(policy.plan(2, 0, false, &mut groups, 1, None)?.is_empty());
         assert_eq!(groups[0].cache_slot, None);
+        Ok(())
+    }
+
+    #[test]
+    fn hits_and_rollbacks_follow_slot_contents() -> Result<()> {
+        let Some(device) = super::super::tests::device()? else {
+            return Ok(());
+        };
+        let slot = |content: Key| -> Result<Option<Slot>> {
+            let matrix = || -> Result<Matrix> {
+                Ok(Matrix {
+                    data: device.stream.alloc_zeros::<u8>(16)?,
+                    kind: 0,
+                    width: 0,
+                    rows: 0,
+                })
+            };
+            Ok(Some(Slot {
+                device: 0,
+                gate_up: matrix()?,
+                down: matrix()?,
+                content: Some(content),
+                ready: None,
+                uploaded_token: 0,
+                released: None,
+            }))
+        };
+        let mut cache = ExpertCache {
+            policy: Policy::new([4], vec![Some(0)], vec![vec![0, 1]], vec![0, 0]),
+            slots: vec![slot((0, 0))?, slot((0, 1))?, slot((0, 3))?],
+            kv_loan: None,
+            staged: vec![2],
+            staged_keys: vec![Some(((0, 3), 1))],
+            staging_shape: (0, 0),
+            prefill_rings: None,
+            refill_queue: VecDeque::new(),
+            stage_clock: 1,
+            decode_tokens: 0,
+            uploaders: vec![None],
+            peers: Vec::new(),
+            mirror: None,
+            stats: CacheStats::default(),
+        };
+        let current = Admission {
+            slot: 0,
+            key: (0, 0),
+        };
+        let never_uploaded = Admission {
+            slot: 1,
+            key: (0, 2),
+        };
+        cache.policy.install(current)?;
+        cache.policy.install(never_uploaded)?;
+
+        let top = 1;
+        let mut work = ExpertWork::default();
+        work.group(&[0, 1, 2], top);
+        cache.plan_hits(&mut work, None, None, (0, 0, top, false, None))?;
+        let slots: Vec<_> = work
+            .groups
+            .iter()
+            .map(|group| (group.expert, group.cache_slot))
+            .collect();
+        assert_eq!(slots, [(0, Some(0)), (1, None), (2, None)]);
+
+        cache.abandon_decode(&[current, never_uploaded]);
+        assert_eq!(cache.policy.lookup.get(&(0, 0)), Some(&0));
+        assert_eq!(cache.policy.lookup.get(&(0, 2)), None);
+        assert!(cache.policy.resident.get(1).is_some_and(Option::is_none));
+
+        cache.forget_slot(0);
+        assert_eq!(cache.policy.lookup.get(&(0, 0)), None);
+        assert!(
+            cache
+                .slots
+                .first()
+                .and_then(Option::as_ref)
+                .is_some_and(|slot| slot.content.is_none())
+        );
+        cache.forget_slot(2);
+        assert_eq!(cache.staged_keys, [None]);
         Ok(())
     }
 
