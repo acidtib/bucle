@@ -27,6 +27,27 @@ pub(crate) fn map(path: &Path) -> Result<Mmap> {
     Ok(unsafe { MmapOptions::new().map(&file)? })
 }
 
+pub fn gguf_architecture(path: impl AsRef<Path>) -> Result<String> {
+    let map = map(path.as_ref())?;
+    let mut reader = Reader(&map);
+    ensure!(
+        reader.take(4)? == b"GGUF" && reader.u32()? == 3,
+        "expected little-endian GGUF v3"
+    );
+    reader.size()?;
+    let metadata_count = reader.size()?;
+    for _ in 0..metadata_count {
+        let key = reader.text()?;
+        let kind = reader.u32()?;
+        if key == "general.architecture" {
+            ensure!(kind == 8, "expected string metadata: general.architecture");
+            return Ok(reader.text()?.to_owned());
+        }
+        reader.value(kind).with_context(|| key.to_owned())?;
+    }
+    bail!("missing metadata: general.architecture")
+}
+
 pub(crate) struct Reader<'a>(pub &'a [u8]);
 
 impl<'a> Reader<'a> {
