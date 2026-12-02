@@ -19,7 +19,7 @@ pub(crate) struct Slot {
 }
 
 #[derive(Default)]
-struct Bank {
+pub(crate) struct Bank {
     values: Vec<Vec<f32>>,
     keys: Vec<Vec<f32>>,
 }
@@ -364,12 +364,12 @@ fn route(
 }
 
 impl Bank {
-    fn push(&mut self, hidden: &[f32]) {
+    pub(crate) fn push(&mut self, hidden: &[f32]) {
         self.values.push(hidden.to_vec());
         self.keys.push(loop_norm(hidden).collect());
     }
 
-    fn read(&self, query: &[f32]) -> Vec<f32> {
+    pub(crate) fn read(&self, query: &[f32]) -> Vec<f32> {
         let scale = (query.len() as f32).sqrt().recip();
         let mut scores: Vec<_> = self
             .keys
@@ -400,7 +400,7 @@ impl LoopWeights {
 }
 
 impl Controller {
-    fn apply(&self, map: &[u8], input: &[f32], message: &[f32]) -> Result<Vec<f32>> {
+    pub(crate) fn apply(&self, map: &[u8], input: &[f32], message: &[f32]) -> Result<Vec<f32>> {
         let pair: Vec<_> = loop_norm(input).chain(loop_norm(message)).collect();
         let rank = self.down.matvec(map, &pair)?;
         let forget = self.forget.matvec(map, &rank)?;
@@ -449,7 +449,7 @@ pub(crate) fn rms_norm(input: &mut [f32], weight: &[f32], epsilon: f32) {
     }
 }
 
-fn loop_norm(input: &[f32]) -> impl Iterator<Item = f32> {
+pub(crate) fn loop_norm(input: &[f32]) -> impl Iterator<Item = f32> {
     let scale = rms_scale(input, LOOP_EPSILON);
     input.iter().map(move |value| value * scale)
 }

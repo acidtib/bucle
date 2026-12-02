@@ -3916,3 +3916,60 @@ extern "C" __global__ void ringloop_swiglu(float *gate, const float *up, uint wi
     const float sigmoid = 1.0f / (1.0f + expf(-value));
     gate[i] = (value * sigmoid) * up[i];
 }
+
+extern "C" __global__ void ringloop_bank_scores(
+    const float *bank, const float *query, float *scores, uint width
+) {
+    __shared__ float reduce[32];
+    const uint depth = blockIdx.x, token = blockIdx.y;
+    const float *values = bank + (size_t(depth) * gridDim.y + token) * width;
+    float squares = 0;
+    for (uint i = threadIdx.x; i < width; i += blockDim.x)
+        squares += values[i] * values[i];
+    const float factor = 1.0f / sqrtf(block_sum(squares, reduce) / float(width) + 1e-6f);
+    float dot = 0;
+    for (uint i = threadIdx.x; i < width; i += blockDim.x)
+        dot += query[i] * (values[i] * factor);
+    const float score = block_sum(dot, reduce) * (1.0f / sqrtf(float(width)));
+    if (threadIdx.x == 0) scores[size_t(token) * gridDim.x + depth] = score;
+}
+
+extern "C" __global__ void ringloop_bank_read(
+    const float *bank, const float *scores, float *message, uint width, uint depth
+) {
+    extern __shared__ float weights[];
+    const uint token = blockIdx.y;
+    if (threadIdx.x == 0) {
+        const float *row = scores + size_t(token) * depth;
+        float maximum = -INFINITY;
+        for (uint source = 0; source < depth; ++source) maximum = fmaxf(maximum, row[source]);
+        float sum = 0;
+        for (uint source = 0; source < depth; ++source) {
+            weights[source] = expf(row[source] - maximum);
+            sum += weights[source];
+        }
+        for (uint source = 0; source < depth; ++source) weights[source] /= sum;
+    }
+    __syncthreads();
+    const uint channel = blockIdx.x * blockDim.x + threadIdx.x;
+    if (channel >= width) return;
+    float value = 0;
+    for (uint source = 0; source < depth; ++source)
+        value += weights[source] * bank[(size_t(source) * gridDim.y + token) * width + channel];
+    message[size_t(token) * width + channel] = value;
+}
+
+extern "C" __global__ void ringloop_controller_blend(
+    const float *input, const float *message, const float *gain_forget,
+    float *delta, float *norm_input, uint width
+) {
+    const uint channel = blockIdx.x * blockDim.x + threadIdx.x;
+    if (channel >= width) return;
+    const size_t token = blockIdx.y;
+    const size_t index = token * width + channel;
+    const float *gates = gain_forget + token * 2 * width + channel;
+    const float x = input[index];
+    const float change = -tanhf(gates[width]) * x + tanhf(gates[0]) * message[index];
+    delta[index] = change;
+    norm_input[index] = x + change;
+}

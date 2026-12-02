@@ -5,6 +5,7 @@ use super::{Device, Matrix, PrefillActivations, THREADS, Vector, grid, launch};
 use crate::{ringloop, tensor::Tensor};
 
 mod attention;
+mod pass;
 #[cfg(test)]
 mod tests;
 
@@ -15,6 +16,7 @@ pub struct RingLoopCudaState {
     head: Matrix,
     layers: Vec<Layer>,
     attention: attention::Attention,
+    pass_schedule: pass::PassSchedule,
     epsilon: f32,
 }
 
@@ -99,6 +101,7 @@ impl RingLoopCudaState {
             head,
             layers,
             attention,
+            pass_schedule: pass::PassSchedule::new(model),
             epsilon: model.config().epsilon,
         })
     }
@@ -151,13 +154,17 @@ impl RingLoopCudaState {
     }
 
     fn upload_hidden(&self, input: &[f32]) -> Result<(Vector, u32)> {
+        let batch = self.hidden_batch(input.len())?;
+        Ok((self.device.stream.clone_htod(input)?, batch))
+    }
+
+    fn hidden_batch(&self, len: usize) -> Result<u32> {
         let width = self.head.width as usize;
         ensure!(
-            input.len() <= u32::MAX as usize && input.len().is_multiple_of(width),
+            len <= u32::MAX as usize && len.is_multiple_of(width),
             "expected complete RingLoop hidden rows of width {width} within the CUDA size limit"
         );
-        let batch = Self::batch_size(input.len() / width)?;
-        Ok((self.device.stream.clone_htod(input)?, batch))
+        Self::batch_size(len / width)
     }
 
     fn batch_size(rows: usize) -> Result<u32> {

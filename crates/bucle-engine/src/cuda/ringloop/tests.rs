@@ -5,7 +5,7 @@ use crate::{
     cuda::KvBuffer,
     ringloop::{
         Ffn, RingLoopModel,
-        forward::{Slot as CpuSlot, rms_norm, rotate},
+        forward::{Bank as CpuBank, Slot as CpuSlot, loop_norm, rms_norm, rotate},
     },
 };
 
@@ -14,6 +14,9 @@ const PROJECTION_REL_L2: f64 = 1e-5;
 const BATCH: usize = 5;
 const QKV_REL_L2: f64 = 2e-5;
 const ATTENTION_REL_L2: f64 = 3e-5;
+const MESSAGE_REL_L2: f64 = 1e-5;
+const DELTA_REL_L2: f64 = 3e-5;
+const NORM_INPUT_REL_L2: f64 = 1e-5;
 
 #[test]
 #[ignore = "requires CUDA and BUCLE_RINGLOOP_MODEL"]
@@ -39,12 +42,166 @@ fn ringloop_bf16_full_causal_attention() -> Result<()> {
     compare_attention("BUCLE_RINGLOOP_BF16_MODEL")
 }
 
+#[test]
+#[ignore = "requires CUDA and BUCLE_RINGLOOP_MODEL"]
+fn ringloop_q4_k_m_pass_bank_controllers() -> Result<()> {
+    compare_pass_bank("BUCLE_RINGLOOP_MODEL")
+}
+
+#[test]
+#[ignore = "requires CUDA and BUCLE_RINGLOOP_BF16_MODEL"]
+fn ringloop_bf16_pass_bank_controllers() -> Result<()> {
+    compare_pass_bank("BUCLE_RINGLOOP_BF16_MODEL")
+}
+
 fn load_checkpoint(variable: &str) -> Result<RingLoopModel> {
     let path = std::env::var_os(variable)
         .map(PathBuf::from)
         .with_context(|| format!("{variable} must point to the RingLoop GGUF"))?;
     ensure!(path.is_absolute(), "{variable} must be an absolute path");
     RingLoopModel::load(path)
+}
+
+fn compare_pass_bank(variable: &str) -> Result<()> {
+    let model = load_checkpoint(variable)?;
+    let config = model.config();
+    let visits = model.schedule().visits();
+    let width = config.width;
+    let core = config.loop_start..config.loop_end;
+    assert_eq!(config.gate_rank, 64);
+    assert!(config.passes >= 2 && core.len() >= 2 && config.loop_end < config.layers);
+    let mut gpu = RingLoopCudaState::new(&model)?;
+    for batch in [1, BATCH] {
+        let initial = pass_fixture(width, batch, 0);
+        let outputs: Vec<_> = visits
+            .iter()
+            .map(|visit| pass_fixture(width, batch, visit.slot + 1))
+            .collect();
+        let mut banks: Vec<Vec<CpuBank>> = (1..config.passes)
+            .map(|_| (0..batch).map(|_| CpuBank::default()).collect())
+            .collect();
+        for (visit, output) in visits.iter().zip(&outputs) {
+            if core.contains(&visit.layer) && visit.pass + 1 < config.passes {
+                for (bank, row) in banks[visit.pass].iter_mut().zip(output.chunks_exact(width)) {
+                    bank.push(row);
+                }
+            }
+        }
+        let (input, _) = gpu.upload_hidden(&initial)?;
+        let mut index = 0;
+        let result = gpu.run_chunk(input, |gpu, visit, input, bank| {
+            assert_eq!(visit, visits[index]);
+            let expected = if visit.layer == core.start && visit.pass > 0 {
+                &outputs[core.start - 1]
+            } else if index == 0 {
+                &initial
+            } else {
+                &outputs[index - 1]
+            };
+            assert_eq!(gpu.device.stream.clone_dtoh(&input)?, *expected);
+            if visit.pass == 0 {
+                assert!(bank.is_none());
+                assert!(gpu.prepare_attention_input(visit, &input, bank)?.is_none());
+                assert!(gpu.prepare_ffn_input(visit, &input, bank)?.is_none());
+            } else if visit.layer == core.start || visit.layer + 1 == core.end {
+                let ffn_input = pass_fixture(width, batch, visits.len() + visit.slot);
+                let (device_ffn, _) = gpu.upload_hidden(&ffn_input)?;
+                let attention = gpu
+                    .prepare_attention_input(visit, &input, bank)?
+                    .context("missing adapted attention input")?;
+                let ffn = gpu
+                    .prepare_ffn_input(visit, &device_ffn, bank)?
+                    .context("missing adapted FFN input")?;
+                let weights = model.weights.layers[visit.layer]
+                    .loop_weights
+                    .as_ref()
+                    .context("missing CPU loop weights")?;
+                let map = &model.weights.map;
+                let mode = format!("batch {batch}, pass {}, layer {}", visit.pass, visit.layer);
+                for (query_row, (site, rows, controller, prepared)) in [
+                    ("attention", expected, &weights.attention, attention),
+                    ("FFN", &ffn_input, &weights.ffn, ffn),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let query = weights.message_queries.row(map, query_row)?;
+                    let messages = gpu.device.stream.clone_dtoh(&prepared.message)?;
+                    let deltas = gpu.device.stream.clone_dtoh(&prepared.delta)?;
+                    let norm_inputs = gpu.device.stream.clone_dtoh(&prepared.norm_input)?;
+                    assert_eq!(messages.len(), rows.len());
+                    assert_eq!(deltas.len(), rows.len());
+                    assert_eq!(norm_inputs.len(), rows.len());
+                    for (token, (row, bank)) in rows
+                        .chunks_exact(width)
+                        .zip(&banks[visit.pass - 1])
+                        .enumerate()
+                    {
+                        let range = token * width..(token + 1) * width;
+                        let message = bank.read(&query);
+                        let delta = controller_delta(controller, map, row, &message)?;
+                        let norm_input = controller.apply(map, row, &message)?;
+                        for (name, actual, expected, tolerance) in [
+                            ("message", &messages, message, MESSAGE_REL_L2),
+                            ("delta", &deltas, delta, DELTA_REL_L2),
+                            ("norm input", &norm_inputs, norm_input, NORM_INPUT_REL_L2),
+                        ] {
+                            assert_rel_l2(
+                                &format!("{site} {name}"),
+                                token,
+                                &mode,
+                                &actual[range.clone()],
+                                &expected,
+                                tolerance,
+                            );
+                        }
+                    }
+                }
+                assert_eq!(gpu.device.stream.clone_dtoh(&input)?, *expected);
+                assert_eq!(gpu.device.stream.clone_dtoh(&device_ffn)?, ffn_input);
+            }
+            let output = gpu.device.stream.clone_htod(&outputs[index])?;
+            index += 1;
+            Ok(output)
+        })?;
+        assert_eq!(index, visits.len());
+        assert_eq!(
+            gpu.device.stream.clone_dtoh(&result)?,
+            *outputs.last().context("missing coda output")?
+        );
+    }
+    Ok(())
+}
+
+fn pass_fixture(width: usize, batch: usize, seed: usize) -> Vec<f32> {
+    (0..batch)
+        .flat_map(|token| {
+            let offset = seed * 59 + token * 127;
+            let scale = (1 + (seed + 3 * token) % 7) as f32 / 512.0;
+            (0..width).map(move |channel| {
+                let code = (channel * (47 + 2 * seed + 4 * token) + offset) % 509;
+                (code as f32 - 254.0) * scale
+            })
+        })
+        .collect()
+}
+
+fn controller_delta(
+    controller: &ringloop::Controller,
+    map: &[u8],
+    input: &[f32],
+    message: &[f32],
+) -> Result<Vec<f32>> {
+    let pair: Vec<_> = loop_norm(input).chain(loop_norm(message)).collect();
+    let rank = controller.down.matvec(map, &pair)?;
+    let forget = controller.forget.matvec(map, &rank)?;
+    let gain = controller.gain.matvec(map, &rank)?;
+    Ok(input
+        .iter()
+        .zip(message)
+        .zip(forget.into_iter().zip(gain))
+        .map(|((&x, &msg), (forget, gain))| -forget.tanh() * x + gain.tanh() * msg)
+        .collect())
 }
 
 fn compare_checkpoint(variable: &str, weight_bytes: usize) -> Result<()> {
