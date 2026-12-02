@@ -1,0 +1,78 @@
+name: Report a bug
+description: Wrong output, an error, or something that does not work as documented.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Already reported? [Search the issues](https://github.com/acidtib/bucle/issues?q=is%3Aissue) and add a :+1: to the existing one instead.
+
+        Crash, hang or out of memory? Use **Report a crash**. First run on a GPU we have not tested? Use **Report a GPU**.
+  - type: textarea
+    attributes:
+      label: Reproduction steps
+      description: The exact commands, from a clean start. Include every flag.
+      placeholder: |
+        1. bucle serve unsloth/Inkling-2-Mini-GGUF
+        2. Send a chat request with opencode
+        3. The reply stops after a few tokens
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: Current vs. expected behavior
+      placeholder: |
+        Current: the reply repeats the same line.
+        Expected: a normal answer, as with llama.cpp on the same GGUF.
+    validations:
+      required: true
+  - type: input
+    attributes:
+      label: Model
+      description: Repo and quant, or the GGUF file name.
+      placeholder: unsloth/Inkling-2-Mini-GGUF:UD-Q4_K_XL
+    validations:
+      required: true
+  - type: textarea
+    id: doctor
+    attributes:
+      label: bucle doctor
+      description: |
+        Run `bucle doctor MODEL` and paste the whole report. It lists your GPUs, driver, Bucle version and the memory plan.
+        Older builds without `doctor`: paste `bucle --version` and `nvidia-smi` instead.
+      value: |
+        <details><summary>bucle doctor</summary>
+
+        ```text
+
+        ```
+
+        </details>
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: Bucle output
+      description: |
+        What Bucle printed to the terminal, start to end.
+
+        ⚠️ **Remove tokens such as `HF_TOKEN` before posting.**
+      value: |
+        <details><summary>output</summary>
+
+        ```log
+
+        ```
+
+        </details>
+    validations:
+      required: false
+  - type: dropdown
+    attributes:
+      label: Install
+      options:
+        - Release download
+        - Built from source
+    validations:
+      required: true

@@ -44,12 +44,6 @@ const PREFILL_ADMISSIONS: usize = 32;
 /// 16 31.56 / 22.99, 32 30.95 / 21.74, 64 30.43 / 21.52. Why one card dips at 8
 /// is not known.
 const REFILL_UPLOADS_PER_TOKEN: usize = 16;
-/// Staging slots on the only card or on peer device 1 for one visit's prefill misses.
-/// Experts with at least `STAGE_MIN_ROUTES` routes in the chunk run there instead of on
-/// the CPU. Staging every miss would copy 128 GiB on opencode's 8,451-token prompt. On
-/// its first 4,096 tokens, thresholds of 16 to 32 prefilled in 41.6-42.0 s against 44.3 s
-/// at 8 and 45.9 s without staging; lower thresholds spend more on copies than they save
-/// in CPU work (docs/milestone-6-report.md).
 const STAGED_SLOTS: usize = 32;
 const STAGE_MIN_ROUTES: usize = 24;
 /// Prefetch the next visit's experts once the chunk has staged at least a quarter of

@@ -1,0 +1,20 @@
+name: Request a feature
+description: Something Bucle should do. Looped models only; other architectures are out of scope.
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Already requested? [Search the issues](https://github.com/acidtib/bucle/issues?q=is%3Aissue) and add a :+1: to the existing one instead.
+  - type: textarea
+    attributes:
+      label: What do you want to do?
+      description: The problem first, then the feature you have in mind.
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: Your hardware
+      description: GPUs, VRAM and system RAM, if the request depends on them.
+    validations:
+      required: false

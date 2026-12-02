@@ -1,0 +1,60 @@
+name: Report a crash
+description: Bucle crashes, hangs, runs out of memory or fails with a CUDA error.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Already reported? [Search the issues](https://github.com/acidtib/bucle/issues?q=is%3Aissue) and add a :+1: to the existing one instead.
+  - type: textarea
+    attributes:
+      label: Reproduction steps
+      description: The exact commands, from a clean start. Include every flag.
+      placeholder: |
+        1. bucle serve unsloth/Inkling-2-Mini-GGUF
+        2. Send an 8,000-token prompt
+        3. Bucle exits with "out of memory"
+      render: text
+    validations:
+      required: true
+  - type: input
+    attributes:
+      label: Model
+      description: Repo and quant, or the GGUF file name.
+      placeholder: unsloth/Inkling-2-Mini-GGUF:UD-Q4_K_XL
+    validations:
+      required: true
+  - type: textarea
+    id: doctor
+    attributes:
+      label: bucle doctor
+      description: |
+        Run `bucle doctor MODEL` and paste the whole report. If doctor itself crashes, paste that.
+        Older builds without `doctor`: paste `bucle --version` and `nvidia-smi` instead.
+      value: |
+        <details><summary>bucle doctor</summary>
+
+        ```text
+
+        ```
+
+        </details>
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: Bucle output
+      description: |
+        Everything Bucle printed, including the last lines before it stopped. For a hang, say how long you waited.
+
+        ⚠️ **Remove tokens such as `HF_TOKEN` before posting.**
+      value: |
+        <details><summary>output</summary>
+
+        ```log
+
+        ```
+
+        </details>
+    validations:
+      required: true

@@ -1501,14 +1501,6 @@ IQ_NATIVE_ENTRIES(iq3xxs, kind_iq3xxs)
 Q5_MULTI_ENTRY(matvec_multi_q5r, 1)
 Q5_MULTI_ENTRY(matbatch_multi_q5r, 4)
 
-// Tiled projections for prefill chunks. The batched kernels above reuse each weight
-// for four tokens, so a 64-token chunk reads every matrix 16 times and runs far below
-// the card's FP32 rate (docs/milestone-6-report.md). Here a block dequantizes a 64-row x
-// 32-column weight tile into shared memory once and multiplies it with a 64-token x
-// 32-column input tile; each thread accumulates 4 rows x 4 tokens. The reduction order
-// differs from the per-row kernels, so prefill rows differ from decode rows by rounding.
-// Decode and speculative verification keep the per-row kernels and stay bit-identical
-// to each other. Requires width % 32 == 0.
 constexpr uint tile_rows = 64, tile_tokens = 64, tile_depth = 32, tile_threads = 256;
 // Padding keeps float4 rows 16-byte aligned.
 constexpr uint tile_pitch = 68;

@@ -1,0 +1,53 @@
+name: Report a GPU
+description: Ran Bucle on a GPU or setup we have not tested yet. Works or not, both help.
+labels: ["hardware"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        So far Bucle has only been run on GTX 1080s. Reports from any Pascal card (GTX 10 series, Quadro P, Tesla P4, P40, P100) or newer tell us what to fix next.
+        Check the [GPU reports](https://github.com/acidtib/bucle/issues?q=is%3Aissue%20label%3Ahardware) first and add yours to an existing issue for the same card.
+  - type: input
+    attributes:
+      label: GPUs
+      description: Every card in the machine, with VRAM. Add other machines if you pooled them.
+      placeholder: Tesla P40 24 GB + GTX 1070 8 GB
+    validations:
+      required: true
+  - type: textarea
+    id: doctor
+    attributes:
+      label: bucle doctor
+      description: Run `bucle doctor MODEL` and paste the whole report.
+      value: |
+        <details><summary>bucle doctor</summary>
+
+        ```text
+
+        ```
+
+        </details>
+    validations:
+      required: true
+  - type: dropdown
+    attributes:
+      label: Result
+      options:
+        - Works, doctor passes
+        - Runs, but doctor reports a failed check
+        - Does not start
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: Speed
+      description: Optional. The prefill and decode lines from `bucle bench MODEL --tokens-file PROMPT`, or what `serve` printed for a real request.
+      render: text
+    validations:
+      required: false
+  - type: textarea
+    attributes:
+      label: Notes
+      description: Anything else, such as the PCIe slot width, a headless server, or Windows.
+    validations:
+      required: false
