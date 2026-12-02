@@ -22,8 +22,6 @@ pub struct Header<'a> {
 
 pub fn map(path: &Path) -> Result<Mmap> {
     let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
-    // As with other mmap-based loaders, the backing file must not be modified
-    // or truncated while a model is loaded.
     Ok(unsafe { MmapOptions::new().map(&file)? })
 }
 
