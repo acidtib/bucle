@@ -8,7 +8,6 @@ import json
 from pathlib import Path
 import re
 import shlex
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -106,9 +105,11 @@ def digest(path):
 
 
 def run_agent_task(args, base, task):
-    repo = Path(tempfile.gettempdir()) / f"bucle-task-{task['id']}"
-    shutil.rmtree(repo, ignore_errors=True)
-    repo.mkdir(parents=True)
+    with tempfile.TemporaryDirectory(prefix=f"bucle-task-{task['id']}-") as work:
+        return run_agent_in(args, base, task, Path(work))
+
+
+def run_agent_in(args, base, task, repo):
     for name, text in task["files"].items():
         (repo / name).parent.mkdir(parents=True, exist_ok=True)
         (repo / name).write_text(text)
