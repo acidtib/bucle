@@ -8,10 +8,10 @@
 
 use std::{
     fs::{self, File},
-    io::{BufReader, BufWriter, Read, Write},
+    io::{BufReader, BufWriter, ErrorKind, Read, Write},
     path::{Path, PathBuf},
     thread::{self, JoinHandle},
-    time::{Instant, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 
 use anyhow::{Context, Result, bail, ensure};
@@ -25,6 +25,7 @@ const EXTENSION: &str = "prefix";
 pub(crate) const MIN_TOKENS: usize = 64;
 /// Bytes of each identity file that are hashed, besides its size and modification time.
 const HASHED_HEAD: u64 = 1 << 20;
+const ABANDONED_AFTER: Duration = Duration::from_secs(60 * 60);
 
 pub(crate) struct PrefixCache {
     dir: PathBuf,
@@ -54,6 +55,13 @@ fn hash_file(hasher: &mut Sha256, path: &Path) -> Result<()> {
     Ok(())
 }
 
+fn abandoned(entry: &fs::DirEntry) -> bool {
+    entry
+        .metadata()
+        .and_then(|metadata| metadata.modified())
+        .is_ok_and(|modified| modified.elapsed().is_ok_and(|age| age >= ABANDONED_AFTER))
+}
+
 impl PrefixCache {
     /// `files` and `settings` are everything a saved state depends on besides its
     /// tokens. The running binary is always included: kernels and numerics change with
@@ -73,9 +81,14 @@ impl PrefixCache {
         hasher.update(settings.as_bytes());
         // Leftovers from a crash while writing.
         for entry in fs::read_dir(&dir)? {
-            let path = entry?.path();
-            if path.extension().is_some_and(|extension| extension == "tmp") {
-                fs::remove_file(&path).with_context(|| format!("remove {}", path.display()))?;
+            let entry = entry?;
+            let path = entry.path();
+            if path.extension().is_some_and(|extension| extension == "tmp")
+                && abandoned(&entry)
+                && let Err(error) = fs::remove_file(&path)
+                && error.kind() != ErrorKind::NotFound
+            {
+                return Err(error).with_context(|| format!("remove {}", path.display()));
             }
         }
         Ok(Self {
@@ -165,7 +178,7 @@ impl PrefixCache {
         self.wait_for_writer();
         let path = self.path(tokens, shape);
         if let Err(error) = fs::remove_file(&path)
-            && error.kind() != std::io::ErrorKind::NotFound
+            && error.kind() != ErrorKind::NotFound
         {
             eprintln!("prefix cache: could not remove {}: {error}", path.display());
         }
@@ -416,7 +429,10 @@ fn evict(dir: &Path, max_bytes: u64) -> Result<()> {
             .extension()
             .is_some_and(|extension| extension == EXTENSION)
         {
-            let metadata = entry.metadata()?;
+            let metadata = match entry.metadata() {
+                Err(error) if error.kind() == ErrorKind::NotFound => continue,
+                metadata => metadata?,
+            };
             files.push((metadata.modified()?, metadata.len(), path));
         }
     }
@@ -426,8 +442,12 @@ fn evict(dir: &Path, max_bytes: u64) -> Result<()> {
         if total <= max_bytes {
             break;
         }
-        fs::remove_file(&path).with_context(|| format!("remove {}", path.display()))?;
-        total -= len;
+        match fs::remove_file(&path) {
+            Err(error) if error.kind() != ErrorKind::NotFound => {
+                return Err(error).with_context(|| format!("remove {}", path.display()));
+            }
+            _ => total -= len,
+        }
     }
     Ok(())
 }
@@ -495,9 +515,17 @@ mod tests {
         let mut other = PrefixCache::new(dir.join("cache"), 64, &[&model], "f16")?;
         assert!(other.load(&[5; 10], &state().shape).is_none());
         assert!(path.exists());
-        fs::write(dir.join("cache/left.tmp"), b"partial")?;
+        let left = dir.join("cache/left.tmp");
+        let live = dir.join("cache/live.tmp");
+        fs::write(&left, b"partial")?;
+        File::options()
+            .append(true)
+            .open(&left)?
+            .set_modified(SystemTime::now() - ABANDONED_AFTER)?;
+        fs::write(&live, b"another process writing")?;
         drop(PrefixCache::new(dir.join("cache"), 64, &[&model], "f16")?);
-        assert!(!dir.join("cache/left.tmp").exists());
+        assert!(!left.exists());
+        assert!(live.exists());
         fs::remove_dir_all(&dir)?;
         Ok(())
     }

@@ -23,6 +23,17 @@ pub struct PrefixState {
     pub blobs: Vec<Vec<u8>>,
 }
 
+#[derive(Debug)]
+pub struct InvalidPrefix(pub(super) &'static str);
+
+impl std::fmt::Display for InvalidPrefix {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for InvalidPrefix {}
+
 /// Values stored little-endian in prefix blobs.
 pub(super) trait Plain: Copy + Sized {
     fn encode(values: &[Self]) -> Vec<u8>;
@@ -38,7 +49,10 @@ macro_rules! plain {
 
             fn decode(bytes: &[u8]) -> Result<Vec<Self>> {
                 let (words, rest) = bytes.as_chunks::<{ size_of::<$t>() }>();
-                ensure!(rest.is_empty(), "saved prefix: a blob is not whole values");
+                ensure!(
+                    rest.is_empty(),
+                    InvalidPrefix("saved prefix: a blob is not whole values")
+                );
                 Ok(words.iter().map(|word| <$t>::from_le_bytes(*word)).collect())
             }
         }
@@ -143,7 +157,7 @@ impl KvBuffer {
         let (data, scales) = split_bytes(format, elements);
         ensure!(
             bytes.len() == data + scales,
-            "saved prefix: wrong K/V blob size"
+            InvalidPrefix("saved prefix: wrong K/V blob size")
         );
         let (codes_bytes, scale_bytes) = bytes.split_at(data);
         match self {
@@ -333,10 +347,10 @@ impl CudaState<'_> {
 
     fn load_prefix_blobs(&mut self, prefix: &PrefixState) -> Result<()> {
         let position = prefix.position;
-        ensure!(position > 0, "load an empty prefix");
+        ensure!(position > 0, InvalidPrefix("load an empty prefix"));
         ensure!(
             prefix.shape == self.prefix_shape(position),
-            "saved prefix does not match this model, K/V format or context size"
+            InvalidPrefix("saved prefix does not match this model, K/V format or context size")
         );
         let pages = self.context.for_call(0, position)?;
         if pages > self.context.pages {
@@ -352,7 +366,7 @@ impl CudaState<'_> {
             prefix
                 .blobs
                 .get(used - 1)
-                .context("saved prefix: too few blobs")
+                .ok_or(InvalidPrefix("saved prefix: too few blobs"))
         };
         for slot in &mut stage.slots {
             if slot.sliding {
@@ -398,7 +412,7 @@ impl CudaState<'_> {
                 let values = f32::decode(next()?)?;
                 ensure!(
                     values.len() == history.len(),
-                    "saved prefix: wrong convolution history size"
+                    InvalidPrefix("saved prefix: wrong convolution history size")
                 );
                 primary.stream.memcpy_htod(&values, history)?;
                 primary.stream.synchronize()?;
@@ -407,7 +421,10 @@ impl CudaState<'_> {
         let rest = prefix.blobs.get(used..).unwrap_or_default();
         match &mut self.drafter {
             Some(drafter) => drafter.load_prefix(primary, rest)?,
-            None => ensure!(rest.is_empty(), "saved prefix: too many blobs"),
+            None => ensure!(
+                rest.is_empty(),
+                InvalidPrefix("saved prefix: too many blobs")
+            ),
         }
         if let Some(cache) = stage.expert_cache.as_mut() {
             cache.restart_at(position);
@@ -621,6 +638,52 @@ mod tests {
         assert!(state.commit(1).is_err());
         state.decode(ids[42])?;
         assert_eq!(state.save_prefix()?.position, 43);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires BUCLE_TEST_MODEL and one CUDA device"]
+    fn bad_prefix_data_is_invalid_and_resets() -> Result<()> {
+        let Some(model) = model()? else {
+            return Ok(());
+        };
+        let ids = prompt(100, model.config.vocab);
+        let mut state = state(&model, KvFormat::F16, vec![KvLocation::Gpu(0); 4], &[0])?;
+        state.prefill_last(&ids[..80])?;
+        let saved = state.save_prefix()?;
+        let invalid = |error: anyhow::Error| error.chain().any(|cause| cause.is::<InvalidPrefix>());
+        let mut short = PrefixState {
+            position: saved.position,
+            shape: saved.shape.clone(),
+            blobs: saved.blobs.clone(),
+        };
+        if let Some(blob) = short.blobs.first_mut() {
+            blob.pop();
+        }
+        let mut fewer = PrefixState {
+            position: saved.position,
+            shape: saved.shape.clone(),
+            blobs: saved.blobs.clone(),
+        };
+        fewer.blobs.pop();
+        let mut extra = PrefixState {
+            position: saved.position,
+            shape: saved.shape.clone(),
+            blobs: saved.blobs.clone(),
+        };
+        extra.blobs.push(Vec::new());
+        let moved = PrefixState {
+            position: saved.position - 1,
+            shape: saved.shape.clone(),
+            blobs: saved.blobs.clone(),
+        };
+        for bad in [short, fewer, extra, moved] {
+            let error = state.load_prefix(&bad).err().context("bad prefix loaded")?;
+            assert!(invalid(error));
+            assert_eq!(state.position, 0);
+        }
+        state.load_prefix(&saved)?;
+        assert_eq!(state.position, 80);
         Ok(())
     }
 

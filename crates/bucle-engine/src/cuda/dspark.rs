@@ -18,7 +18,7 @@ use memmap2::Mmap;
 use super::{
     Vector,
     device::{Device, THREADS, grid},
-    prefix::Plain,
+    prefix::{InvalidPrefix, Plain},
     weights::{KIND_Q8_REPACKED, Matrix},
 };
 use crate::{
@@ -356,12 +356,14 @@ impl Dspark {
     pub(super) fn load_prefix(&mut self, device: &Device, blobs: &[Vec<u8>]) -> Result<()> {
         ensure!(
             blobs.len() == 1 + 2 * self.layers.len(),
-            "saved prefix: wrong DSpark blob count"
+            InvalidPrefix("saved prefix: wrong DSpark blob count")
         );
-        let (head, caches) = blobs.split_first().context("saved prefix: DSpark state")?;
+        let (head, caches) = blobs
+            .split_first()
+            .ok_or(InvalidPrefix("saved prefix: DSpark state"))?;
         ensure!(
             head.len() == 16 + 4 * self.width,
-            "saved prefix: wrong DSpark feature size"
+            InvalidPrefix("saved prefix: wrong DSpark feature size")
         );
         let (context, rest) = head.split_at(8);
         let (written, feature) = rest.split_at(8);
@@ -369,14 +371,14 @@ impl Dspark {
         let written = usize::try_from(u64::from_le_bytes(written.try_into()?))?;
         ensure!(
             written <= context && written <= self.capacity,
-            "saved prefix: DSpark rows past its context"
+            InvalidPrefix("saved prefix: DSpark rows past its context")
         );
         let len = written * (self.kv_heads * self.head_width) as usize;
         for (layer, pair) in self.layers.iter_mut().zip(caches.as_chunks::<2>().0) {
             for (cache, bytes) in [&mut layer.keys, &mut layer.values].into_iter().zip(pair) {
                 ensure!(
                     bytes.len() == 4 * len,
-                    "saved prefix: wrong DSpark K/V size"
+                    InvalidPrefix("saved prefix: wrong DSpark K/V size")
                 );
                 let values = f32::decode(bytes)?;
                 let mut view = cache.try_slice_mut(0..len).context("DSpark prefix rows")?;

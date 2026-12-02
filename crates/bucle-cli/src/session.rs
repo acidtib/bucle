@@ -1,5 +1,7 @@
+use std::cell::Cell;
+
 use anyhow::{Context, Result, ensure};
-use bucle_engine::cuda::CudaState;
+use bucle_engine::cuda::{CudaState, InvalidPrefix};
 use bucle_tokens::{ChatTemplate, Sampler, Sampling, TextStream, Tokenizer};
 use serde_json::Value;
 
@@ -127,8 +129,8 @@ impl<'model> Session<'model> {
         effort: Option<&Value>,
         options: &'a Options,
     ) -> Result<Prepared<'a>> {
-        let rendered = self.template.render(messages, tools, effort)?;
-        let ids = self.tokenizer.encode(&rendered, true)?;
+        let rendered = self.template.render_chat(messages, tools, effort)?;
+        let ids = self.tokenizer.encode_chat(&rendered)?;
         let shared_prefix = if self.prefix_cache.is_some() {
             self.shared_prefix(messages, tools, effort, &ids)
         } else {
@@ -177,8 +179,8 @@ impl<'model> Session<'model> {
             return None;
         }
         let head = Value::Array(messages.get(..leading)?.to_vec());
-        let rendered = self.template.render(&head, tools, effort).ok()?;
-        let prefix = self.tokenizer.encode(&rendered, true).ok()?;
+        let rendered = self.template.render_chat(&head, tools, effort).ok()?;
+        let prefix = self.tokenizer.encode_chat(&rendered).ok()?;
         (prefix.len() >= prefix_cache::MIN_TOKENS
             && prefix.len() < ids.len()
             && ids.starts_with(&prefix))
@@ -218,7 +220,9 @@ impl<'model> Session<'model> {
                 Ok(()) => return Ok(prefix),
                 Err(error) => {
                     eprintln!("prefix cache: could not load: {error:#}; prefilling");
-                    cache.discard(tokens, &shape);
+                    if error.chain().any(|cause| cause.is::<InvalidPrefix>()) {
+                        cache.discard(tokens, &shape);
+                    }
                 }
             }
         }
@@ -280,7 +284,7 @@ impl<'model> Session<'model> {
                 (self.start_from_shared_prefix(&ids, shared_prefix)?, None)
             }
         };
-        let mut logits = if let Some(logits) = known {
+        let logits = if let Some(logits) = known {
             logits
         } else {
             self.state
@@ -296,7 +300,6 @@ impl<'model> Session<'model> {
             (self.state.checkpoint_position() == Some(ids.len())).then(|| logits.clone());
         self.cached = ids;
 
-        let end = self.tokenizer.end_of_turn();
         let mut output = Output {
             reasoning: TextStream::new(&[])?,
             answer: stream,
@@ -307,6 +310,47 @@ impl<'model> Session<'model> {
             calls: Vec::new(),
             rejected: Vec::new(),
         };
+        let client_failed = Cell::new(false);
+        let mut observe = |item: GenerationEvent<'_>| {
+            let result = event(item);
+            if result.is_err() {
+                client_failed.set(true);
+            }
+            result
+        };
+        let (logits, generated, stopped) =
+            match self.reply(logits, &mut sampler, max_tokens, &mut output, &mut observe) {
+                Ok(reply) => reply,
+                Err(error) => {
+                    if client_failed.get() {
+                        self.prompt_logits = prompt_logits;
+                    }
+                    return Err(error);
+                }
+            };
+        self.logits = Some(logits);
+        self.prompt_logits = prompt_logits;
+        Ok(Completion {
+            answer: output.answer_text,
+            reasoning: output.reasoning_text,
+            cached_prompt: prefix,
+            generated,
+            length_limited: !stopped,
+            stop: output.answer.matched().map(str::to_owned),
+            tool_calls: output.calls,
+            rejected_tool_blocks: output.rejected,
+        })
+    }
+
+    fn reply(
+        &mut self,
+        mut logits: Vec<f32>,
+        sampler: &mut Sampler,
+        max_tokens: usize,
+        output: &mut Output<'_>,
+        event: &mut Emit<'_>,
+    ) -> Result<(Vec<f32>, usize, bool)> {
+        let end = self.tokenizer.end_of_turn();
         let mut stopped = false;
         let mut generated = 0;
         let mut depth = DraftDepth::new(if self.use_draft && sampler.greedy() {
@@ -340,7 +384,7 @@ impl<'model> Session<'model> {
                     generated += 1;
                     self.cached.push(id);
                     logits = row;
-                    stopped = id == end || output.token(self.tokenizer.piece(id)?, &mut event)?;
+                    stopped = id == end || output.token(self.tokenizer.piece(id)?, event)?;
                     if stopped {
                         break;
                     }
@@ -350,8 +394,7 @@ impl<'model> Session<'model> {
             } else {
                 generated += 1;
                 self.cached.push(anchor);
-                stopped =
-                    anchor == end || output.token(self.tokenizer.piece(anchor)?, &mut event)?;
+                stopped = anchor == end || output.token(self.tokenizer.piece(anchor)?, event)?;
                 if sampler.greedy() {
                     greedy = Some(self.state.decode_greedy(anchor)?);
                 } else {
@@ -363,22 +406,10 @@ impl<'model> Session<'model> {
         if greedy.is_some() {
             logits = self.state.greedy_logits()?;
         }
-        // A length limit can cut a tool block short; return what it held as text.
-        output.abandon(&mut event)?;
-        output.flush(Channel::Reasoning, &mut event)?;
-        output.flush(Channel::Answer, &mut event)?;
-        self.logits = Some(logits);
-        self.prompt_logits = prompt_logits;
-        Ok(Completion {
-            answer: output.answer_text,
-            reasoning: output.reasoning_text,
-            cached_prompt: prefix,
-            generated,
-            length_limited: !stopped,
-            stop: output.answer.matched().map(str::to_owned),
-            tool_calls: output.calls,
-            rejected_tool_blocks: output.rejected,
-        })
+        output.abandon(event)?;
+        output.flush(Channel::Reasoning, event)?;
+        output.flush(Channel::Answer, event)?;
+        Ok((logits, generated, stopped))
     }
 }
 
@@ -820,6 +851,54 @@ mod tests {
             messages.push(json!({"role": "assistant", "content": completion.answer}));
             messages.push(json!({"role": "user", "content": "Now name one more."}));
         }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires the Inkling 2 Mini GGUF and a CUDA device"]
+    fn client_failure_keeps_the_prompt_checkpoint() -> Result<()> {
+        let path = std::env::var_os("BUCLE_TEST_MODEL").context("set BUCLE_TEST_MODEL")?;
+        let model = Model::load(&path)?;
+        let tokenizer = Tokenizer::load(&path)?;
+        let template = ChatTemplate::new(tokenizer.chat_template())?;
+        let capacity = 1024;
+        let mut state = cuda_state(&model, capacity, 2048)?;
+        let draft = std::env::var_os("BUCLE_TEST_DRAFT");
+        if let Some(path) = &draft {
+            state.attach_drafter(path.as_ref())?;
+        }
+        let mut session = Session::new(state, tokenizer, template, capacity, draft.is_some());
+        let options = Options {
+            max_tokens: 96,
+            sampling: Sampling::default(),
+            stops: Vec::new(),
+        };
+        let effort = json!("none");
+        let messages = json!([{"role": "user", "content": "Count from one to twenty in words."}]);
+        let reference = session.generate(
+            session.prepare(&messages, None, Some(&effort), &options)?,
+            |_, _| Ok(()),
+        )?;
+        let prepared = session.prepare(&messages, None, Some(&effort), &options)?;
+        let prompt = prepared.prompt_tokens();
+        let mut sent = 0;
+        let failed = session.generate(prepared, |_, _| {
+            sent += 1;
+            anyhow::ensure!(sent < 4, "client went away");
+            Ok(())
+        });
+        assert!(failed.is_err());
+        assert!(session.logits.is_none());
+        let retry = session.generate(
+            session.prepare(&messages, None, Some(&effort), &options)?,
+            |_, _| Ok(()),
+        )?;
+        assert_eq!(
+            retry.cached_prompt, prompt,
+            "the retry prefilled the prompt"
+        );
+        assert_eq!(retry.answer, reference.answer);
+        assert_eq!(retry.generated, reference.generated);
         Ok(())
     }
 }

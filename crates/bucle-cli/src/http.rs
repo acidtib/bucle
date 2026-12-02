@@ -75,8 +75,11 @@ impl ChatRequest {
                         .and_then(|function| function.get_mut("arguments"))
                         && let Some(text) = arguments.as_str()
                     {
-                        *arguments =
-                            serde_json::from_str(text).context("invalid tool call arguments")?;
+                        *arguments = if text.trim().is_empty() {
+                            json!({})
+                        } else {
+                            serde_json::from_str(text).context("invalid tool call arguments")?
+                        };
                     }
                 }
             }
@@ -846,5 +849,30 @@ mod tests {
     fn negative_token_limits_are_rejected() {
         assert!(request(Api::OpenAi, json!({"max_tokens": -1})).is_err());
         assert!(request(Api::OpenAi, json!({"max_completion_tokens": -1})).is_err());
+    }
+
+    #[test]
+    fn tool_call_arguments_parse_and_empty_means_none() -> Result<()> {
+        let call = |arguments: &str| {
+            json!({"messages": [
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": "", "tool_calls": [
+                    {"id": "c", "type": "function", "function": {"name": "list", "arguments": arguments}}
+                ]},
+            ]})
+        };
+        let parsed_arguments = |arguments: &str| -> Result<Value> {
+            let parsed = ChatRequest::parse(call(arguments), Api::OpenAi)?;
+            parsed
+                .messages
+                .pointer("/1/tool_calls/0/function/arguments")
+                .cloned()
+                .context("arguments")
+        };
+        assert_eq!(parsed_arguments("")?, json!({}));
+        assert_eq!(parsed_arguments(" \n")?, json!({}));
+        assert_eq!(parsed_arguments(r#"{"path":"."}"#)?, json!({"path": "."}));
+        assert!(parsed_arguments("{").is_err());
+        Ok(())
     }
 }
