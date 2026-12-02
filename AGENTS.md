@@ -31,10 +31,6 @@ The core design rule: **store weights by physical layer, store inference state b
   and how changes are checked.
 - Open issues on `acidtib/bucle` are the ticket system. One issue per item.
 - Background: Attention Residuals (arXiv 2603.15031) explains the block mixing every layer does.
-- The maintainer also keeps private notes (goals, the architecture spec, milestone reports) in a
-  sibling `../bucle-docs` checkout. Read them when that directory exists, fix the spec in the same
-  change when it is wrong, and record measurements in the latest milestone report. Otherwise the
-  issues and the code are the reference.
 
 ## Engine invariants
 
@@ -61,7 +57,7 @@ The core design rule: **store weights by physical layer, store inference state b
   `tools/compare/bench.sh`. Usage is in `tools/compare/README.md`.
 - When numerics should not change, compare dumps byte for byte (`cmp`) against the previous build.
 - When numerics differ from the reference on purpose (precision, fusion, reduction order), say why in
-  the commit message and the milestone report or pull request.
+  the commit message and the pull request.
 - One benchmark per feature, not per step.
 
 ## Benchmarks
@@ -77,5 +73,5 @@ The core design rule: **store weights by physical layer, store inference state b
 - Never commit model weights, GGUF or safetensors files, or tensor dumps (`compare-output/`).
 - Commit and push gated work to main without asking.
 - Make quality trade-offs (a lower KV or dense precision, skipping experts) on your own judgment when
-  they serve the mission. Measure the quality cost against the reference, record it in the milestone
-  report or pull request, and keep lossy options opt-in until the numbers justify a default.
+  they serve the mission. Measure the quality cost against the reference, record it in the pull
+  request, and keep lossy options opt-in until the numbers justify a default.
