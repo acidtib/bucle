@@ -7,7 +7,7 @@ use anyhow::{Context, Result, bail, ensure};
 use bucle_cli::DraftDepth;
 #[cfg(feature = "cuda")]
 use bucle_cli::ServeArgs;
-use bucle_engine::{Model, RingLoopModel, RingLoopState, State, gguf_architecture};
+use bucle_engine::{Model, State};
 use bucle_tokens::Sampler;
 use clap::{Args, Parser, Subcommand};
 
@@ -109,10 +109,10 @@ struct DecodeTokens {
     replay_decode_tokens: Option<PathBuf>,
 }
 
+#[cfg(feature = "cuda")]
 #[derive(Clone, Copy, clap::ValueEnum)]
 enum Device {
     Cpu,
-    #[cfg(feature = "cuda")]
     Cuda,
 }
 
@@ -145,6 +145,7 @@ struct Input {
                 Defaults to the GGUF's loop.count."
     )]
     passes: Option<usize>,
+    #[cfg(feature = "cuda")]
     #[arg(long, value_enum, default_value = "cpu")]
     device: Device,
     /// Expert weight budget in MiB on GPU 0 at the context limit. Zero disables the GPU
@@ -201,9 +202,6 @@ trait Inference {
     fn commit(&mut self, accepted: usize) -> Result<()>;
     fn draft(&mut self, anchor: usize, count: usize) -> Result<Option<Vec<usize>>>;
     fn cached_decode_steps(&self) -> usize;
-    fn is_stop(&self, _id: usize) -> bool {
-        false
-    }
 }
 
 macro_rules! inference {
@@ -280,62 +278,6 @@ inference!(
     },
     bucle_engine::cuda::CudaState::cached_decode_steps
 );
-
-impl Inference for RingLoopState<'_> {
-    fn force_routes(&mut self, _: &[i32]) -> Result<()> {
-        bail!("RingLoop does not support --routes")
-    }
-
-    fn record_routes(&mut self) {}
-
-    fn take_routes(&mut self) -> Vec<usize> {
-        Vec::new()
-    }
-
-    fn trace(&mut self, ids: &[usize]) -> Result<Vec<Vec<Vec<f32>>>> {
-        self.trace(ids)
-    }
-
-    fn prefill(&mut self, ids: &[usize]) -> Result<Vec<Vec<f32>>> {
-        self.prefill(ids)
-    }
-
-    fn prefill_last(&mut self, ids: &[usize]) -> Result<Vec<f32>> {
-        self.prefill_last(ids)
-    }
-
-    fn decode(&mut self, id: usize) -> Result<Vec<f32>> {
-        self.decode(id)
-    }
-
-    fn decode_greedy(&mut self, id: usize) -> Result<usize> {
-        Sampler::argmax(&self.decode(id)?)
-    }
-
-    fn report_phase(&mut self, _: &str) -> Result<()> {
-        bail!("RingLoop does not support --profile")
-    }
-
-    fn verify(&mut self, _: &[usize]) -> Result<Vec<Vec<f32>>> {
-        bail!("RingLoop does not support --speculate")
-    }
-
-    fn commit(&mut self, _: usize) -> Result<()> {
-        bail!("RingLoop does not support --speculate")
-    }
-
-    fn draft(&mut self, _: usize, _: usize) -> Result<Option<Vec<usize>>> {
-        bail!("RingLoop does not support --speculate")
-    }
-
-    fn cached_decode_steps(&self) -> usize {
-        0
-    }
-
-    fn is_stop(&self, id: usize) -> bool {
-        matches!(id, 156892 | 156895)
-    }
-}
 
 /// Prompt-lookup drafts: the tokens that followed the latest earlier occurrence of the
 /// context's last 3 (else 2, else 1) tokens, at most `count` of them.
@@ -458,9 +400,6 @@ fn main() -> Result<()> {
             return Ok(());
         }
     };
-    if gguf_architecture(&input.model)? == "bailingmoe2_loop" {
-        return run_ringloop(&command, input);
-    }
     #[cfg(feature = "cuda")]
     ensure!(
         input.tail_skip.is_none() || matches!(input.device, Device::Cuda),
@@ -542,42 +481,6 @@ fn main() -> Result<()> {
         "--kv-format requires --device cuda"
     );
     run(&command, input, &mut model.state())
-}
-
-fn run_ringloop(command: &Command, input: &Input) -> Result<()> {
-    ensure!(
-        matches!(
-            command,
-            Command::Logits(_) | Command::Trace(_) | Command::Decode { .. }
-        ),
-        "RingLoop supports logits, trace and decode"
-    );
-    ensure!(
-        matches!(input.device, Device::Cpu),
-        "RingLoop requires --device cpu"
-    );
-    for (flag, used) in [
-        ("--routes", input.routes.is_some()),
-        ("--dump-routes", input.dump_routes.is_some()),
-        ("--experts", input.experts.is_some()),
-        ("--passes", input.passes.is_some()),
-        #[cfg(feature = "cuda")]
-        ("--expert-cache-mib", input.expert_cache_mib.is_some()),
-        #[cfg(feature = "cuda")]
-        ("--kv-format", input.kv_format.is_some()),
-        #[cfg(feature = "cuda")]
-        ("--attn-format", input.attn_format.is_some()),
-        #[cfg(feature = "cuda")]
-        ("--prefill-activations", input.prefill_activations.is_some()),
-        #[cfg(feature = "cuda")]
-        ("--tail-skip", input.tail_skip.is_some()),
-        #[cfg(feature = "cuda")]
-        ("--loopcd", input.loopcd.is_some()),
-    ] {
-        ensure!(!used, "RingLoop does not support {flag}");
-    }
-    let model = RingLoopModel::load(&input.model)?;
-    run(command, input, &mut model.state())
 }
 
 fn run(command: &Command, input: &Input, state: &mut impl Inference) -> Result<()> {
@@ -744,9 +647,6 @@ fn run(command: &Command, input: &Input, state: &mut impl Inference) -> Result<(
                         .context("empty logits")?
                         .0
                 };
-                if replay.is_empty() && state.is_stop(id) {
-                    break;
-                }
                 decoded_ids.push(id);
                 if bench {
                     greedy = Some(state.decode_greedy(id)?);
