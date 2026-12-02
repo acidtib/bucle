@@ -46,7 +46,9 @@ jobs:
       - name: Check kernel targets
         shell: bash
         run: |
-          fatbin=$(ls -t target/release/build/bucle-engine-*/out/inference.fatbin | head -1)
+          fatbin=$(find target -type f -name inference.fatbin -printf '%T@ %p\n' | sort -n | tail -1 | cut -d' ' -f2-)
+          test -n "$fatbin"
+          echo "$fatbin"
           elf=$(cuobjdump --list-elf "$fatbin")
           ptx=$(cuobjdump --list-ptx "$fatbin")
           echo "$elf"; echo "$ptx"
@@ -91,7 +93,9 @@ jobs:
       - name: Check kernel targets
         shell: bash
         run: |
-          fatbin=$(ls -t target/release/build/bucle-engine-*/out/inference.fatbin | head -1)
+          fatbin=$(find target -type f -name inference.fatbin -printf '%T@ %p\n' | sort -n | tail -1 | cut -d' ' -f2-)
+          test -n "$fatbin"
+          echo "$fatbin"
           elf=$(cuobjdump --list-elf "$fatbin")
           ptx=$(cuobjdump --list-ptx "$fatbin")
           echo "$elf"; echo "$ptx"
