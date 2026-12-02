@@ -24,8 +24,6 @@ impl Device {
         indices: Option<&[u32]>,
         (peers, host): (Vec<PeerSlot>, Option<KvPages>),
     ) -> Result<Slot> {
-        // A chunk appends all K/V before attention, so leave room for its
-        // future positions without evicting keys needed by its first token.
         let context = if layer.sliding {
             let ring = context.limit.min(sliding_rows);
             ContextCapacity {
@@ -47,13 +45,11 @@ impl Device {
         } else {
             format
         };
-        // Q8 scales cover 32 consecutive channels of one row.
         ensure!(
             format != KvFormat::Q8 || kv.is_multiple_of(KvFormat::Q8_BLOCK),
             "--kv-format q8_0 needs K/V widths that are multiples of {}, got {kv}",
             KvFormat::Q8_BLOCK
         );
-        // Attention reads only positions already written by append_kv.
         Ok(Slot {
             kv: KvPages::planned(self, format, kv, context, indices)?,
             peers,
@@ -163,8 +159,6 @@ impl Device {
                     .arg(&rows)
                     .arg(&batch)
                     .arg(&cap);
-                // SAFETY: matches the dp4a kernels' signature. There is one code
-                // per input value, one scale per 32 values, and `rows` outputs per token.
                 unsafe { args.launch(config) }.context("tiled dp4a projection")?;
                 return Ok(out);
             }
@@ -177,8 +171,6 @@ impl Device {
                 .arg(&rows)
                 .arg(&batch)
                 .arg(&cap);
-            // SAFETY: matches the tiled kernels' signature, with live buffers sized
-            // for `rows` outputs per token and width % 32 == 0.
             unsafe { args.launch(config) }.context("tiled projection")?;
             return Ok(out);
         }
@@ -198,8 +190,6 @@ impl Device {
             _ => None,
         };
         if let Some((single, batched)) = specialized {
-            // The batched Q8_0 kernel gives each warp two rows and reuses each input
-            // load across them, so its blocks cover 8 rows instead of 4.
             let (kernel, tile, row_blocks) = if batch == 1 {
                 (single, 1, blocks)
             } else if matrix.kind == KIND_Q8_REPACKED {
@@ -216,12 +206,9 @@ impl Device {
                 .arg(&rows)
                 .arg(&batch)
                 .arg(&cap);
-            // SAFETY: matches the shared signature of the specialized projection kernels,
-            // with live buffers sized for `rows` outputs per token.
             unsafe { args.launch(grid(row_blocks, batch.div_ceil(tile), 0)) }
                 .context("specialized projection")?;
         } else if matrix.kind <= 2 && rows <= WIDE_ROWS {
-            // Prefill blocks take WIDE_ROW_TILE rows (`matbatch_wide_tiles`, bit-identical).
             let (kernel, row_tile) = if batch == 1 {
                 (&self.matvec_wide, 1)
             } else {
@@ -237,10 +224,6 @@ impl Device {
                 .arg(&rows)
                 .arg(&batch)
                 .arg(&cap);
-            // SAFETY: matches the CUDA signature of matvec_wide and matbatch_wide_tiles, with
-            // live buffers sized for `rows` outputs per token.
-            // 512 threads: a block reads a whole 2,304- or 4,608-column row, and with 128
-            // threads too few loads were in flight (11.6 us for the controllers' 64 rows).
             let config = LaunchConfig {
                 grid_dim: (rows.div_ceil(row_tile), batch.div_ceil(tile), 1),
                 block_dim: (WIDE_THREADS, 1, 1),
@@ -305,10 +288,6 @@ impl Device {
         Ok(out)
     }
 
-    /// Grouped projection for all cached experts of one visit (`ExpertTask` in the
-    /// kernels): `tasks` holds two words per expert, `packed` input rows in total, at
-    /// most `widest` per expert. Each expert's rows match a `project` call on its slot.
-    /// `tiled` selects the tiled kernels, for tasks of at least `TILED_MIN_BATCH` rows.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn experts(
         &self,
@@ -455,18 +434,12 @@ impl Device {
                     .arg(out)
                     .arg(&width)
                     .arg(&rows);
-                // SAFETY: same task and output layout as the FP32 launch below. The
-                // quantized input keeps the packed row order with one scale per 32 codes.
                 unsafe { args.launch(config) }.context("grouped dp4a expert projection")?;
                 return Ok(());
             }
         }
         let mut args = self.stream.launch_builder(kernel);
         args.arg(tasks).arg(input).arg(out).arg(&width).arg(&rows);
-        // SAFETY: matches the grouped kernels' signature. Every task points at a live
-        // slot of this format holding `rows` rows of `width`, and its run of packed rows
-        // lies inside `out`. The input rows are packed the same way unless a one-token
-        // visit supplies one shared row to all experts.
         unsafe { args.launch(config) }.context("grouped expert projection")?;
         Ok(())
     }
@@ -480,10 +453,6 @@ impl Device {
         self.project(matrix, input, batch, matrix.rows, 0.0)
     }
 
-    /// Projects one input through several matrices. Repacked matrices of one format and width
-    /// share a launch: about half of a decode visit's projections are small (sinks 24
-    /// rows, dynamic convolution 32, relative 384), and a launch costs about 6 us however
-    /// little it reads. Outputs are bit-identical to `mat`.
     pub(super) fn mats(
         &self,
         matrices: &[&Matrix],
@@ -510,8 +479,6 @@ impl Device {
         let mut projections = Projections::default();
         let mut most_rows = 0;
         for (index, (matrix, output)) in matrices.iter().zip(&mut outputs).enumerate() {
-            // Event tracking is off (`Device::new`), so the guards record nothing and
-            // the stream order alone orders these buffers.
             projections.weights[index] = matrix.data.device_ptr(&self.stream).0;
             projections.out[index] = output.device_ptr_mut(&self.stream).0;
             projections.stored[index] = matrix.rows;
@@ -535,7 +502,6 @@ impl Device {
         } else if batch == 1 || q5 {
             (most_rows.div_ceil(THREADS / 32), THREADS)
         } else {
-            // `matbatch_multi_q8r` gives each warp two rows and reuses the input loads.
             (most_rows.div_ceil((THREADS / 32) * 2), THREADS)
         };
         let config = LaunchConfig {
@@ -559,8 +525,6 @@ impl Device {
         }
         let mut args = self.stream.launch_builder(kernel);
         args.arg(&projections).arg(input).arg(&width).arg(&batch);
-        // SAFETY: matches `Projections` and the multi-projection kernels; every pointer
-        // is a live matrix or an output sized for its rows times `batch`.
         unsafe { args.launch(config) }.context("multi-matrix projection")?;
         Ok(outputs)
     }
@@ -587,8 +551,6 @@ impl Device {
         let heads = input.len() as u32 / (width * batch);
         let has_weight = u32::from(weight.is_some());
         let clip = u32::from(limit > 0.0);
-        // One block per head; a single-head row is a full hidden row, so it gets the
-        // wide block. This changes that row's reduction order, within the gates.
         let config = if heads == 1 {
             LaunchConfig {
                 grid_dim: (1, batch, 1),
@@ -618,7 +580,6 @@ impl Device {
         Ok(out)
     }
 
-    /// Packs `blocks` oldest first, the layout `Sources` reads newest first.
     pub(super) fn pack(&self, blocks: &[Hidden], len: usize) -> Result<Vector> {
         let mut packed = self.buffer(len * blocks.len().max(1))?;
         for (index, block) in blocks.iter().enumerate() {
@@ -644,7 +605,6 @@ impl Device {
             sources.stack.len() >= sources.blocks * len,
             "mix block stack is too small"
         );
-        // Without a partial sum the kernels never read it; any live buffer will do.
         let partial = sources.partial.unwrap_or(sources.stack);
         let start = query.1 * width as usize;
         let query = query
@@ -768,7 +728,6 @@ impl Device {
         Ok(out)
     }
 
-    /// Appends `rows` of K and V at `position`, converting to the cache's stored type.
     pub(super) fn append_kv(
         &self,
         k: &Vector,
@@ -828,8 +787,6 @@ impl Device {
             );
             return Ok(());
         }
-        // THREADS is whole warps and Q8 widths are whole blocks, so each warp of
-        // append_kv_q8 quantizes one block.
         launch_kv!(
             self,
             [append_kv, append_kv_f16, append_kv_q8],
@@ -860,9 +817,6 @@ impl Device {
         Ok(out)
     }
 
-    /// Attention for `batch` queries at `position`. `inputs` are q, relative, sinks and
-    /// the relative bias table; `shape` is (head width, heads, KV heads, relative width,
-    /// extent, window).
     pub(super) fn attend(
         &self,
         inputs: [&Vector; 4],
@@ -899,11 +853,6 @@ impl Device {
             && rel_width == TILED_RELATIVE
             && group <= TILED_QUERIES
         {
-            // A prefill chunk: tile queries so each key and value row is read once per
-            // block instead of once per (token, head). Full-attention visits use twice
-            // the warps and rows per block: their tiles start at page boundaries, so
-            // every query sees the same tiles in the same order. A ring's tiles start
-            // at the block's lowest key, so sliding visits keep the 128-thread shape.
             let scale = if sliding { 1 } else { 2 };
             let tokens = scale * TILED_QUERIES / group;
             let mut grid = grid(kv_heads, batch.div_ceil(tokens), 0);
@@ -936,8 +885,6 @@ impl Device {
                 let blocks = grid.grid_dim.1;
                 let mut first_block = 0;
                 while first_block < blocks {
-                    // Use the last query's exclusive key end for every query in this
-                    // launch, even when the device owns only some of those pages.
                     let first_token = first_block * tokens;
                     let next_block = (first_block + 1..=blocks)
                         .take_while(|&block| {
@@ -968,15 +915,11 @@ impl Device {
                         .arg(&batch)
                         .arg(&tokens)
                         .arg(&first_block);
-                    // SAFETY: Arguments match the full-attention CUDA signature. The
-                    // blocks write disjoint query rows in the original partial buffer.
                     unsafe { args.launch(grid) }.context("attend_tiled_full")?;
                     first_block = next_block;
                 }
             }
         } else {
-            // Larger chunks already fill the GPU with query heads. Keep the fallback
-            // block as wide as the window for a ring or one full page otherwise.
             let split = if batch <= SPLIT_BATCH {
                 ATTEND_SPLIT
             } else if sliding {
@@ -995,8 +938,6 @@ impl Device {
                 0
             };
             let total_blocks = if let Some(&last) = kv.active_indices(end).last() {
-                // Every earlier local page has a full set of blocks, but the last
-                // local page is short only if it is also the last global page seen.
                 let last_rows = (end - last * kv.page_rows).min(kv.page_rows);
                 (pages - 1) * (kv.page_rows / split) + last_rows.div_ceil(split)
             } else {
@@ -1012,7 +953,6 @@ impl Device {
             let mut dims = grid(if gqa { kv_heads } else { heads }, batch, 0);
             dims.grid_dim.2 = total_blocks;
             if gqa {
-                // One block per KV head serves the whole GQA group.
                 launch_kv!(
                     self,
                     [
@@ -1119,7 +1059,6 @@ impl Device {
         (experts, top, batch): (u32, u32, u32),
         scale: f32,
     ) -> Result<(CudaSlice<u32>, Vector)> {
-        // `route_top` in the kernel.
         ensure!(
             top <= 64,
             "at most 64 experts per token are supported on CUDA"

@@ -78,9 +78,6 @@ fn prefill_loan_chunk_uses_the_largest_fitting_chunk_with_enough_slots() {
     );
 }
 
-/// CPU-only throughput of the decode miss path: one token, `misses` experts on the
-/// CPU per visit, cycling through every expert of every layer so weights come from
-/// RAM rather than the last-level cache. Prints ms per visit and weight GB/s.
 #[test]
 #[ignore = "benchmark; requires BUCLE_TEST_MODEL"]
 fn cpu_decode_miss_throughput() -> Result<()> {
@@ -96,7 +93,6 @@ fn cpu_decode_miss_throughput() -> Result<()> {
             for layer in &model.layers {
                 let top = layer.experts_used;
                 let experts = layer.router.rows();
-                // Each format's bytes per expert, from the tensors themselves.
                 let expert_bytes =
                     (layer.gate_up.range().len() + layer.down.range().len()) / experts;
                 for visit in 0..experts / misses {
@@ -128,7 +124,6 @@ fn cpu_decode_miss_throughput() -> Result<()> {
 }
 
 pub(super) fn device() -> Result<Option<Device>> {
-    // SAFETY: This only probes for a loadable system CUDA driver.
     let count = if unsafe { cudarc::driver::sys::is_culib_present() } {
         match CudaContext::device_count() {
             Err(cudarc::driver::DriverError(
@@ -200,13 +195,8 @@ fn placed_page_logits(
     Ok(placed_page_run(model, locations, budgets, None)?.0)
 }
 
-/// Expert IDs per token, flattened as `force_routes` takes them: the first pass
-/// up to the rewind, then the replay after it.
 type PageRoutes = (Vec<usize>, Vec<usize>);
 
-/// Runs the page placement sequence. Without `pinned`, it records the routes it
-/// chose; with them, it forces those routes, so a rounding-level difference cannot
-/// flip a near-tie expert choice and the logits compare like the oracle gates.
 fn placed_page_run(
     model: &Model,
     locations: Vec<KvLocation>,
@@ -263,7 +253,6 @@ fn placed_page_run(
     state.rewind()?;
     match pinned {
         Some((first, replay)) => {
-            // Routes are per position; keep the first pass's up to the checkpoint.
             let per_token = first.len() / (checkpoint + 2 * page_rows + 3);
             let mut routes = first[..checkpoint * per_token].to_vec();
             routes.extend_from_slice(replay);
@@ -357,8 +346,6 @@ fn host_page_placement_matches_gpu_logits_and_repeats() -> Result<()> {
                 .map(|(i, _)| i)
         };
         assert_eq!(argmax(&baseline), argmax(&actual), "row {row}");
-        // Host partials use the CPU's exp and summation order, so they match the GPU
-        // to rounding. Same bound as the CPU oracle gates (tools/compare/README.md).
         let norm = baseline.iter().map(|v| f64::from(*v).powi(2)).sum::<f64>();
         let error = baseline
             .iter()
@@ -473,7 +460,6 @@ fn state_requires_per_device_loans_for_unallocated_pages() -> Result<()> {
         &bases,
         &loans
     )?);
-    // The same total on the wrong devices must not be accepted.
     let incorrect = [loans[1], loans[0], 0];
     assert!(validate_expert_memory(&plan, 2, token_bytes, &bases, &incorrect).is_err());
     assert!(!validate_expert_memory(
@@ -676,7 +662,6 @@ fn growing_kv_matches_full_kv_without_expert_cache() -> Result<()> {
                 assert_eq!(state.context.pages, pages.max(if replay { 3 } else { 2 }));
                 record(state.decode(47)?);
                 assert_eq!(state.context.pages, pages.max(if replay { 3 } else { 2 }));
-                // Verify requests the third page before writing any rows.
                 for row in state.verify(&[198; ATTEND_SPLIT as usize - 1])? {
                     record(row);
                 }
@@ -815,8 +800,6 @@ fn streamed_prefill_is_bit_deterministic_on_two_devices() -> Result<()> {
     assert_streamed_prefill_repeats(&model, 2)
 }
 
-/// The prefill kernels for small F32 matrices (`matbatch_wide_tiles`, `matbatch_columns`)
-/// must give decode's bits for every row.
 #[test]
 fn small_f32_projections_match_single_rows_bit_for_bit() -> Result<()> {
     let Some(device) = device()? else {
@@ -876,10 +859,6 @@ fn near(actual: &[f32], expected: &[f32]) {
     }
 }
 
-/// Half's epsilon (2^-10) bounds each stored K/V element's relative error. A
-/// 128-wide dot, its softmax and the value sum can accumulate a few dozen of them,
-/// so allow 32 epsilons (3.1%) against the F32 result. The kernels convert on load
-/// and never compute in half, so a larger difference is a bug, not storage rounding.
 fn near_half(actual: &[f32], expected: &[f32]) {
     let tolerance = 32.0 * f32::from(f16::EPSILON);
     assert_eq!(actual.len(), expected.len());
@@ -891,8 +870,6 @@ fn near_half(actual: &[f32], expected: &[f32]) {
     }
 }
 
-/// `values` through llama.cpp's quantize_row_q8_0 and back: per 32 values, scale =
-/// max |x| / 127 rounded to FP16, code = round(x / scale) with the FP32 scale.
 fn q8_round_trip(values: &[f32]) -> Vec<f32> {
     values
         .chunks(KvFormat::Q8_BLOCK)
@@ -1051,8 +1028,6 @@ fn q4_append_and_load_match_cpu_bits() -> Result<()> {
     let (width, heads, page_rows, rows) = (128, 2, 32, 35);
     let kv_width = width * heads;
     let mut kv = rotated_pages(&device, KvFormat::Q4, width, heads, rows, page_rows, 1)?;
-    // Grow into a short second page; include a zero head and both signs of
-    // tied absolute maxima in the first row of that page.
     kv.add_pages(&device, 2)?;
     let mut keys = samples(70, kv_width * rows);
     let mut values = samples(71, kv_width * rows);
@@ -1222,7 +1197,6 @@ fn check_kv_rotation(format: KvFormat, widths: &[usize]) -> Result<()> {
 fn q4_attention_matches_f32_within_quantization_error() -> Result<()> {
     let device = Device::new(0)?;
     let stream = &device.stream;
-    // Cross a page boundary in the generic, split and tiled paths.
     for (width, batch) in [(64, 5), (128, 5), (128, 13)] {
         let (heads, kv_heads, position, page_rows, rel_width, extent) = (6, 2, 30, 32, 16, 17);
         let rows = position + batch;
@@ -1245,8 +1219,6 @@ fn q4_attention_matches_f32_within_quantization_error() -> Result<()> {
         let actual = device.rotate_q4(&rotated, &q4, heads as u32, batch as u32)?;
         let expected = stream.clone_dtoh(&expected)?;
         let actual = stream.clone_dtoh(&actual)?;
-        // Unit-range inputs, 30+ causal keys: absolute RMS error <= 0.04
-        // and no single output channel can deviate by more than 0.12.
         let mut squared = 0.0;
         for (&a, &b) in actual.iter().zip(&expected) {
             let error = (a - b).abs();
@@ -1276,8 +1248,6 @@ fn sigmoid(value: f32) -> f32 {
 
 #[test]
 fn repacked_q8_matches_cpu_and_decode_matches_prefill() -> Result<()> {
-    // 37 rows is not a multiple of the four rows per block, and a batch of 9 leaves a
-    // partial tile of four tokens.
     let width = 384;
     let rows = 37;
     let batch = 9;
@@ -1325,7 +1295,6 @@ fn repacked_q8_matches_cpu_and_decode_matches_prefill() -> Result<()> {
             "decode and prefill rows must match bit for bit"
         );
     }
-    // Projecting fewer rows than are stored, as the LM head does for padded vocabulary.
     let first = device.stream.clone_htod(&input[..width])?;
     let partial = device.project(&matrix, &first, (1, false), rows as u32 - 5, 0.0)?;
     near(
@@ -1338,8 +1307,6 @@ fn repacked_q8_matches_cpu_and_decode_matches_prefill() -> Result<()> {
 #[test]
 #[ignore = "requires a CUDA device"]
 fn batched_q8_rows_match_single_token_bits() -> Result<()> {
-    // 1,000 rows leave 62 full 16-row blocks and 8 rows; 1,003 also leaves the last
-    // warp partly out of range.
     let width = 2304;
     let Some(device) = device()? else {
         return Ok(());
@@ -1442,8 +1409,6 @@ fn q5_matvec_and_matbatch_match_cpu_and_each_other() -> Result<()> {
         let decoded = device
             .stream
             .clone_dtoh(&device.mat(&matrix, &single, (1, false))?)?;
-        // The kernel scales each 32-value block dot, the reference each weight, so
-        // bound the rounding by the dot's absolute magnitude rather than its value.
         for (w, &actual) in weights.chunks_exact(width).zip(&decoded) {
             let magnitude: f32 = w.iter().zip(token).map(|(w, x)| (w * x).abs()).sum();
             let expected = dot(w, token);
@@ -1466,8 +1431,6 @@ fn prefill_quantizer_matches_cpu_bits() -> Result<()> {
     let Some(device) = device()? else {
         return Ok(());
     };
-    // Include incomplete launch blocks, a zero scale, exact half ties, and
-    // values small enough that their scales would underflow in FP16.
     let mut input = samples(67, 11 * 32);
     input[..32].fill(-0.0);
     input[32..37].copy_from_slice(&[127.0, -0.5, 0.5, -2.5, 2.5]);
@@ -1601,8 +1564,6 @@ fn tiled_dp4a_projections_match_fp64_quantized_dots() -> Result<()> {
             });
         let raw_len = raw.len();
         let (tensor, raw, matrix) = expert_fixture(&device, kind, (width, rows), raw)?;
-        // The independent CPU decoder includes the expert factor and the
-        // sub-block scales. Dequantized IQ weights differ only by FP32 rounding.
         let iq_weights = (is_small_iq(kind) || matches!(kind, Kind::Q5K))
             .then(|| tensor.values(&raw))
             .transpose()?;
@@ -1644,8 +1605,6 @@ fn tiled_dp4a_projections_match_fp64_quantized_dots() -> Result<()> {
                 );
             }
         }
-        // The second run reads codes and scales at a nonzero offset, and
-        // its blockIdx.y == 1 tile must skip the short task.
         let ptr = matrix.data.device_ptr(&device.stream).0;
         let tasks = device.stream.clone_htod(&[
             ptr,
@@ -1802,8 +1761,6 @@ fn expert_fixture(
     Ok((tensor, map, matrix))
 }
 
-// Two tasks with nonzero second output offset and an empty task like the decode
-// planner emits for misses. Each hit should match the single-matrix launch.
 fn check_grouped_expert(
     device: &Device,
     kind: Kind,
@@ -1887,8 +1844,6 @@ fn native_expert_kernels_match_cpu_and_decode_matches_prefill() -> Result<()> {
         .into_iter()
         .chain(SMALL_IQ)
     {
-        // The small IQ formats require full 256-value blocks. Keep the
-        // partial final warp step at the model's down width for the others.
         let width = if is_small_iq(kind) || matches!(kind, Kind::Q5K) {
             1280
         } else {
@@ -1912,7 +1867,6 @@ fn native_expert_kernels_match_cpu_and_decode_matches_prefill() -> Result<()> {
             device
                 .stream
                 .clone_dtoh(&device.mat(&matrix, &all, (batch as u32, false))?)?;
-        // Reordered FP32 sums: bound the error by each row's sum of absolute products.
         let weights = tensor.values(&bytes)?;
         for (token, (row, expected)) in input
             .chunks_exact(width)
@@ -1964,8 +1918,6 @@ fn native_expert_kernels_match_cpu_and_decode_matches_prefill() -> Result<()> {
 #[test]
 #[ignore = "requires a CUDA device"]
 fn tiled_projections_match_cpu() -> Result<()> {
-    // 70 rows and 70 tokens leave partial 64-row and 64-token tiles; 1,152 is the
-    // expert width, a multiple of the 32-column tile depth but not of 64.
     let width = 1152;
     let rows = 70;
     let batch = 70;
@@ -2028,7 +1980,6 @@ fn tiled_projections_match_cpu() -> Result<()> {
                 .stream
                 .clone_dtoh(&device.mat(&matrix, &all, (batch as u32, true))?)?;
         if matches!(kind, Kind::Q8) {
-            // The grouped launch runs the same tiled body.
             let grouped = device.mats(&[&matrix, &matrix], &all, (batch as u32, true))?;
             for output in &grouped {
                 let output = device.stream.clone_dtoh(output)?;
@@ -2065,9 +2016,6 @@ fn tiled_projections_match_cpu() -> Result<()> {
         if is_small_iq(kind) || matches!(kind, Kind::Iq4Nl | Kind::Q5K) {
             device.prefill_activations = PrefillActivations::Q8;
             let reference = if is_small_iq(kind) || matches!(kind, Kind::Q5K) {
-                // The compact IQ dp4a kernels round the input to Q8.
-                // Compare against one task in the same mode for bit identity;
-                // the FP64 quantized-dot test checks its arithmetic separately.
                 let (pointer, _) = matrix.data.device_ptr(&device.stream);
                 let tasks = device.stream.clone_htod(&[pointer, (batch as u64) << 32])?;
                 let mut out = device.buffer(tiled.len())?;
@@ -2082,7 +2030,6 @@ fn tiled_projections_match_cpu() -> Result<()> {
                 )?;
                 device.stream.clone_dtoh(&out)?
             } else {
-                // IQ4_NL still uses FP32 activations.
                 tiled
             };
             check_grouped_expert(
@@ -2157,8 +2104,6 @@ fn k_dense_bytes(
         .collect();
     for block in bytes.chunks_exact_mut(block_bytes) {
         for &offset in scale_offsets {
-            // Keep the random signs, but make the half scales finite and small.
-            // This exercises both normal and subnormal scales.
             let sample = i16::from_le_bytes([block[offset], block[offset + 1]]);
             let scale = f16::from_f32(f32::from(sample) * 2.0f32.powi(-28));
             block[offset..offset + 2].copy_from_slice(&scale.to_le_bytes());
@@ -2171,7 +2116,6 @@ fn check_k_dense(kind: Kind, block_bytes: usize, scale_offsets: &[usize]) -> Res
     let Some(mut device) = device()? else {
         return Ok(());
     };
-    // Two super-blocks per row, with partial row and token tiles.
     let (width, rows, batch) = (512, 69, 67);
     let bytes = k_dense_bytes(width, rows, block_bytes, scale_offsets);
     let tensor = Tensor::new(kind, &[width, rows], 0)?;
@@ -2191,7 +2135,6 @@ fn check_k_dense(kind: Kind, block_bytes: usize, scale_offsets: &[usize]) -> Res
     let projected = device.mat(&matrix, &gpu, (batch as u32, false))?;
     near(&device.stream.clone_dtoh(&projected)?, &expected);
 
-    // The output head can project only the vocabulary prefix, with a soft cap.
     let cap = 0.75;
     let prefix = rows - 5;
     let projected = device.project(&matrix, &gpu, (batch as u32, false), prefix as u32, cap)?;
@@ -2209,7 +2152,6 @@ fn check_k_dense(kind: Kind, block_bytes: usize, scale_offsets: &[usize]) -> Res
     let projected = device.mat(&stacked, &gpu, (batch as u32, true))?;
     near(&device.stream.clone_dtoh(&projected)?, &expected);
 
-    // Gather checks the decoded weights before multiplications or reductions.
     let embedding = device.matrix_raw(&bytes, tensor)?;
     let ids: Vec<_> = (0..rows).rev().collect();
     let gathered = device.gather(&embedding, &ids)?;
@@ -2521,14 +2463,9 @@ fn attention_has_gqa_sinks_bias_extent_and_causal_ring() -> Result<()> {
     let Some(device) = device()? else {
         return Ok(());
     };
-    // Narrow heads use the block-per-head fallback. The other short chunks
-    // use GQA splits.
     check_attention(&device, (12, 6, 2, 9, 13, 39, 37), 3, 42, KV_PAGE, false)?;
     check_attention(&device, (128, 6, 2, 9, 13, 43, 37), 7, 42, KV_PAGE, false)?;
     check_attention(&device, (128, 6, 2, 9, 13, 64, 64), 5, 3, KV_PAGE, false)?;
-    // The tiled prefill kernel: two blocks of eight tokens (the second partial) over
-    // a wrapped ring, one at the start of the sequence, and a GQA 3:1 window of
-    // several key tiles whose distances pass the bias extent.
     check_attention(&device, (128, 6, 2, 16, 13, 43, 31), 13, 42, KV_PAGE, false)?;
     check_attention(&device, (128, 6, 2, 16, 13, 64, 64), 11, 3, KV_PAGE, false)?;
     check_attention(
@@ -2550,7 +2487,6 @@ fn paged_attention_matches_fp64_across_page_boundary() -> Result<()> {
         let capacity = boundary + 16;
         let shape = (128, 3, 1, 16, 40, capacity, capacity);
         check_attention(&device, shape, 1, boundary + 2, page_rows, false)?;
-        // Verification and tiled prefill include queries with no keys on the last page.
         check_attention(&device, shape, 7, boundary - 3, page_rows, false)?;
         check_attention(&device, shape, 13, boundary - 9, page_rows, false)?;
         check_attention(
@@ -2625,7 +2561,6 @@ fn check_attention(
         pos,
     ] = [width, heads, kv_heads, rel_width, extent, window, position].map(|x| x as u32);
     let mut outputs = Vec::new();
-    // Q8 blocks need whole multiples of 32 channels per row.
     let q8 = width_kv % KvFormat::Q8_BLOCK == 0;
     let formats = [KvFormat::F32, KvFormat::F16, KvFormat::Q8];
     let sliding = capacity != window;
@@ -2740,8 +2675,6 @@ fn check_attention(
     };
     assert_relative(&outputs[0], &reference(&keys, &values));
     near_half(&outputs[1], &outputs[0]);
-    // Q8 is exact against attention over the round-tripped rows: the kernels compute
-    // in FP32 on the same dequantized values.
     if q8 {
         assert_relative(
             &outputs[2],
@@ -2756,14 +2689,8 @@ fn split_attention_matches_attend_across_gqa_group() -> Result<()> {
     let Some(device) = device()? else {
         return Ok(());
     };
-    // GQA 3:1 over a wrapped ring with the window below the position, split 3 with a
-    // partial last split.
     check_split_attention(&device, (128, 6, 2, 16, 13, 40, 31), 1, 42, 3)?;
-    // A four-token chunk where split 3 leaves a partial last split and earlier
-    // tokens have splits past their context.
     check_split_attention(&device, (128, 12, 4, 16, 20, 64, 64), 4, 60, 3)?;
-    // Split 7 over a ring wrapped by one position, with many distances past the
-    // bias extent.
     check_split_attention(&device, (128, 24, 8, 16, 40, 140, 120), 4, 137, 7)?;
     Ok(())
 }
@@ -2929,8 +2856,6 @@ fn check_split_attention(
         plain.push(stream.clone_dtoh(&reference_out)?);
         split_out.push(stream.clone_dtoh(&candidate_out)?);
     }
-    // F32 and Q8 keep the exact split-against-plain check; F16 is allowed only the
-    // rounding in its stored rows.
     near(&split_out[0], &plain[0]);
     near_half(&plain[1], &plain[0]);
     near_half(&split_out[1], &plain[0]);
@@ -2946,7 +2871,6 @@ fn router_uses_forced_rank_order_and_unbiased_weights() -> Result<()> {
     let (experts, top, batch) = (19, 8, 3);
     let mut logits = samples(47, experts * batch);
     let mut bias = samples(48, experts);
-    // Force a tie at the top to check stable expert ID order.
     logits[0] = 0.0;
     logits[1] = 0.0;
     bias[0] = 2.0;

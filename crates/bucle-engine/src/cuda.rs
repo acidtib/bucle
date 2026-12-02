@@ -1180,7 +1180,6 @@ impl<'a> CudaState<'a> {
         Ok((memory.total, memory.available, host_memory::HEADROOM))
     }
 
-    /// Host pages have first claim on RAM not needed for the model and headroom.
     pub fn host_kv_device(model: &Model) -> Result<KvDevice> {
         let memory = host_memory::HostMemory::read()?;
         Ok(KvDevice {
@@ -1189,20 +1188,13 @@ impl<'a> CudaState<'a> {
                 model.gguf_file_bytes(),
                 0,
             ))?,
-            // Effective starting estimate for CPU attention, in bytes/sec.
             bandwidth: 10_000_000_000,
         })
     }
-    /// Bytes each token of context capacity adds to its page's device: K/V rows in the
-    /// full-attention slots, stored in `format`. Sliding-window rings stop growing at
-    /// the window and belong to the fixed cost.
     pub fn context_bytes_per_token(model: &Model, format: KvFormat) -> Result<usize> {
         model.context_bytes_per_token(format)
     }
 
-    /// GPU 0 bytes the sliding-window rings take beyond what a 256-token chunk
-    /// needs: rings hold `window + PREFILL_CHUNK_MAX - 1` rows so a 2,048-token
-    /// prefill chunk fits (#58). Memory planning adds this to the fixed engine cost.
     pub fn large_chunk_ring_bytes(model: &Model, format: KvFormat) -> Result<usize> {
         let format = if format.rotated() {
             KvFormat::F16
@@ -1226,14 +1218,10 @@ impl<'a> CudaState<'a> {
             .context("sliding ring size overflow")
     }
 
-    /// Builds a CUDA state with an F32 K/V cache.
     pub fn new(model: &'a Model, capacity: usize, benchmark: bool) -> Result<Self> {
         Self::with_expert_cache(model, capacity, benchmark, &[])
     }
 
-    /// `expert_cache_mib` holds one expert budget per CUDA device, indexed by ordinal.
-    /// A zero budget leaves that device in the CUDA pool without expert slots.
-    /// Preallocates all K/V pages on GPU 0 in F32.
     pub fn with_expert_cache(
         model: &'a Model,
         capacity: usize,
