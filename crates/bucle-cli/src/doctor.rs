@@ -192,7 +192,7 @@ mod cuda {
         );
         let probes = gpus::probe_all()?;
         ensure!(!probes.is_empty(), "no CUDA devices available");
-        gpus::report(&probes);
+        gpus::report(probes);
 
         let model_path = plan::resolve_model(&args.model, false)?;
         eprintln!(
@@ -217,10 +217,11 @@ mod cuda {
         let reference = ReferenceFile::from_cpu(&model).context("compute FP32 CPU reference")?;
         let executable = env::current_exe().context("locate bucle executable")?;
         let visibility = env::var("CUDA_VISIBLE_DEVICES").ok();
-        for gpu in &probes {
+        for gpu in probes {
             let selector = match &visibility {
                 Some(mask) => mask
                     .split(',')
+                    .map(str::trim)
                     .nth(gpu.ordinal)
                     .context("visible CUDA ordinal missing from CUDA_VISIBLE_DEVICES")?
                     .to_owned(),
@@ -376,7 +377,10 @@ mod cuda {
         )?;
         let state = plan.build(model, false, format, attention, PrefillActivations::F32)?;
         let has_cache = state.expert_pool().iter().any(|device| device.slots > 0);
-        ensure!(has_cache != cache_off, "unexpected expert cache allocation");
+        ensure!(
+            !(cache_off && has_cache),
+            "expert cache allocated with the cache off"
+        );
         Ok(state)
     }
 

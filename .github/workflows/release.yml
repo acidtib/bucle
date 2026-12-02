@@ -80,7 +80,7 @@ jobs:
         with:
           cuda: '12.9.1'
           method: network
-          sub-packages: '["nvcc", "cudart"]'
+          sub-packages: '["nvcc", "cudart", "cuobjdump"]'
       - uses: dtolnay/rust-toolchain@stable
       - name: Test
         run: cargo test --release
@@ -88,6 +88,15 @@ jobs:
         env:
           RUSTFLAGS: -C target-cpu=x86-64
         run: cargo build --release --features cuda
+      - name: Check kernel targets
+        shell: bash
+        run: |
+          fatbin=$(ls -t target/release/build/bucle-engine-*/out/inference.fatbin | head -1)
+          elf=$(cuobjdump --list-elf "$fatbin")
+          ptx=$(cuobjdump --list-ptx "$fatbin")
+          echo "$elf"; echo "$ptx"
+          for sm in sm_60 sm_61 sm_62; do grep -q "$sm" <<<"$elf"; done
+          grep -q compute_61 <<<"$ptx"
       - name: Package
         shell: pwsh
         run: |

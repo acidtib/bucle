@@ -1,5 +1,8 @@
 #[cfg(feature = "cuda")]
-use std::ffi::{CString, c_char, c_int, c_void};
+use std::{
+    ffi::{CString, c_char, c_int, c_void},
+    sync::OnceLock,
+};
 
 use anyhow::{Context, Result, ensure};
 #[cfg(feature = "cuda")]
@@ -132,7 +135,8 @@ pub(crate) struct GpuProbe {
 pub(crate) fn classify(name: &str, major: i32, minor: i32) -> Result<KernelPath> {
     ensure!(
         major >= 6,
-        "{name} has compute capability {major}.{minor}; Bucle needs Pascal (6.0) or newer"
+        "{name} has compute capability {major}.{minor}; Bucle needs Pascal (6.0) or newer. Hide this \
+         card from Bucle by listing only the other GPUs in CUDA_VISIBLE_DEVICES"
     );
     Ok(match (major, minor) {
         (6, 0..=2) => KernelPath::Native,
@@ -212,7 +216,19 @@ pub(crate) fn probe(device: &CudaContext) -> Result<GpuProbe> {
 }
 
 #[cfg(feature = "cuda")]
-pub(crate) fn probe_all() -> Result<Vec<GpuProbe>> {
+static PROBES: OnceLock<Vec<GpuProbe>> = OnceLock::new();
+
+#[cfg(feature = "cuda")]
+pub(crate) fn probe_all() -> Result<&'static [GpuProbe]> {
+    if let Some(probes) = PROBES.get() {
+        return Ok(probes);
+    }
+    let probes = probe_devices()?;
+    Ok(PROBES.get_or_init(|| probes))
+}
+
+#[cfg(feature = "cuda")]
+fn probe_devices() -> Result<Vec<GpuProbe>> {
     ensure!(
         unsafe { cudarc::driver::sys::is_culib_present() },
         "could not find the CUDA driver library"
@@ -225,9 +241,8 @@ pub(crate) fn probe_all() -> Result<Vec<GpuProbe>> {
             let device =
                 CudaContext::new(ordinal).with_context(|| format!("open CUDA device {ordinal}"))?;
             let mut probe = probe(&device)?;
-            if let Some(display) = nvml_display(nvml.as_ref(), &device) {
-                probe.display = display;
-            }
+            probe.display =
+                nvml_display(nvml.as_ref(), &device).unwrap_or(probe.display || ordinal == 0);
             Ok(probe)
         })
         .collect()
@@ -270,7 +285,7 @@ pub(crate) fn report(probes: &[GpuProbe]) {
 
 #[cfg(feature = "cuda")]
 pub fn report_startup() -> Result<()> {
-    report(&probe_all()?);
+    report(probe_all()?);
     Ok(())
 }
 

@@ -23,6 +23,7 @@ pub struct ExpertLayout {
     pub file_bytes: u64,
     pub expert_bytes: u64,
     pub expert_values: u64,
+    pub dense_gpu_bytes: u64,
     pub layers: Vec<LayerExperts>,
     pub visit_layers: Vec<usize>,
     pub sliding_row_bytes: u64,
@@ -82,6 +83,18 @@ impl ExpertLayout {
             });
         }
         ensure!(expert_bytes <= file_bytes, "expert tensors exceed the file");
+        let dense_gpu_bytes = gguf
+            .tensors
+            .iter()
+            .filter(|(name, _)| !name.ends_with("_exps.weight"))
+            .map(|(_, (dims, tensor))| {
+                if tensor.kind().dense_cuda_f32() {
+                    dims.iter().product::<usize>() as u64 * 4
+                } else {
+                    tensor.range().len() as u64
+                }
+            })
+            .sum();
         let sliding = match metadata.get("attention.sliding_window_pattern") {
             Some(Value::List(7, length, bytes)) if *length == count => {
                 let mut reader = Reader(bytes);
@@ -120,6 +133,7 @@ impl ExpertLayout {
             file_bytes,
             expert_bytes,
             expert_values,
+            dense_gpu_bytes,
             layers,
             visit_layers: schedule.visits().iter().map(|visit| visit.layer).collect(),
             sliding_row_bytes,
@@ -132,7 +146,7 @@ impl ExpertLayout {
     }
 
     pub fn dense_bytes(&self) -> u64 {
-        self.file_bytes - self.expert_bytes
+        self.dense_gpu_bytes
     }
 
     pub fn cuda(&self) -> bool {

@@ -107,6 +107,19 @@ fn e8m0_half(byte: u8) -> f32 {
 }
 
 impl Kind {
+    pub(crate) fn dense_cuda_f32(self) -> bool {
+        matches!(
+            self,
+            Self::Q3K
+                | Self::Iq2Xxs
+                | Self::Iq2Xs
+                | Self::Iq2S
+                | Self::Iq3Xxs
+                | Self::Iq3S
+                | Self::Iq4Xs
+        )
+    }
+
     pub(crate) fn cuda_expert(self) -> bool {
         matches!(
             self,

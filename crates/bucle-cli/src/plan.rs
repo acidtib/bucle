@@ -536,6 +536,7 @@ mod tests {
             file_bytes: expert_bytes + (2 << 30),
             expert_bytes,
             expert_values: expert_bytes,
+            dense_gpu_bytes: 2 << 30,
             layers,
             visit_layers,
             sliding_row_bytes: 0,

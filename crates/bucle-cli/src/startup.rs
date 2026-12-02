@@ -265,7 +265,7 @@ pub(crate) fn fixed_bytes(
         .context("GPU 0 fixed VRAM reserve overflow")
 }
 
-pub(crate) const ENGINE_WORK_MIB: usize = 1155;
+pub(crate) const ENGINE_WORK_MIB: usize = 1166;
 
 pub fn model_dense_bytes(path: &std::path::Path) -> Result<u64> {
     Ok(hub::read_file_header(path, ExpertLayout::read)
@@ -305,14 +305,7 @@ pub(crate) fn available_bytes(
     }
 }
 
-pub(crate) fn minimum_primary_bytes(
-    fixed: usize,
-    display: bool,
-    bytes_per_token: usize,
-) -> Result<usize> {
-    let page = INITIAL_KV_TOKENS
-        .checked_mul(bytes_per_token)
-        .context("first K/V page too large")?;
+pub(crate) fn minimum_primary_bytes(fixed: usize, display: bool, page: usize) -> Result<usize> {
     let desktop = if display {
         DESKTOP_RESERVE_MIB * MIB
     } else {
@@ -329,9 +322,9 @@ fn check_primary_vram(
     total_bytes: u64,
     fixed: usize,
     display: bool,
-    bytes_per_token: usize,
+    first_page_bytes: usize,
 ) -> Result<()> {
-    let minimum = minimum_primary_bytes(fixed, display, bytes_per_token)?;
+    let minimum = minimum_primary_bytes(fixed, display, first_page_bytes)?;
     let total = usize::try_from(total_bytes).context("GPU 0 VRAM size too large")?;
     ensure!(
         total >= minimum,
@@ -371,6 +364,7 @@ fn kv_devices(
     draft: bool,
     attention: AttentionFormat,
     format: KvFormat,
+    first_page_tokens: usize,
 ) -> Result<Vec<KvDevice>> {
     // SAFETY: This only probes for a loadable CUDA driver.
     ensure!(
@@ -390,7 +384,9 @@ fn kv_devices(
         primary.total_bytes,
         fixed,
         primary.display,
-        CudaState::context_bytes_per_token(model, format)?,
+        first_page_tokens
+            .checked_mul(CudaState::context_bytes_per_token(model, format)?)
+            .context("first K/V page too large")?,
     )?;
     let mut readings = probes
         .iter()
@@ -531,7 +527,17 @@ pub fn plan_memory(
 ) -> Result<MemoryPlan> {
     CudaState::check_expert_formats(model)?;
     let bytes_per_token = CudaState::context_bytes_per_token(model, format)?;
-    let devices = kv_devices(model, dense_bytes, draft, attention, format)?;
+    let first_page_tokens = context.map_or(INITIAL_KV_TOKENS, |tokens| {
+        tokens.clamp(1, INITIAL_KV_TOKENS)
+    });
+    let devices = kv_devices(
+        model,
+        dense_bytes,
+        draft,
+        attention,
+        format,
+        first_page_tokens,
+    )?;
     let plan = plan_pool_memory(
         &devices,
         Some(CudaState::host_kv_device(model)?),
@@ -593,8 +599,9 @@ mod tests {
 
     const TOKEN_BYTES: usize = 8 * 2 * 8 * 128 * size_of::<u16>();
     const MODEL_CONTEXT: usize = 262_144;
-    const Q8_DENSE_MIB: usize = 1745;
+    const Q8_DENSE_MIB: usize = 1734;
     const Q8_RING_MIB: usize = 280;
+    const FIRST_PAGE: usize = INITIAL_KV_TOKENS * TOKEN_BYTES;
 
     fn q8_fixed() -> usize {
         fixed_bytes((Q8_DENSE_MIB * MIB) as u64, false, 0, 0).expect("Q8 fixed size")
@@ -696,12 +703,9 @@ mod tests {
         let fixed = q8_fixed();
         let page = INITIAL_KV_TOKENS * TOKEN_BYTES;
         assert_eq!(page, 256 * MIB);
+        assert_eq!(minimum_primary_bytes(fixed, false, page)?, fixed + page);
         assert_eq!(
-            minimum_primary_bytes(fixed, false, TOKEN_BYTES)?,
-            fixed + page
-        );
-        assert_eq!(
-            minimum_primary_bytes(fixed, true, TOKEN_BYTES)?,
+            minimum_primary_bytes(fixed, true, page)?,
             fixed + page + DESKTOP_RESERVE_MIB * MIB
         );
         Ok(())
@@ -718,7 +722,7 @@ mod tests {
                 } else {
                     0
                 };
-                let minimum = minimum_primary_bytes(fixed, display, TOKEN_BYTES)?;
+                let minimum = minimum_primary_bytes(fixed, display, FIRST_PAGE)?;
                 let primary = available_bytes(0, total, total, fixed, display);
                 let peer = available_bytes(1, total, total, fixed, display);
                 let below_minimum = card_gib < 4 || (card_gib == 4 && display);
@@ -728,7 +732,7 @@ mod tests {
                         "{card_gib} GiB display {display} should be below the minimum"
                     );
                     let error =
-                        check_primary_vram("test card", total as u64, fixed, display, TOKEN_BYTES)
+                        check_primary_vram("test card", total as u64, fixed, display, FIRST_PAGE)
                             .expect_err("a card below the minimum must be refused");
                     let message = format!("{error:#}");
                     assert!(message.contains("GPU 0"));
@@ -737,7 +741,7 @@ mod tests {
                     assert!(message.contains("CUDA_VISIBLE_DEVICES"));
                 } else {
                     assert!(minimum <= total, "{card_gib} GiB should meet the minimum");
-                    check_primary_vram("test card", total as u64, fixed, display, TOKEN_BYTES)?;
+                    check_primary_vram("test card", total as u64, fixed, display, FIRST_PAGE)?;
                     assert_eq!(
                         primary,
                         total
@@ -754,6 +758,21 @@ mod tests {
                 }
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn a_short_context_lowers_the_primary_minimum() -> Result<()> {
+        let fixed = q8_fixed_with_ring();
+        let short = 24 * TOKEN_BYTES;
+        let total = 4096 * MIB;
+        assert!(check_primary_vram("test card", total as u64, fixed, true, FIRST_PAGE).is_err());
+        check_primary_vram("test card", total as u64, fixed, true, short)?;
+        assert_eq!(
+            minimum_primary_bytes(fixed, true, FIRST_PAGE)?
+                - minimum_primary_bytes(fixed, true, short)?,
+            FIRST_PAGE - short
+        );
         Ok(())
     }
 
