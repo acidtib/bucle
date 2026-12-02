@@ -19,8 +19,8 @@ directly; otherwise take over execution only when the user explicitly asks.
 
 Workers edit the project directly by default, with no rollback: run one worker at a
 time on a given set of files and don't edit those files while it runs. `--worktree`
-runs the worker in a throwaway worktree instead (see below); Bucle's AGENTS.md forbids
-other checkouts, so never pass it there. Preserve unrelated user changes either way.
+runs the worker in a throwaway worktree instead (see below); in Bucle, workers run in the
+branch's own worktree instead, so never pass it there. Preserve unrelated user changes either way.
 
 ## Assign and launch
 
@@ -116,10 +116,13 @@ writes `summary.json`, but does not undo edits already made.
 - Give at most one worker `crates/bucle-engine/src/cuda.rs`,
   `crates/bucle-engine/src/cuda/expert_cache.rs` or `crates/bucle-engine/kernels/inference.cu` at a
   time, and none while the orchestrator is editing them.
-- Workers run in this checkout (no `--worktree`). Set `CARGO_TARGET_DIR` to a separate directory
-  on disk (for example `target/delegate`) in the launch environment and in each `--verify`
-  command, so a worker's build never replaces the benchmark binary. A cold build with the CUDA
-  feature takes minutes: pass a long `--timeout` and `--verify-timeout`.
+- Workers run in the branch's worktree: `--cwd .worktrees/<slug>`, the worktree AGENTS.md has
+  each branch live in, never the main checkout and never `--worktree`. Create the worktree before
+  launching. Parallel workers on separate issues each get their own branch worktree. The
+  worktree's own `target/` keeps worker builds away from the main checkout's benchmark binary, so
+  no `CARGO_TARGET_DIR` is needed, and `git worktree remove` deletes that build output when the
+  pull request merges. A cold build in a new worktree, with the CUDA feature, takes minutes: pass
+  a long `--timeout` and `--verify-timeout`.
 - AGENTS.md applies to workers: no code comments, no attribution trailers, no em or en dashes.
   Workers never commit.
 - Models: the default (`opencode-go/deepseek-v4.1-flash#max`) for most work;
@@ -162,7 +165,8 @@ directory, and the workers' Cargo target directory grows by gigabytes.
   anything you still need from a run folder (a patch that did not land) first.
 - When no more workers will run for a while (end of the ticket or session), also delete
   the workers' build output: add `--target <CARGO_TARGET_DIR>`. It refuses the main
-  checkout's `target/`.
+  checkout's `target/`. In Bucle, workers build in the branch worktree's `target/`, which
+  `git worktree remove` deletes once the pull request merges, so skip `--target` there.
 - `--dry-run` lists what would go; `--all` also removes folders without a summary, for
   runs that were killed. Confirm with `git worktree list` that only the main checkout
   and your own worktrees remain.
