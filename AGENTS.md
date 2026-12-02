@@ -27,12 +27,14 @@ The core design rule: **store weights by physical layer, store inference state b
 
 ## Read before working
 
-- `../bucle-docs/mission.md`: goals, including the device pool, and where the project stands.
-- `../bucle-docs/inkling-2-mini.md`: the architecture spec and the source of truth. Fix it in the
-  same change when it is wrong.
-- The latest `../bucle-docs/milestone-N-report.md`: what was measured and why.
-- `../bucle-docs/papers/`: background papers. Attention Residuals (`2603.15031v1.pdf`) matters most.
+- `README.md`, `CONTRIBUTING.md` and `tools/compare/README.md`: what Bucle does, how to build it,
+  and how changes are checked.
 - Open issues on `acidtib/bucle` are the ticket system. One issue per item.
+- Background: Attention Residuals (arXiv 2603.15031) explains the block mixing every layer does.
+- The maintainer also keeps private notes (goals, the architecture spec, milestone reports) in a
+  sibling `../bucle-docs` checkout. Read them when that directory exists, fix the spec in the same
+  change when it is wrong, and record measurements in the latest milestone report. Otherwise the
+  issues and the code are the reference.
 
 ## Engine invariants
 
@@ -59,7 +61,7 @@ The core design rule: **store weights by physical layer, store inference state b
   `tools/compare/bench.sh`. Usage is in `tools/compare/README.md`.
 - When numerics should not change, compare dumps byte for byte (`cmp`) against the previous build.
 - When numerics differ from the reference on purpose (precision, fusion, reduction order), say why in
-  the commit message and the milestone report.
+  the commit message and the milestone report or pull request.
 - One benchmark per feature, not per step.
 
 ## Benchmarks
@@ -75,5 +77,5 @@ The core design rule: **store weights by physical layer, store inference state b
 - Never commit model weights, GGUF or safetensors files, or tensor dumps (`compare-output/`).
 - Commit and push gated work to main without asking.
 - Make quality trade-offs (a lower KV or dense precision, skipping experts) on your own judgment when
-  they serve the mission. Measure the quality cost against the reference, record it in the report,
-  and keep lossy options opt-in until the numbers justify a default.
+  they serve the mission. Measure the quality cost against the reference, record it in the milestone
+  report or pull request, and keep lossy options opt-in until the numbers justify a default.
