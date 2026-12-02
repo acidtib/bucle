@@ -351,9 +351,7 @@ impl RotatedKernels {
         let module = device
             .stream
             .context()
-            .load_module(Ptx::from_binary(
-                include_bytes!(concat!(env!("OUT_DIR"), "/inference.cubin")).to_vec(),
-            ))
+            .load_module(Ptx::from_binary(device::KERNELS.to_vec()))
             .context("could not load rotated K/V CUDA kernels")?;
         let function = |name| module.load_function(&format!("{name}_{suffix}"));
         Ok(Self {
@@ -380,9 +378,7 @@ fn load_full_prefill(device: &Device, format: KvFormat) -> Result<CudaFunction> 
     let module = device
         .stream
         .context()
-        .load_module(Ptx::from_binary(
-            include_bytes!(concat!(env!("OUT_DIR"), "/inference.cubin")).to_vec(),
-        ))
+        .load_module(Ptx::from_binary(device::KERNELS.to_vec()))
         .context("could not load full-attention prefill CUDA kernels")?;
     Ok(module.load_function(name)?)
 }

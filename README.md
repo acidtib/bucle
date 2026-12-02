@@ -6,9 +6,9 @@ GPUs and other older or lower-end cards. The first model it supports is Inkling 
 One 8 GB card is enough: experts that do not fit on the GPU run from system RAM, and a second
 GPU joins automatically. Pascal has no tensor cores and no fast FP16, so Bucle computes in FP32.
 
-So far it has only been run on GTX 1080s (sm_61). Other sm_61 cards (GeForce 10, Tesla P40,
-Quadro P) should work but are untested. The P100 (sm_60) does not start yet (#117), and newer
-cards need PTX in the build (#116). All numbers below are from two GTX 1080s and 64 GB of RAM.
+So far it has only been run on GTX 1080s (sm_61). Builds carry kernels for every Pascal GPU
+(sm_60, sm_61, sm_62) plus PTX that newer cards compile at startup; those cards are untested. All
+numbers below are from two GTX 1080s and 64 GB of RAM.
 
 ## Quick start
 
@@ -118,6 +118,9 @@ With Rust and CUDA 12.x `nvcc` (CUDA 13 cannot build for Pascal):
 ```sh
 RUSTFLAGS="-C target-cpu=native" cargo build --release --features cuda
 ```
+
+The build fails on any CUDA other than 12.x. To build fewer targets, for example only your own
+card, set `BUCLE_CUDA_TARGETS` (default `sm_60,sm_61,sm_62,compute_61`).
 
 ## Docs
 

@@ -11,6 +11,8 @@ use cudarc::{
 
 use super::PrefillActivations;
 
+pub(super) static KERNELS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/inference.fatbin"));
+
 pub(super) const THREADS: u32 = 128;
 
 pub(super) fn grid(x: u32, y: u32, shared_mem_bytes: u32) -> LaunchConfig {
@@ -58,9 +60,7 @@ macro_rules! kernels {
                 // the cache synchronizes every cross-stream use of its slots, and every
                 // pinned buffer access waits on an explicit event as described above.
                 unsafe { context.disable_event_tracking() };
-                let module = context.load_module(Ptx::from_binary(
-                    include_bytes!(concat!(env!("OUT_DIR"), "/inference.cubin")).to_vec()
-                )).context("could not load sm_61 cubin")?;
+                let module = context.load_module(Ptx::from_binary(KERNELS.to_vec())).context("could not load the CUDA kernels for this GPU")?;
                 Ok(Self {
                     stream: context.new_stream()?,
                     prefill_activations: PrefillActivations::default(),

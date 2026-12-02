@@ -1,4 +1,4 @@
-# Builds CUDA (sm_61) binaries. A pushed `v*` tag publishes the Linux builds as a
+# Builds CUDA binaries for Pascal (sm_60, sm_61, sm_62) with compute_61 PTX for newer GPUs. A pushed `v*` tag publishes the Linux builds as a
 # GitHub Release; a manual run only uploads workflow artifacts.
 name: release
 
@@ -14,7 +14,7 @@ jobs:
   build:
     runs-on: ubuntu-latest
     # Ubuntu 20.04 (glibc 2.31) so the binary runs on older distros too. CUDA 12.x
-    # still targets Pascal (sm_61); the kernels are embedded as a cubin and the
+    # still targets Pascal; the kernels are embedded as a fatbin and the
     # driver library is loaded at run time, so the binary links only libc.
     container: nvidia/cuda:12.4.1-devel-ubuntu20.04
     env:
@@ -43,6 +43,15 @@ jobs:
         env:
           RUSTFLAGS: -C target-cpu=x86-64
         run: cargo build --release --features cuda
+      - name: Check kernel targets
+        shell: bash
+        run: |
+          fatbin=$(ls -t target/release/build/bucle-engine-*/out/inference.fatbin | head -1)
+          elf=$(cuobjdump --list-elf "$fatbin")
+          ptx=$(cuobjdump --list-ptx "$fatbin")
+          echo "$elf"; echo "$ptx"
+          for sm in sm_60 sm_61 sm_62; do grep -q "$sm" <<<"$elf"; done
+          grep -q compute_61 <<<"$ptx"
       - name: Package
         shell: bash
         run: |

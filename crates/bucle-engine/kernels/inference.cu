@@ -5,6 +5,15 @@ using uint = unsigned int;
 constexpr uint warp = 32;
 constexpr uint threads = 128;
 
+__device__ __forceinline__ int dot4(int a, int b, int c) {
+#if __CUDA_ARCH__ >= 610
+    return __dp4a(a, b, c);
+#else
+    const char4 x = *reinterpret_cast<const char4 *>(&a), y = *reinterpret_cast<const char4 *>(&b);
+    return c + x.x * y.x + x.y * y.y + x.z * y.z + x.w * y.w;
+#endif
+}
+
 __device__ float warp_sum(float value) {
     for (uint offset = warp / 2; offset; offset /= 2)
         value += __shfl_down_sync(0xffffffff, value, offset);
@@ -1810,7 +1819,7 @@ __device__ void project_tiled_dp4a(const char *weights, const signed char *codes
             if constexpr (affine) {
                 // Reuse the sum of Q8 codes for every row in the tile.
                 constexpr int ones = 0x01010101;
-                int sum = __dp4a(x.y, ones, __dp4a(x.x, ones, 0));
+                int sum = dot4(x.y, ones, dot4(x.x, ones, 0));
                 sum += __shfl_xor_sync(0xffffffff, sum, 1);
                 sum += __shfl_xor_sync(0xffffffff, sum, 2);
                 if (pair == 0) tile_xsum[stage][line] = sum;
@@ -1839,7 +1848,7 @@ __device__ void project_tiled_dp4a(const char *weights, const signed char *codes
                     for (uint i = 0; i < 4; ++i)
                         #pragma unroll
                         for (uint j = 0; j < 4; ++j)
-                            dots[i][j] = __dp4a(wr[i], xr[j], dots[i][j]);
+                            dots[i][j] = dot4(wr[i], xr[j], dots[i][j]);
                 }
                 // Lossy by design: round activations to int8, then scale each exact
                 // integer dot once and add it to the FP32 sum in column order.
