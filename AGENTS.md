@@ -34,7 +34,10 @@ The core design rule: **store weights by physical layer, store inference state b
 
 - `README.md`, `CONTRIBUTING.md` and `tools/compare/README.md`: what Bucle does, how to build it,
   and how changes are checked.
-- Open issues on `acidtib/bucle` are the ticket system. One issue per item.
+- Open issues on `acidtib/bucle` are the ticket system. One issue per item. File each one with the
+  matching form in `.github/ISSUE_TEMPLATE/` (refactors and internal work use the feature request).
+  `gh issue create` cannot fill a form, so write the body as the form renders it: `### <field label>`
+  per field, in order, `_No response_` for an empty optional field, and the form's labels.
 - Background: Attention Residuals (arXiv 2603.15031) explains the block mixing every layer does.
 
 ## Engine invariants
