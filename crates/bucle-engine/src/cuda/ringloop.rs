@@ -4,6 +4,7 @@ use cudarc::driver::PushKernelArg;
 use super::{Device, Matrix, PrefillActivations, THREADS, Vector, grid, launch};
 use crate::{ringloop, tensor::Tensor};
 
+mod attention;
 #[cfg(test)]
 mod tests;
 
@@ -13,6 +14,7 @@ pub struct RingLoopCudaState {
     output_norm: Vector,
     head: Matrix,
     layers: Vec<Layer>,
+    attention: attention::Attention,
     epsilon: f32,
 }
 
@@ -55,8 +57,21 @@ struct Controller {
 
 impl RingLoopCudaState {
     pub fn new(model: &ringloop::RingLoopModel) -> Result<Self> {
+        Self::with_context(model, model.config().context)
+    }
+
+    pub fn with_context(model: &ringloop::RingLoopModel, capacity: usize) -> Result<Self> {
+        Self::with_page_rows(model, capacity, super::KV_PAGE)
+    }
+
+    fn with_page_rows(
+        model: &ringloop::RingLoopModel,
+        capacity: usize,
+        page_rows: usize,
+    ) -> Result<Self> {
         let mut device = Device::new(0)?;
         device.prefill_activations = PrefillActivations::F32;
+        let attention = attention::Attention::new(&device, model, capacity, page_rows)?;
         let weights = &model.weights;
         let map = &weights.map;
         let embedding = device
@@ -83,6 +98,7 @@ impl RingLoopCudaState {
             output_norm,
             head,
             layers,
+            attention,
             epsilon: model.config().epsilon,
         })
     }

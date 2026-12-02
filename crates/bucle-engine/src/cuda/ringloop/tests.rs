@@ -1,11 +1,19 @@
-use std::path::PathBuf;
+use std::{ops::Range, path::PathBuf};
 
 use super::*;
-use crate::ringloop::{Ffn, RingLoopModel, forward::rms_norm};
+use crate::{
+    cuda::KvBuffer,
+    ringloop::{
+        Ffn, RingLoopModel,
+        forward::{Slot as CpuSlot, rms_norm, rotate},
+    },
+};
 
 const NORM_REL_L2: f64 = 3e-6;
 const PROJECTION_REL_L2: f64 = 1e-5;
 const BATCH: usize = 5;
+const QKV_REL_L2: f64 = 2e-5;
+const ATTENTION_REL_L2: f64 = 3e-5;
 
 #[test]
 #[ignore = "requires CUDA and BUCLE_RINGLOOP_MODEL"]
@@ -19,12 +27,28 @@ fn ringloop_bf16_dense_primitives() -> Result<()> {
     compare_checkpoint("BUCLE_RINGLOOP_BF16_MODEL", 1_971_862_528)
 }
 
-fn compare_checkpoint(variable: &str, weight_bytes: usize) -> Result<()> {
+#[test]
+#[ignore = "requires CUDA and BUCLE_RINGLOOP_MODEL"]
+fn ringloop_q4_k_m_full_causal_attention() -> Result<()> {
+    compare_attention("BUCLE_RINGLOOP_MODEL")
+}
+
+#[test]
+#[ignore = "requires CUDA and BUCLE_RINGLOOP_BF16_MODEL"]
+fn ringloop_bf16_full_causal_attention() -> Result<()> {
+    compare_attention("BUCLE_RINGLOOP_BF16_MODEL")
+}
+
+fn load_checkpoint(variable: &str) -> Result<RingLoopModel> {
     let path = std::env::var_os(variable)
         .map(PathBuf::from)
         .with_context(|| format!("{variable} must point to the RingLoop GGUF"))?;
     ensure!(path.is_absolute(), "{variable} must be an absolute path");
-    let model = RingLoopModel::load(path)?;
+    RingLoopModel::load(path)
+}
+
+fn compare_checkpoint(variable: &str, weight_bytes: usize) -> Result<()> {
+    let model = load_checkpoint(variable)?;
     let gpu = RingLoopCudaState::new(&model)?;
     assert_eq!(gpu.weight_bytes(), weight_bytes);
     let config = model.config();
@@ -97,6 +121,224 @@ fn compare_checkpoint(variable: &str, weight_bytes: usize) -> Result<()> {
         |row| cpu.head.matvec(map, row),
         |rows| gpu.head(rows),
     )
+}
+
+fn compare_attention(variable: &str) -> Result<()> {
+    let model = load_checkpoint(variable)?;
+    let config = model.config();
+    let visits = model.schedule().visits();
+    let mut gpu = RingLoopCudaState::with_page_rows(&model, 45, 32)?;
+    assert_eq!(
+        (config.heads, config.kv_heads, config.head_width),
+        (16, 4, 128)
+    );
+    assert_eq!((config.rope_width, config.rope_base), (64, 600_000.0));
+    assert_eq!(gpu.attention.slots.len(), 30);
+    let mut seen = [false; 30];
+    for visit in visits {
+        assert!(!seen[visit.slot]);
+        seen[visit.slot] = true;
+        assert_eq!(gpu.attention.slots[visit.slot].layer, visit.layer);
+    }
+    assert!(seen.into_iter().all(|slot| slot));
+    let first = visits
+        .iter()
+        .find(|visit| visit.layer == config.loop_start && visit.pass == 0)
+        .context("missing first loop visit")?;
+    let second = visits
+        .iter()
+        .find(|visit| visit.layer == first.layer && visit.pass == 1)
+        .context("missing second visit of the same physical layer")?;
+    let primary = AttentionOracle::new(&model, first.layer, 45, 0)?;
+    let other = AttentionOracle::new(&model, second.layer, 4, 71)?;
+    other.check_chunk(&mut gpu, second.slot, 0..3, "other visit")?;
+
+    let all = primary.check_chunk(&mut gpu, first.slot, 0..45, "one-shot prefill")?;
+    assert_eq!(gpu.attention.slots[first.slot].pages.pages.len(), 2);
+    gpu.attention.slots[first.slot].written = 0;
+    for range in [0..1, 1..31, 31..35, 35..44, 44..45] {
+        let actual = primary.check_chunk(&mut gpu, first.slot, range.clone(), "chunked")?;
+        assert_rel_l2(
+            "causal chunk invariance",
+            range.start,
+            "one-shot vs chunked",
+            &actual,
+            &all[range.start * config.width..range.end * config.width],
+            ATTENTION_REL_L2,
+        );
+    }
+    other.check_chunk(&mut gpu, second.slot, 3..4, "other visit decode")?;
+    assert_eq!(gpu.attention.slots[first.slot].written, 45);
+    assert_eq!(gpu.attention.slots[second.slot].written, 4);
+    assert!(
+        gpu.attention(first.slot, 45, &primary.input[..config.width])
+            .is_err()
+    );
+    assert!(
+        gpu.attention(second.slot, 5, &primary.input[..config.width])
+            .is_err()
+    );
+    for (slot, cache) in gpu.attention.slots.iter().enumerate() {
+        if slot != first.slot && slot != second.slot {
+            assert_eq!(cache.written, 0);
+            assert!(cache.pages.pages.is_empty());
+        }
+    }
+    Ok(())
+}
+
+struct AttentionOracle {
+    input: Vec<f32>,
+    queries: Vec<f32>,
+    cache: CpuSlot,
+    output: Vec<f32>,
+    width: usize,
+    kv_width: usize,
+}
+
+impl AttentionOracle {
+    fn new(model: &RingLoopModel, layer: usize, rows: usize, seed: usize) -> Result<Self> {
+        let config = model.config();
+        let map = &model.weights.map;
+        let layer = &model.weights.layers[layer];
+        let input_norm = layer.attention_norm.row(map, 0)?;
+        let q_norm = layer.q_norm.row(map, 0)?;
+        let frequencies: Vec<_> = (0..config.rope_width / 2)
+            .map(|i| {
+                config
+                    .rope_base
+                    .powf(-2.0 * i as f32 / config.rope_width as f32)
+            })
+            .collect();
+        let mut oracle = Self {
+            input: Vec::new(),
+            queries: Vec::new(),
+            cache: CpuSlot::default(),
+            output: Vec::new(),
+            width: config.width,
+            kv_width: config.kv_heads * config.head_width,
+        };
+        for position in 0..rows {
+            let row = position + seed;
+            let mut input: Vec<_> = (0..config.width)
+                .map(|column| {
+                    let code = (column * (53 + 2 * row) + 31 * row) % 257;
+                    (code as f32 - 128.0) / 128.0
+                })
+                .collect();
+            rms_norm(&mut input, &input_norm, config.epsilon);
+            let phases: Vec<_> = frequencies
+                .iter()
+                .map(|frequency| (position as f32 * frequency).sin_cos())
+                .collect();
+            let mut qkv = layer.qkv.matvec(map, &input)?;
+            for head in qkv[..config.width].chunks_exact_mut(config.head_width) {
+                rms_norm(head, &q_norm, config.epsilon);
+                rotate(head, &phases);
+            }
+            oracle.queries.extend_from_slice(&qkv[..config.width]);
+            oracle
+                .output
+                .extend(layer.attention(model, &input, &mut oracle.cache, &phases)?);
+            oracle.input.extend(input);
+        }
+        Ok(oracle)
+    }
+
+    fn check_chunk(
+        &self,
+        gpu: &mut RingLoopCudaState,
+        slot: usize,
+        rows: Range<usize>,
+        mode: &str,
+    ) -> Result<Vec<f32>> {
+        let start = rows.start;
+        let hidden = rows.start * self.width..rows.end * self.width;
+        let kv = rows.start * self.kv_width..rows.end * self.kv_width;
+        let input = &self.input[hidden.clone()];
+        let (device_input, batch) = gpu.upload_hidden(input)?;
+        let layer = gpu.attention.slots[slot].layer;
+        let qkv = gpu.attention.project(
+            &gpu.device,
+            &gpu.layers[layer],
+            &device_input,
+            (start as u32, batch),
+        )?;
+        for (name, vector, expected) in [
+            (
+                "queries after RMSNorm and RoPE",
+                &qkv.queries,
+                &self.queries[hidden.clone()],
+            ),
+            (
+                "keys after RMSNorm and RoPE",
+                &qkv.keys,
+                &self.cache.keys[kv.clone()],
+            ),
+            ("raw values", &qkv.values, &self.cache.values[kv]),
+        ] {
+            let actual = gpu.device.stream.clone_dtoh(vector)?;
+            assert_eq!(actual.len(), expected.len(), "{name} {mode} shape");
+            let width = expected.len() / rows.len();
+            for (index, (actual, expected)) in actual
+                .chunks_exact(width)
+                .zip(expected.chunks_exact(width))
+                .enumerate()
+            {
+                assert_rel_l2(name, start + index, mode, actual, expected, QKV_REL_L2);
+            }
+        }
+        let output = gpu.attention(slot, start, input)?;
+        assert_eq!(output.len(), hidden.len());
+        for (index, (actual, expected)) in output
+            .chunks_exact(self.width)
+            .zip(self.output[hidden].chunks_exact(self.width))
+            .enumerate()
+        {
+            assert_rel_l2(
+                "attention output",
+                start + index,
+                mode,
+                actual,
+                expected,
+                ATTENTION_REL_L2,
+            );
+        }
+
+        let cache = &gpu.attention.slots[slot].pages;
+        let page_rows = cache.page_rows as usize;
+        for page in 0..rows.end.div_ceil(page_rows) {
+            let first = page * page_rows;
+            let len = (rows.end - first).min(page_rows) * self.kv_width;
+            let offset = first * self.kv_width;
+            let buffers = &cache.pages[page];
+            for (name, buffer, expected) in [
+                (
+                    "appended keys",
+                    &buffers.keys,
+                    &self.cache.keys[offset..offset + len],
+                ),
+                (
+                    "appended values",
+                    &buffers.values,
+                    &self.cache.values[offset..offset + len],
+                ),
+            ] {
+                let KvBuffer::F32(buffer) = buffer else {
+                    anyhow::bail!("expected FP32 cache");
+                };
+                let actual = gpu.device.stream.clone_dtoh(&buffer.slice(..len))?;
+                for (index, (actual, expected)) in actual
+                    .chunks_exact(self.kv_width)
+                    .zip(expected.chunks_exact(self.kv_width))
+                    .enumerate()
+                {
+                    assert_rel_l2(name, first + index, mode, actual, expected, QKV_REL_L2);
+                }
+            }
+        }
+        Ok(output)
+    }
 }
 
 fn compare(

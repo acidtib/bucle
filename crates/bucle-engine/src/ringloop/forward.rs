@@ -13,9 +13,9 @@ pub struct RingLoopState<'a> {
 }
 
 #[derive(Default)]
-struct Slot {
-    keys: Vec<f32>,
-    values: Vec<f32>,
+pub(crate) struct Slot {
+    pub(crate) keys: Vec<f32>,
+    pub(crate) values: Vec<f32>,
 }
 
 #[derive(Default)]
@@ -210,7 +210,7 @@ impl Layer {
         Ok(())
     }
 
-    fn attention(
+    pub(crate) fn attention(
         &self,
         model: &RingLoopModel,
         input: &[f32],
@@ -417,7 +417,7 @@ impl Controller {
     }
 }
 
-fn rotate(head: &mut [f32], phases: &[(f32, f32)]) {
+pub(crate) fn rotate(head: &mut [f32], phases: &[(f32, f32)]) {
     let (left, right) = head.split_at_mut(head.len().min(phases.len()));
     for ((left, right), &(sin, cos)) in left.iter_mut().zip(right).zip(phases) {
         let (x, y) = (*left, *right);
