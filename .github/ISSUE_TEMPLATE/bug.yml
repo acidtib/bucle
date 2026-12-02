@@ -1,0 +1,71 @@
+name: Bug report
+description: Bucle gave a wrong answer, crashed or failed to build.
+title: "Bug: "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Bucle needs CUDA 12.x to build. CUDA 13 cannot build for Pascal.
+        Paste text, not screenshots.
+
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: What went wrong, and what did you expect instead?
+    validations:
+      required: true
+
+  - type: textarea
+    id: command
+    attributes:
+      label: Command
+      description: The exact command you ran.
+      placeholder: bucle serve unsloth/Inkling-2-Mini-GGUF
+      render: shell
+    validations:
+      required: true
+
+  - type: input
+    id: gguf
+    attributes:
+      label: GGUF
+      description: The file or repo you used, and any flags that change the model.
+      placeholder: unsloth/Inkling-2-Mini-GGUF:UD-Q4_K_M
+    validations:
+      required: true
+
+  - type: textarea
+    id: doctor
+    attributes:
+      label: bucle doctor output
+      description: Run `bucle doctor` and paste the whole output. If your build does not have `doctor` yet, run `nvidia-smi` and paste that output instead.
+      render: shell
+    validations:
+      required: true
+
+  - type: input
+    id: os
+    attributes:
+      label: OS
+      placeholder: Ubuntu 24.04
+    validations:
+      required: true
+
+  - type: input
+    id: driver
+    attributes:
+      label: NVIDIA driver
+      description: The driver version from `nvidia-smi`.
+      placeholder: 550.54.14
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: Bucle version or commit
+      description: Paste the output of `bucle --version`, or the commit for a build from source.
+      placeholder: bucle 0.1.3, or 4ea878f
+    validations:
+      required: true

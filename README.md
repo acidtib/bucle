@@ -125,6 +125,7 @@ card, set `BUCLE_CUDA_TARGETS` (default `sm_60,sm_61,sm_62,compute_61`).
 ## Docs
 
 - `AGENTS.md`: rules for contributors and coding agents.
+- [CONTRIBUTING.md](CONTRIBUTING.md): how to build and what a pull request must pass.
 - `tools/compare/README.md`: correctness checks and benchmarks.
 - Open work: GitHub issues on `acidtib/bucle`.
 

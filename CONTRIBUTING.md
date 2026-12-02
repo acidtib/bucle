@@ -1,0 +1,52 @@
+# Contributing
+
+Open an issue before large changes. Small fixes can go straight to a pull request.
+
+## Build
+
+Bucle needs Rust and CUDA 12.x `nvcc`. CUDA 13 cannot build for Pascal.
+
+```sh
+RUSTFLAGS="-C target-cpu=native" cargo build --release --features cuda
+```
+
+The build fails on any CUDA other than 12.x. To build fewer targets, for example only your own
+card, set `BUCLE_CUDA_TARGETS` (default `sm_60,sm_61,sm_62,compute_61`).
+
+## Checks
+
+A pull request must pass:
+
+```sh
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo clippy --all-targets --features cuda -- -D warnings
+cargo test
+```
+
+The comment check must print nothing:
+
+```sh
+git diff --cached -- crates tools ':!*.md' | grep -E '^\+(\s*(#[^!a-z[]|#$|//|/\*|\*\s|\*/)|.*\s#\s|.*[;{})]\s*//)'
+```
+
+The full rules are in `AGENTS.md`.
+
+## No comments in code
+
+Do not add comments. This covers `crates/` and `tools/`, Rust, CUDA, C++, Python and shell. Do not
+edit, move or shorten an existing comment.
+
+## Forward-pass changes
+
+The output text looking fine is not enough. Looped models produce plausible text with broken
+caches. Check every forward-pass change against the FP32 CPU oracle or llama.cpp on the same GGUF,
+with the scripts in `tools/compare/`. See `tools/compare/README.md` for usage.
+
+`tools/compare/gates.sh` runs the pinned CUDA gates. When numerics should not change, compare dumps
+byte for byte with `cmp` against the previous build. When they change on purpose, say why in the
+pull request.
+
+## Commits
+
+Do not commit model weights, GGUF or safetensors files, or tensor dumps (`compare-output/`).
