@@ -569,15 +569,10 @@ fn cuda_devices(mut devices: Vec<Device>) -> Result<Vec<Device>> {
     for ordinal in 0..count {
         let device =
             CudaContext::new(ordinal).with_context(|| format!("open CUDA device {ordinal}"))?;
-        let name = device
-            .name()
-            .with_context(|| format!("read CUDA device {ordinal} name"))?;
-        let (_, total) = device
-            .mem_get_info()
-            .with_context(|| format!("read CUDA device {ordinal} memory"))?;
+        let probe = crate::gpus::probe(&device)?;
         devices.push(Device {
-            name: truncate_name(&name).to_owned(),
-            memory_bytes: total as u64,
+            name: truncate_name(&probe.name).to_owned(),
+            memory_bytes: probe.total_bytes,
         });
     }
     Ok(devices)

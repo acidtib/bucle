@@ -420,6 +420,10 @@ fn main() -> Result<()> {
         input.prefill_activations.is_none() || matches!(input.device, Device::Cuda),
         "--prefill-activations requires --device cuda"
     );
+    #[cfg(feature = "cuda")]
+    if matches!(input.device, Device::Cuda) {
+        bucle_cli::report_startup()?;
+    }
     let mut model = Model::load(&input.model)?;
     if let Some(passes) = input.passes {
         model.set_passes(passes)?;

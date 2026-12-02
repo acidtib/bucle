@@ -1,4 +1,6 @@
 mod draft_depth;
+#[cfg(any(feature = "cuda", test))]
+mod gpus;
 #[cfg(feature = "cuda")]
 mod http;
 pub mod hub;
@@ -18,6 +20,8 @@ use anyhow::Result;
 use clap::Args;
 
 pub use draft_depth::DraftDepth;
+#[cfg(feature = "cuda")]
+pub use gpus::report_startup;
 #[cfg(feature = "cuda")]
 pub use startup::{KvFormatArg, plan_memory, print_expert_pool};
 #[cfg(feature = "cuda")]

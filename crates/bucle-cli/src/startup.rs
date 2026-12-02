@@ -135,6 +135,7 @@ pub(crate) fn with_session(
     prefix_args: &PrefixCacheArgs,
     run: impl FnOnce(&mut Session<'_>, &[usize]) -> Result<()>,
 ) -> Result<()> {
+    crate::gpus::report_startup()?;
     let model_path = crate::plan::resolve_model(&args.model, false)?;
     let draft = args
         .draft
@@ -261,7 +262,7 @@ pub(crate) fn available_bytes(ordinal: usize, free: usize, total: usize, fixed: 
     }
 }
 
-fn memory_bandwidth(device: &CudaContext) -> Option<u64> {
+pub(crate) fn memory_bandwidth(device: &CudaContext) -> Option<u64> {
     use CUdevice_attribute::{
         CU_DEVICE_ATTRIBUTE_GLOBAL_MEMORY_BUS_WIDTH, CU_DEVICE_ATTRIBUTE_MEMORY_CLOCK_RATE,
     };
@@ -306,9 +307,10 @@ fn kv_devices(
             let (free, total) = device
                 .mem_get_info()
                 .with_context(|| format!("read VRAM on CUDA device {ordinal}"))?;
+            let probe = crate::gpus::probe(&device)?;
             Ok(KvDevice {
                 available_bytes: available_bytes(ordinal, free, total, fixed),
-                bandwidth: memory_bandwidth(&device).unwrap_or(0),
+                bandwidth: probe.bandwidth.unwrap_or(0),
             })
         })
         .collect::<Result<Vec<_>>>()?;

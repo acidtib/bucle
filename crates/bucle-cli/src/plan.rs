@@ -136,7 +136,9 @@ impl Pool {
         let gpu_bytes =
             (0..devices)
                 .map(|ordinal| -> Result<u64> {
-                    let (free, total) = CudaContext::new(ordinal)?.mem_get_info()?;
+                    let device = CudaContext::new(ordinal)?;
+                    crate::gpus::probe(&device)?;
+                    let (free, total) = device.mem_get_info()?;
                     let first_page = if ordinal == 0 {
                         INITIAL_KV_TOKENS as u64 * layout.kv_bytes_per_token
                     } else {
