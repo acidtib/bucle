@@ -10,7 +10,7 @@ use cudarc::driver::CudaContext;
 
 use crate::{
     hub,
-    startup::{FIXED_MIB, MIB, available_bytes},
+    startup::{MIB, available_bytes, fixed_bytes},
 };
 
 const GIB: f64 = (1u64 << 30) as f64;
@@ -131,23 +131,31 @@ impl Pool {
                 headroom,
             });
         }
-        let fixed = FIXED_MIB * MIB + layout.sliding_row_bytes as usize * LARGE_CHUNK_GROWTH;
-        let devices = usize::try_from(CudaContext::device_count()?)?;
-        let gpu_bytes =
-            (0..devices)
-                .map(|ordinal| -> Result<u64> {
-                    let device = CudaContext::new(ordinal)?;
-                    crate::gpus::probe(&device)?;
-                    let (free, total) = device.mem_get_info()?;
-                    let first_page = if ordinal == 0 {
-                        INITIAL_KV_TOKENS as u64 * layout.kv_bytes_per_token
-                    } else {
-                        0
-                    };
-                    Ok((available_bytes(ordinal, free, total, fixed) as u64)
-                        .saturating_sub(first_page))
-                })
-                .collect::<Result<_>>()?;
+        let ring_bytes = usize::try_from(layout.sliding_row_bytes)
+            .context("sliding-window ring too large")?
+            .checked_mul(LARGE_CHUNK_GROWTH)
+            .context("sliding-window ring too large")?;
+        let fixed = fixed_bytes(layout.dense_bytes(), false, ring_bytes, 0)?;
+        let probes = crate::gpus::probe_all()?;
+        let gpu_bytes = probes
+            .iter()
+            .map(|probe| -> Result<u64> {
+                let device = CudaContext::new(probe.ordinal)
+                    .with_context(|| format!("open CUDA device {} for plan", probe.ordinal))?;
+                let (free, total) = device
+                    .mem_get_info()
+                    .with_context(|| format!("read VRAM on CUDA device {}", probe.ordinal))?;
+                let first_page = if probe.ordinal == 0 {
+                    INITIAL_KV_TOKENS as u64 * layout.kv_bytes_per_token
+                } else {
+                    0
+                };
+                Ok(
+                    (available_bytes(probe.ordinal, free, total, fixed, probe.display) as u64)
+                        .saturating_sub(first_page),
+                )
+            })
+            .collect::<Result<_>>()?;
         Ok(Self {
             gpu_bytes,
             host_available,

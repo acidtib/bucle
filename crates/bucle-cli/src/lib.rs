@@ -1,3 +1,5 @@
+#[cfg(any(feature = "cuda", test))]
+pub mod doctor;
 mod draft_depth;
 #[cfg(any(feature = "cuda", test))]
 mod gpus;
@@ -23,7 +25,7 @@ pub use draft_depth::DraftDepth;
 #[cfg(feature = "cuda")]
 pub use gpus::report_startup;
 #[cfg(feature = "cuda")]
-pub use startup::{KvFormatArg, plan_memory, print_expert_pool};
+pub use startup::{KvFormatArg, model_dense_bytes, plan_memory, print_expert_pool};
 #[cfg(feature = "cuda")]
 use startup::{ModelArgs, with_session};
 

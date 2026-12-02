@@ -4,9 +4,10 @@ use anyhow::{Context, Result, ensure};
 use bucle_engine::{
     Model,
     cuda::{
-        AttentionFormat, CudaState, INITIAL_KV_TOKENS, KvDevice, KvFormat, KvLocation, KvPlan,
-        PrefillActivations, plan_kv,
+        AttentionFormat, CudaState, DRAFTER_VRAM_MIB, INITIAL_KV_TOKENS, KvDevice, KvFormat,
+        KvLocation, KvPlan, PrefillActivations, plan_kv,
     },
+    layout::ExpertLayout,
 };
 use bucle_tokens::{ChatTemplate, Tokenizer};
 use clap::Args;
@@ -155,8 +156,11 @@ pub(crate) fn with_session(
     let tokenizer = Tokenizer::load(&model_path)?;
     let template = ChatTemplate::new(tokenizer.chat_template())?;
     let format = args.kv_format.into();
+    let layout = hub::read_file_header(&model_path, ExpertLayout::read)
+        .context("read the model layout for VRAM planning")?;
     let plan = plan_memory(
         &model,
+        layout.dense_bytes(),
         draft.is_some(),
         args.context,
         args.expert_cache_mib,
@@ -239,7 +243,35 @@ pub(crate) fn with_session(
 // This leaves about 370 MiB spare. Measured with F32 sliding-window rings.
 // The DSpark drafter adds its own (`DRAFTER_VRAM_MIB`), and rings sized for large
 // prefill chunks add `CudaState::large_chunk_ring_bytes`.
-pub(crate) const FIXED_MIB: usize = 2900;
+pub(crate) fn fixed_bytes(
+    dense_bytes: u64,
+    draft: bool,
+    large_chunk_ring_bytes: usize,
+    attention_bytes_saved: usize,
+) -> Result<usize> {
+    let dense = usize::try_from(dense_bytes).context("dense model too large for this platform")?;
+    let work = ENGINE_WORK_MIB
+        .checked_mul(MIB)
+        .context("engine VRAM reserve overflow")?;
+    let drafter = usize::from(draft)
+        .checked_mul(DRAFTER_VRAM_MIB)
+        .and_then(|mib| mib.checked_mul(MIB))
+        .context("drafter VRAM reserve overflow")?;
+    dense
+        .checked_add(work)
+        .and_then(|bytes| bytes.checked_add(drafter))
+        .and_then(|bytes| bytes.checked_add(large_chunk_ring_bytes))
+        .and_then(|bytes| bytes.checked_sub(attention_bytes_saved))
+        .context("GPU 0 fixed VRAM reserve overflow")
+}
+
+pub(crate) const ENGINE_WORK_MIB: usize = 1155;
+
+pub fn model_dense_bytes(path: &std::path::Path) -> Result<u64> {
+    Ok(hub::read_file_header(path, ExpertLayout::read)
+        .context("read the model layout for VRAM planning")?
+        .dense_bytes())
+}
 // Keep room for desktop use on GPU 0 even if the current usage is low.
 const DESKTOP_RESERVE_MIB: usize = 768;
 // Peer GPUs keep this much VRAM for their desktop, CUDA context and work buffers.
@@ -252,14 +284,64 @@ fn round_down_to_step(bytes: usize) -> usize {
     bytes / step * step
 }
 
-pub(crate) fn available_bytes(ordinal: usize, free: usize, total: usize, fixed: usize) -> usize {
+pub(crate) fn available_bytes(
+    ordinal: usize,
+    free: usize,
+    total: usize,
+    fixed: usize,
+    display: bool,
+) -> usize {
+    let desktop = if display {
+        DESKTOP_RESERVE_MIB * MIB
+    } else {
+        0
+    };
     if ordinal == 0 {
         total
-            .saturating_sub(fixed + DESKTOP_RESERVE_MIB * MIB)
+            .saturating_sub(fixed.saturating_add(desktop))
             .min(round_down_to_step(free.saturating_sub(fixed)))
     } else {
-        round_down_to_step(free.saturating_sub(PEER_RESERVE_MIB * MIB))
+        round_down_to_step(free.saturating_sub(PEER_RESERVE_MIB * MIB + desktop))
     }
+}
+
+pub(crate) fn minimum_primary_bytes(
+    fixed: usize,
+    display: bool,
+    bytes_per_token: usize,
+) -> Result<usize> {
+    let page = INITIAL_KV_TOKENS
+        .checked_mul(bytes_per_token)
+        .context("first K/V page too large")?;
+    let desktop = if display {
+        DESKTOP_RESERVE_MIB * MIB
+    } else {
+        0
+    };
+    fixed
+        .checked_add(desktop)
+        .and_then(|bytes| bytes.checked_add(page))
+        .context("GPU 0 minimum VRAM overflow")
+}
+
+fn check_primary_vram(
+    name: &str,
+    total_bytes: u64,
+    fixed: usize,
+    display: bool,
+    bytes_per_token: usize,
+) -> Result<()> {
+    let minimum = minimum_primary_bytes(fixed, display, bytes_per_token)?;
+    let total = usize::try_from(total_bytes).context("GPU 0 VRAM size too large")?;
+    ensure!(
+        total >= minimum,
+        "GPU 0 {name} has {} MiB of VRAM, but this model needs at least {} MiB on the first \
+         GPU; smaller cards can only help as expert or K/V peers, for example by listing a \
+         larger card first in CUDA_VISIBLE_DEVICES",
+        total / MIB,
+        minimum / MIB
+    );
+    Ok(())
 }
 
 pub(crate) fn memory_bandwidth(device: &CudaContext) -> Option<u64> {
@@ -285,6 +367,7 @@ pub(crate) fn memory_bandwidth(device: &CudaContext) -> Option<u64> {
 
 fn kv_devices(
     model: &Model,
+    dense_bytes: u64,
     draft: bool,
     attention: AttentionFormat,
     format: KvFormat,
@@ -294,22 +377,32 @@ fn kv_devices(
         unsafe { cudarc::driver::sys::is_culib_present() },
         "could not find the CUDA driver library"
     );
-    let devices = usize::try_from(CudaContext::device_count().context("enumerate CUDA devices")?)
-        .context("invalid CUDA device count")?;
-    ensure!(devices > 0, "no CUDA devices available");
-    let fixed = ((FIXED_MIB + usize::from(draft) * bucle_engine::cuda::DRAFTER_VRAM_MIB) * MIB)
-        .saturating_add(CudaState::large_chunk_ring_bytes(model, format)?)
-        .saturating_sub(attention.bytes_saved(model));
-    let mut readings = (0..devices)
-        .map(|ordinal| {
-            let device = CudaContext::new(ordinal)
-                .with_context(|| format!("open CUDA device {ordinal} for memory planning"))?;
+    let probes = crate::gpus::probe_all()?;
+    let primary = probes.first().context("no CUDA devices available")?;
+    let fixed = fixed_bytes(
+        dense_bytes,
+        draft,
+        CudaState::large_chunk_ring_bytes(model, format)?,
+        attention.bytes_saved(model),
+    )?;
+    check_primary_vram(
+        &primary.name,
+        primary.total_bytes,
+        fixed,
+        primary.display,
+        CudaState::context_bytes_per_token(model, format)?,
+    )?;
+    let mut readings = probes
+        .iter()
+        .map(|probe| {
+            let device = CudaContext::new(probe.ordinal).with_context(|| {
+                format!("open CUDA device {} for memory planning", probe.ordinal)
+            })?;
             let (free, total) = device
                 .mem_get_info()
-                .with_context(|| format!("read VRAM on CUDA device {ordinal}"))?;
-            let probe = crate::gpus::probe(&device)?;
+                .with_context(|| format!("read VRAM on CUDA device {}", probe.ordinal))?;
             Ok(KvDevice {
-                available_bytes: available_bytes(ordinal, free, total, fixed),
+                available_bytes: available_bytes(probe.ordinal, free, total, fixed, probe.display),
                 bandwidth: probe.bandwidth.unwrap_or(0),
             })
         })
@@ -429,6 +522,7 @@ fn page_counts(pages: &[KvLocation], devices: usize) -> Result<String> {
 /// rest of every device's planned pages to its expert cache until they are needed.
 pub fn plan_memory(
     model: &Model,
+    dense_bytes: u64,
     draft: bool,
     context: Option<usize>,
     expert_cache_mib: Option<usize>,
@@ -437,7 +531,7 @@ pub fn plan_memory(
 ) -> Result<MemoryPlan> {
     CudaState::check_expert_formats(model)?;
     let bytes_per_token = CudaState::context_bytes_per_token(model, format)?;
-    let devices = kv_devices(model, draft, attention, format)?;
+    let devices = kv_devices(model, dense_bytes, draft, attention, format)?;
     let plan = plan_pool_memory(
         &devices,
         Some(CudaState::host_kv_device(model)?),
@@ -499,6 +593,17 @@ mod tests {
 
     const TOKEN_BYTES: usize = 8 * 2 * 8 * 128 * size_of::<u16>();
     const MODEL_CONTEXT: usize = 262_144;
+    const Q8_DENSE_MIB: usize = 1745;
+    const Q8_RING_MIB: usize = 280;
+
+    fn q8_fixed() -> usize {
+        fixed_bytes((Q8_DENSE_MIB * MIB) as u64, false, 0, 0).expect("Q8 fixed size")
+    }
+
+    fn q8_fixed_with_ring() -> usize {
+        fixed_bytes((Q8_DENSE_MIB * MIB) as u64, false, Q8_RING_MIB * MIB, 0)
+            .expect("Q8 fixed size")
+    }
 
     fn devices<const N: usize>(available: [usize; N]) -> [KvDevice; N] {
         available.map(|available_bytes| KvDevice {
@@ -510,44 +615,161 @@ mod tests {
     #[test]
     fn primary_available_is_bounded_by_desktop_reserve_and_free_vram() {
         let total = 8192 * MIB;
-        let fixed = FIXED_MIB * MIB;
-        assert_eq!(available_bytes(0, total, total, fixed), 4524 * MIB);
-        assert_eq!(available_bytes(0, 6600 * MIB, total, fixed), 3648 * MIB);
-        assert_eq!(available_bytes(1, 6400 * MIB, total, fixed), 5376 * MIB);
+        let fixed = q8_fixed();
+        assert_eq!(available_bytes(0, total, total, fixed, true), 4524 * MIB);
+        assert_eq!(
+            available_bytes(0, 6600 * MIB, total, fixed, true),
+            3648 * MIB
+        );
+        assert_eq!(
+            available_bytes(1, 6400 * MIB, total, fixed, false),
+            5376 * MIB
+        );
     }
 
     #[test]
     fn free_vram_inside_one_step_gives_the_same_budget() {
         let total = 8192 * MIB;
-        let fixed = FIXED_MIB * MIB;
-        let primary = available_bytes(0, 6600 * MIB, total, fixed);
+        let fixed = q8_fixed();
+        let primary = available_bytes(0, 6600 * MIB, total, fixed, true);
         assert_eq!(primary, 3648 * MIB);
-        assert_eq!(primary, available_bytes(0, 6603 * MIB, total, fixed));
-        let peer = available_bytes(1, 6600 * MIB, total, fixed);
+        assert_eq!(primary, available_bytes(0, 6603 * MIB, total, fixed, true));
+        let peer = available_bytes(1, 6600 * MIB, total, fixed, false);
         assert_eq!(peer, 5568 * MIB);
-        assert_eq!(peer, available_bytes(1, 6603 * MIB, total, fixed));
+        assert_eq!(peer, available_bytes(1, 6603 * MIB, total, fixed, false));
     }
 
     #[test]
     fn free_term_binds_in_steps_and_never_exceeds_the_unrounded_value() {
         let total = 8192 * MIB;
-        let fixed = FIXED_MIB * MIB;
+        let fixed = q8_fixed();
         let step = BUDGET_STEP_MIB * MIB;
         for mib in (0..7424).step_by(3) {
             let free = mib * MIB;
-            let primary = available_bytes(0, free, total, fixed);
+            let primary = available_bytes(0, free, total, fixed, true);
             assert_eq!(primary % step, 0);
             assert!(primary <= free.saturating_sub(fixed));
-            let peer = available_bytes(1, free, total, fixed);
+            let peer = available_bytes(1, free, total, fixed, false);
             assert_eq!(peer % step, 0);
             assert!(peer <= free.saturating_sub(PEER_RESERVE_MIB * MIB));
         }
     }
 
     #[test]
+    fn fixed_bytes_covers_dense_weights_engine_work_ring_and_drafter() -> Result<()> {
+        let dense = (Q8_DENSE_MIB * MIB) as u64;
+        let ring = Q8_RING_MIB * MIB;
+        let fixed = fixed_bytes(dense, false, ring, 0)?;
+        assert_eq!(fixed, (Q8_DENSE_MIB + ENGINE_WORK_MIB) * MIB + ring);
+        assert_eq!(
+            fixed_bytes(dense, true, ring, 0)?,
+            fixed + DRAFTER_VRAM_MIB * MIB
+        );
+        assert_eq!(
+            fixed_bytes(dense, false, ring, 100 * MIB)?,
+            fixed - 100 * MIB
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn eight_gib_with_a_display_keeps_todays_budget() -> Result<()> {
+        let total = 8192 * MIB;
+        let fixed = q8_fixed();
+        assert_eq!(
+            available_bytes(0, total, total, fixed, true),
+            total - 2900 * MIB - DESKTOP_RESERVE_MIB * MIB
+        );
+        let ring = Q8_RING_MIB * MIB;
+        let real = q8_fixed_with_ring();
+        let budget = available_bytes(0, total, total, real, true);
+        let today = total - 2900 * MIB - ring - DESKTOP_RESERVE_MIB * MIB;
+        assert!(
+            (budget as f64 - today as f64).abs() / today as f64 <= 0.01,
+            "budget {budget} against {today}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn primary_minimum_adds_the_first_kv_page_and_desktop() -> Result<()> {
+        let fixed = q8_fixed();
+        let page = INITIAL_KV_TOKENS * TOKEN_BYTES;
+        assert_eq!(page, 256 * MIB);
+        assert_eq!(
+            minimum_primary_bytes(fixed, false, TOKEN_BYTES)?,
+            fixed + page
+        );
+        assert_eq!(
+            minimum_primary_bytes(fixed, true, TOKEN_BYTES)?,
+            fixed + page + DESKTOP_RESERVE_MIB * MIB
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn cards_from_two_to_twenty_four_gib_plan_as_primary_and_peer() -> Result<()> {
+        let fixed = q8_fixed_with_ring();
+        for card_gib in [2, 3, 4, 6, 8, 16, 24] {
+            let total = card_gib * 1024 * MIB;
+            for display in [false, true] {
+                let desktop = if display {
+                    DESKTOP_RESERVE_MIB * MIB
+                } else {
+                    0
+                };
+                let minimum = minimum_primary_bytes(fixed, display, TOKEN_BYTES)?;
+                let primary = available_bytes(0, total, total, fixed, display);
+                let peer = available_bytes(1, total, total, fixed, display);
+                let below_minimum = card_gib < 4 || (card_gib == 4 && display);
+                if below_minimum {
+                    assert!(
+                        minimum > total,
+                        "{card_gib} GiB display {display} should be below the minimum"
+                    );
+                    let error =
+                        check_primary_vram("test card", total as u64, fixed, display, TOKEN_BYTES)
+                            .expect_err("a card below the minimum must be refused");
+                    let message = format!("{error:#}");
+                    assert!(message.contains("GPU 0"));
+                    assert!(message.contains(&format!("{} MiB", total / MIB)));
+                    assert!(message.contains(&format!("{} MiB", minimum / MIB)));
+                    assert!(message.contains("CUDA_VISIBLE_DEVICES"));
+                } else {
+                    assert!(minimum <= total, "{card_gib} GiB should meet the minimum");
+                    check_primary_vram("test card", total as u64, fixed, display, TOKEN_BYTES)?;
+                    assert_eq!(
+                        primary,
+                        total
+                            .saturating_sub(fixed.saturating_add(desktop))
+                            .min(round_down_to_step(total.saturating_sub(fixed)))
+                    );
+                }
+                assert_eq!(
+                    peer,
+                    round_down_to_step(total.saturating_sub(PEER_RESERVE_MIB * MIB + desktop))
+                );
+                if card_gib == 2 {
+                    assert_eq!(peer, if display { 256 * MIB } else { 1024 * MIB });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn peer_below_its_reserve_contributes_zero_bytes() {
+        let fixed = q8_fixed();
+        for display in [false, true] {
+            let total = 512 * MIB;
+            assert_eq!(available_bytes(1, total, total, fixed, display), 0);
+        }
+    }
+
+    #[test]
     fn rotated_formats_plan_full_context_with_expert_budget_on_one_card() -> Result<()> {
         let total = 8192 * MIB;
-        let available = available_bytes(0, total, total, FIXED_MIB * MIB);
+        let available = available_bytes(0, total, total, q8_fixed(), true);
         for (format, expert_mib) in [(KvFormat::Q4, 2220), (KvFormat::Q6, 1324)] {
             let bytes_per_token = 8 * 2 * format.row_bytes(8 * 128);
             let plan = plan_pool_memory(

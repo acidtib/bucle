@@ -29,6 +29,12 @@ enum Command {
     #[cfg(feature = "cuda")]
     #[command(about = "Recommend a GGUF of a repository for this machine's GPUs and RAM")]
     Plan(bucle_cli::plan::PlanArgs),
+    #[cfg(feature = "cuda")]
+    #[command(about = "Report GPU setup and check CUDA inference against the CPU")]
+    Doctor(bucle_cli::doctor::DoctorArgs),
+    #[cfg(feature = "cuda")]
+    #[command(hide = true)]
+    DoctorWorker(bucle_cli::doctor::WorkerArgs),
     /// Dump one logit row per input token.
     Logits(Input),
     /// Prefill and append one logit row per decode step.
@@ -360,6 +366,10 @@ fn main() -> Result<()> {
         Command::Serve(args) => return bucle_cli::serve(args),
         #[cfg(feature = "cuda")]
         Command::Plan(args) => return bucle_cli::plan::plan(args),
+        #[cfg(feature = "cuda")]
+        Command::Doctor(args) => std::process::exit(bucle_cli::doctor::doctor(args)),
+        #[cfg(feature = "cuda")]
+        Command::DoctorWorker(args) => std::process::exit(bucle_cli::doctor::worker(args)),
         Command::Pull { model, draft } => {
             let role = if *draft {
                 bucle_cli::hub::Role::Drafter
@@ -456,6 +466,7 @@ fn main() -> Result<()> {
         let prefill_activations = input.prefill_activations.unwrap_or_default();
         let plan = bucle_cli::plan_memory(
             &model,
+            bucle_cli::model_dense_bytes(&input.model)?,
             draft,
             Some(capacity),
             input.expert_cache_mib,

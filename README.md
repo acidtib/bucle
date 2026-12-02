@@ -23,6 +23,13 @@ tar xzf bucle-v0.1.3-x86_64-linux.tar.gz
 `serve` downloads the model on first use into the Hugging Face cache (`~/.cache/huggingface/hub`)
 and then serves the OpenAI and Anthropic chat APIs on `127.0.0.1:8080`.
 
+### Check your GPU
+
+Run `bucle doctor MODEL 2>&1` with the same model you use for `serve`. It reports the CUDA
+driver, detected GPUs, kernel choices and server memory plan, then checks logits against the CPU
+and tests repeatable decode on each visible GPU and the full pool. Paste the report into an issue
+if a check fails; the command exits nonzero on failure.
+
 ## Which GGUF
 
 `bucle plan unsloth/Inkling-2-Mini-GGUF` reads each file's header and picks one for your GPUs and
