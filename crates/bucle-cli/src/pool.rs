@@ -1,5 +1,6 @@
 use std::net::{IpAddr, SocketAddr, TcpListener, UdpSocket};
 use std::sync::Arc;
+use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use std::{env, fs};
 
@@ -9,7 +10,7 @@ use bucle_pool::{
     VerifiedMembership, default_config_dir, discovery as mdns_discovery, link::LinkEndpoint, net,
     node as pool_node, validate_link_addr,
 };
-use clap::Subcommand;
+use clap::{Args, Subcommand};
 
 const DEFAULT_PORT: u16 = 7741;
 const STATUS_TIMEOUT: Duration = Duration::from_secs(2);
@@ -22,22 +23,6 @@ pub enum PoolCommand {
         name: Option<String>,
         #[arg(long, value_name = "HOST:PORT")]
         addr: Option<String>,
-    },
-    /// Listen for join and membership requests on the owner machine.
-    Serve {
-        #[arg(long, value_name = "ADDR")]
-        listen: Option<String>,
-    },
-    #[command(about = "Connect to pool members and report link profiles")]
-    Node {
-        #[arg(long, default_value = "0.0.0.0:7741", help = "QUIC listen address")]
-        listen: SocketAddr,
-        #[arg(long, value_name = "IP", help = "IP address to publish to the pool")]
-        advertise: Option<IpAddr>,
-        #[arg(long, help = "Report one result per peer, then exit")]
-        once: bool,
-        #[arg(long, help = "Disable mDNS discovery of pool members")]
-        no_mdns: bool,
     },
     /// Issue a join token from the owner machine.
     Token {
@@ -70,13 +55,6 @@ impl PoolCommand {
     pub fn run(&self) -> Result<()> {
         let dir = PoolDir::new(default_config_dir().context("locate Bucle config directory")?);
         match self {
-            Self::Serve { listen } => serve(dir, listen.as_deref()),
-            Self::Node {
-                listen,
-                advertise,
-                once,
-                no_mdns,
-            } => run_node(dir, *listen, *advertise, *once, !*no_mdns),
             Self::Status => status(&dir),
             command => {
                 let _lock = dir.lock_owner().context("lock pool state")?;
@@ -132,7 +110,7 @@ impl PoolCommand {
                 Ok(())
             }
             Self::Revoke { .. } => bail!("specify a node or --token ID"),
-            Self::Serve { .. } | Self::Node { .. } | Self::Status => {
+            Self::Status => {
                 bail!("this pool command does not change pool state")
             }
         }
@@ -177,26 +155,74 @@ fn create(dir: &PoolDir, name: Option<&str>, addr: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-fn serve(dir: PoolDir, listen: Option<&str>) -> Result<()> {
-    let owner = load_owner(&dir)?;
-    let (_, port) = owner
-        .addr()
-        .rsplit_once(':')
-        .context("owner address has no port")?;
-    let default_listen = format!("0.0.0.0:{port}");
-    let listen = listen.unwrap_or(&default_listen);
-    let listener = TcpListener::bind(listen).with_context(|| format!("listen on {listen}"))?;
-    println!("Listening for pool requests on {}", listener.local_addr()?);
-    net::serve(listener, dir, |event| println!("{event}")).context("serve pool requests")
+#[derive(Args, Clone, Debug)]
+pub struct PoolArgs {
+    #[arg(
+        long,
+        default_value = "0.0.0.0:7741",
+        help = "QUIC address for links to other pool members, used when this machine is in a pool"
+    )]
+    pool_listen: SocketAddr,
+    #[arg(long, value_name = "IP", help = "IP address to publish to the pool")]
+    pool_advertise: Option<IpAddr>,
+    #[arg(long, help = "Do not look for pool members with mDNS")]
+    no_mdns: bool,
 }
 
-fn run_node(
-    dir: PoolDir,
-    listen: SocketAddr,
-    advertise: Option<IpAddr>,
-    once: bool,
-    mdns: bool,
-) -> Result<()> {
+pub fn start_services(args: &PoolArgs) -> Result<()> {
+    let config = default_config_dir().context("locate Bucle config directory")?;
+    let dir = PoolDir::new(config.clone());
+    let owner = dir.load_owner().context("load pool owner state")?;
+    if owner.is_none()
+        && dir
+            .load_membership()
+            .context("load pool membership")?
+            .is_none()
+    {
+        return Ok(());
+    }
+    if let Some(owner) = owner {
+        let (_, port) = owner
+            .addr()
+            .rsplit_once(':')
+            .context("owner address has no port")?;
+        let listen = format!("0.0.0.0:{port}");
+        let listener = TcpListener::bind(&listen)
+            .with_context(|| format!("listen for pool requests on {listen}"))?;
+        eprintln!(
+            "Pool {}: owner, answering join and membership requests on {}",
+            owner.membership().membership().pool,
+            listener.local_addr()?
+        );
+        let requests = PoolDir::new(config.clone());
+        drop(
+            thread::Builder::new()
+                .name("pool-requests".into())
+                .spawn(move || {
+                    if let Err(error) =
+                        net::serve(listener, requests, |event| eprintln!("Pool: {event}"))
+                    {
+                        eprintln!("Pool requests stopped: {error:#}");
+                    }
+                })
+                .context("start the pool request thread")?,
+        );
+    }
+    let (listen, advertise, mdns) = (args.pool_listen, args.pool_advertise, !args.no_mdns);
+    drop(
+        thread::Builder::new()
+            .name("pool-links".into())
+            .spawn(move || {
+                if let Err(error) = run_node(dir, listen, advertise, mdns) {
+                    eprintln!("Pool links stopped: {error:#}");
+                }
+            })
+            .context("start the pool link thread")?,
+    );
+    Ok(())
+}
+
+fn run_node(dir: PoolDir, listen: SocketAddr, advertise: Option<IpAddr>, mdns: bool) -> Result<()> {
     let dir = Arc::new(dir);
     let (identity, held) = {
         let _lock = dir.lock_owner().context("lock pool state")?;
@@ -251,7 +277,7 @@ fn run_node(
                 (None, None)
             };
             let result = tokio::select! {
-                result = pool_node::run(endpoint, id, membership, hints, once, print_peer) => {
+                result = pool_node::run(endpoint, id, membership, hints, false, print_peer) => {
                     result.context("run pool node")
                 }
                 result = refresh_link_membership(dir, identity, addr, send) => result,
@@ -348,9 +374,9 @@ fn print_peer(peer: &pool_node::PeerStatus) {
                 })
                 .collect::<Vec<_>>()
                 .join(", ");
-            println!("{node} {addr} RTT {rtt_ms:.3} ms throughput {throughput}");
+            eprintln!("Pool link {node} {addr}: RTT {rtt_ms:.3} ms, {throughput}");
         }
-        Err(error) => println!("{node} {addr} error {}", error.escape_debug()),
+        Err(error) => eprintln!("Pool link {node} {addr}: {}", error.escape_debug()),
     }
 }
 

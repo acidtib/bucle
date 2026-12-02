@@ -45,10 +45,13 @@ pub struct ServeArgs {
     max_request_mib: u64,
     #[command(flatten)]
     prefix_cache: startup::PrefixCacheArgs,
+    #[command(flatten)]
+    pool: pool::PoolArgs,
 }
 
 #[cfg(feature = "cuda")]
 pub fn serve(args: &ServeArgs) -> Result<()> {
+    pool::start_services(&args.pool)?;
     with_session(&args.model, &args.prefix_cache, |session, _| {
         http::serve(session, args.port, args.max_request_mib * 1024 * 1024)
     })
