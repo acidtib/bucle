@@ -53,7 +53,7 @@ jobs:
           ptx=$(cuobjdump --list-ptx "$fatbin")
           echo "$elf"; echo "$ptx"
           for sm in sm_60 sm_61 sm_62; do grep -q "$sm" <<<"$elf"; done
-          grep -q compute_61 <<<"$ptx"
+          grep -q 'sm_61\.ptx' <<<"$ptx"
       - name: Package
         shell: bash
         run: |
@@ -100,7 +100,7 @@ jobs:
           ptx=$(cuobjdump --list-ptx "$fatbin")
           echo "$elf"; echo "$ptx"
           for sm in sm_60 sm_61 sm_62; do grep -q "$sm" <<<"$elf"; done
-          grep -q compute_61 <<<"$ptx"
+          grep -q 'sm_61\.ptx' <<<"$ptx"
       - name: Package
         shell: pwsh
         run: |
