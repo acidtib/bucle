@@ -181,6 +181,7 @@ kernels!(
     rope,
     draft_attend,
     swiglu,
+    ringloop_swiglu,
     append_kv,
     append_kv_f16,
     append_kv_q8,

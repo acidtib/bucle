@@ -303,7 +303,13 @@ impl Ffn {
 }
 
 impl Projection {
-    fn swiglu(&self, map: &[u8], input: &[f32], width: usize, expert: usize) -> Result<Vec<f32>> {
+    pub(crate) fn swiglu(
+        &self,
+        map: &[u8],
+        input: &[f32],
+        width: usize,
+        expert: usize,
+    ) -> Result<Vec<f32>> {
         let rows = expert * width..(expert + 1) * width;
         let mut gate = self.gate.project(map, input, rows.clone())?;
         let up = self.up.project(map, input, rows)?;
@@ -436,7 +442,7 @@ fn rms_scale(input: &[f32], epsilon: f32) -> f32 {
         .recip()
 }
 
-fn rms_norm(input: &mut [f32], weight: &[f32], epsilon: f32) {
+pub(crate) fn rms_norm(input: &mut [f32], weight: &[f32], epsilon: f32) {
     let scale = rms_scale(input, epsilon);
     for (value, weight) in input.iter_mut().zip(weight) {
         *value = (*value * scale) * weight;

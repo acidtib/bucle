@@ -9,7 +9,7 @@ use crate::{
     tensor::{Kind, Tensor},
 };
 
-mod forward;
+pub(crate) mod forward;
 pub use forward::RingLoopState;
 
 const ARCHITECTURE: &str = "bailingmoe2_loop";
@@ -17,7 +17,7 @@ const ARCHITECTURE: &str = "bailingmoe2_loop";
 pub struct RingLoopModel {
     config: RingLoopConfig,
     schedule: Schedule,
-    weights: Weights,
+    pub(crate) weights: Weights,
 }
 
 #[derive(Debug, PartialEq)]
@@ -226,7 +226,7 @@ impl RingLoopModel {
     }
 }
 
-struct Weights {
+pub(crate) struct Weights {
     pub map: Mmap,
     pub embedding: Tensor,
     pub output_norm: Tensor,
@@ -234,7 +234,7 @@ struct Weights {
     pub layers: Vec<Layer>,
 }
 
-struct Layer {
+pub(crate) struct Layer {
     pub attention_norm: Tensor,
     pub qkv: Tensor,
     pub q_norm: Tensor,
@@ -249,7 +249,7 @@ struct Layer {
     clippy::large_enum_variant,
     reason = "Most layers use MoE; keeping tensor descriptors inline avoids per-layer allocations"
 )]
-enum Ffn {
+pub(crate) enum Ffn {
     Dense(Projection),
     Moe {
         router: Tensor,
@@ -259,19 +259,19 @@ enum Ffn {
     },
 }
 
-struct Projection {
+pub(crate) struct Projection {
     pub gate: Tensor,
     pub up: Tensor,
     pub down: Tensor,
 }
 
-struct LoopWeights {
+pub(crate) struct LoopWeights {
     pub message_queries: Tensor,
     pub attention: Controller,
     pub ffn: Controller,
 }
 
-struct Controller {
+pub(crate) struct Controller {
     pub down: Tensor,
     pub forget: Tensor,
     pub gain: Tensor,

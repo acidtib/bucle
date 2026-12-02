@@ -3687,3 +3687,12 @@ extern "C" __global__ void swiglu(const float *gate, const float *up, float *out
     const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i < len) out[i] = gate[i] / (1.0f + expf(-gate[i])) * up[i];
 }
+
+extern "C" __global__ void ringloop_swiglu(float *gate, const float *up, uint width) {
+    const uint channel = blockIdx.x * blockDim.x + threadIdx.x;
+    if (channel >= width) return;
+    const size_t i = size_t(blockIdx.y) * width + channel;
+    const float value = gate[i];
+    const float sigmoid = 1.0f / (1.0f + expf(-value));
+    gate[i] = (value * sigmoid) * up[i];
+}
