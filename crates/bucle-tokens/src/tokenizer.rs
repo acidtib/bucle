@@ -5,10 +5,11 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
+use bucle_gguf::map;
 use fancy_regex::Regex;
 
 use crate::{
-    gguf::{Value, map, tokenizer_metadata},
+    gguf::{Value, tokenizer_metadata},
     template::{ChatPrompt, unescape_text},
 };
 

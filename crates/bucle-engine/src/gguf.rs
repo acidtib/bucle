@@ -1,111 +1,15 @@
-use std::{collections::HashMap, fs::File, path::Path};
+use std::collections::HashMap;
 
 use anyhow::{Context, Result, bail, ensure};
-use memmap2::{Mmap, MmapOptions};
+use bucle_gguf::Header;
+
+pub(crate) use bucle_gguf::{Reader, Value, map};
 
 use crate::tensor::{Kind, Tensor};
-
-#[derive(Debug)]
-pub(crate) enum Value<'a> {
-    U32(u32),
-    F32(f32),
-    Bool(bool),
-    Text(&'a str),
-    List(u32, usize, &'a [u8]),
-    Ignored,
-}
 
 pub(crate) struct Gguf<'a> {
     pub metadata: HashMap<&'a str, Value<'a>>,
     pub tensors: HashMap<&'a str, (Vec<usize>, Tensor)>,
-}
-
-pub(crate) fn map(path: &Path) -> Result<Mmap> {
-    let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
-    // As with other mmap-based loaders, the backing file must not be modified
-    // or truncated while a model is loaded.
-    Ok(unsafe { MmapOptions::new().map(&file)? })
-}
-
-pub(crate) struct Reader<'a>(pub &'a [u8]);
-
-impl<'a> Reader<'a> {
-    fn take(&mut self, size: usize) -> Result<&'a [u8]> {
-        let (bytes, rest) = self.0.split_at_checked(size).context("truncated GGUF")?;
-        self.0 = rest;
-        Ok(bytes)
-    }
-
-    pub fn u32(&mut self) -> Result<u32> {
-        Ok(u32::from_le_bytes(self.take(4)?.try_into()?))
-    }
-
-    fn size(&mut self) -> Result<usize> {
-        Ok(u64::from_le_bytes(self.take(8)?.try_into()?).try_into()?)
-    }
-
-    pub fn boolean(&mut self) -> Result<bool> {
-        match self.take(1)? {
-            [0] => Ok(false),
-            [1] => Ok(true),
-            _ => bail!("invalid GGUF boolean"),
-        }
-    }
-
-    pub fn text(&mut self) -> Result<&'a str> {
-        let size = self.size()?;
-        Ok(std::str::from_utf8(self.take(size)?)?)
-    }
-
-    fn value(&mut self, kind: u32) -> Result<Value<'a>> {
-        Ok(match kind {
-            4 => Value::U32(self.u32()?),
-            6 => Value::F32(f32::from_bits(self.u32()?)),
-            7 => Value::Bool(self.boolean()?),
-            8 => Value::Text(self.text()?),
-            9 => {
-                let element = self.u32()?;
-                let count = self.size()?;
-                let start = self.0;
-                match element {
-                    8 => {
-                        ensure!(count <= start.len() / 8, "truncated GGUF string array");
-                        for _ in 0..count {
-                            self.text()?;
-                        }
-                    }
-                    9 => bail!("nested GGUF arrays are unsupported"),
-                    _ => {
-                        let bytes = scalar_size(element)?
-                            .checked_mul(count)
-                            .context("GGUF array too large")?;
-                        self.take(bytes)?;
-                    }
-                }
-                Value::List(
-                    element,
-                    count,
-                    start
-                        .get(..start.len() - self.0.len())
-                        .context("GGUF array range")?,
-                )
-            }
-            _ => {
-                self.take(scalar_size(kind)?)?;
-                Value::Ignored
-            }
-        })
-    }
-}
-
-fn scalar_size(kind: u32) -> Result<usize> {
-    match kind {
-        0 | 1 | 7 => Ok(1),
-        2 | 3 => Ok(2),
-        4..=6 => Ok(4),
-        10..=12 => Ok(8),
-        _ => bail!("unsupported GGUF metadata type {kind}"),
-    }
 }
 
 impl<'a> Gguf<'a> {
@@ -119,23 +23,11 @@ impl<'a> Gguf<'a> {
     }
 
     pub fn parse_header(bytes: &'a [u8], file_len: usize, architecture: &str) -> Result<Self> {
-        let mut reader = Reader(bytes);
-        ensure!(
-            reader.take(4)? == b"GGUF" && reader.u32()? == 3,
-            "expected little-endian GGUF v3"
-        );
-        let tensor_count = reader.size()?;
-        let metadata_count = reader.size()?;
-        let mut metadata = HashMap::new();
-        for _ in 0..metadata_count {
-            let key = reader.text()?;
-            let kind = reader.u32()?;
-            let value = reader.value(kind).with_context(|| key.to_owned())?;
-            ensure!(
-                metadata.insert(key, value).is_none(),
-                "duplicate metadata key {key}"
-            );
-        }
+        let Header {
+            tensor_count,
+            metadata,
+            mut reader,
+        } = bucle_gguf::parse_header(bytes)?;
         match metadata.get("general.architecture") {
             Some(Value::Text(found)) if *found == architecture => {}
             Some(Value::Text("inkling2")) => {
