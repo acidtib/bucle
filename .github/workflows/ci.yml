@@ -1,0 +1,88 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    container: nvidia/cuda:12.4.1-devel-ubuntu20.04
+    env:
+      CARGO_TERM_COLOR: always
+      DEBIAN_FRONTEND: noninteractive
+    steps:
+      - name: System packages
+        run: apt-get update && apt-get install -y --no-install-recommends curl ca-certificates git build-essential
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Rust
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+          "$HOME/.cargo/bin/rustup" component add rustfmt clippy
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: x86_64-linux-ci-${{ hashFiles('Cargo.lock') }}
+      - name: Format
+        run: cargo fmt --check
+      - name: Comment grep
+        if: github.event_name != 'push' || github.event.before != '0000000000000000000000000000000000000000'
+        env:
+          BASE_REF: ${{ github.base_ref }}
+          BEFORE: ${{ github.event.before }}
+        shell: bash
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            changed=$(git diff "origin/$BASE_REF...HEAD" -- crates tools ':!*.md')
+          else
+            changed=$(git diff "$BEFORE" "$GITHUB_SHA" -- crates tools ':!*.md')
+          fi
+          matches=$(printf '%s\n' "$changed" | grep -E '^\+(\s*(#[^!a-z[]|#$|//|/\*|\*\s|\*/)|.*\s#\s|.*[;{})]\s*//)' || true)
+          if [ -n "$matches" ]; then
+            printf '%s\n' "$matches"
+            exit 1
+          fi
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Clippy with CUDA
+        run: cargo clippy --all-targets --features cuda -- -D warnings
+      - name: Test
+        run: cargo test
+
+  windows:
+    runs-on: windows-2022
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ilammy/msvc-dev-cmd@v1
+      - uses: Jimver/cuda-toolkit@v0.2.30
+        with:
+          cuda: '12.9.1'
+          method: network
+          sub-packages: '["nvcc", "cudart"]'
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: x86_64-windows-ci-${{ hashFiles('Cargo.lock') }}
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Clippy with CUDA
+        run: cargo clippy --all-targets --features cuda -- -D warnings
+      - name: Test
+        run: cargo test
