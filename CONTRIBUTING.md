@@ -49,6 +49,6 @@ pull request.
 
 ## Pull requests
 
-Branch from `main`, one pull request per change. Say in the description what changed, how you
-checked it, and `Closes #N` for the issue it fixes. Do not commit model weights, GGUF or safetensors
-files, or tensor dumps (`compare-output/`).
+Branch from `main`, one pull request per change, and fill in the pull request template: what
+changed, how you checked it, and `Closes #N` for the issue it fixes. Do not commit model weights,
+GGUF or safetensors files, or tensor dumps (`compare-output/`).
