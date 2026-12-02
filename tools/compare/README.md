@@ -43,6 +43,37 @@ Run these from the workspace root after
 When a change should not alter numerics, compare the new dumps with `cmp` against the previous
 build's instead of rerunning the oracle.
 
+## RingLoop CPU reference
+
+Use the local, pinned HF safetensors and the CPU PyTorch/Transformers environment. The reference
+keeps the stored BF16 weights and F32 adapters and widens each linear projection for FP32 compute.
+It uses eager attention and records each visit in execution order.
+
+```sh
+checkpoint=compare-output/hf/ringloop-src
+out=compare-output/hf/ringloop
+ref_python=compare-output/venv-ref/bin/python
+"$ref_python" tools/compare/ringloop_reference.py "$checkpoint" --prompt 'Say hello.' \
+  --out "$out/reference-full"
+"$ref_python" tools/compare/ringloop_reference.py "$checkpoint" --prompt 'Say hello.' \
+  --prefill 8 --out "$out/reference-cached"
+python3 tools/compare/compare_ringloop.py "$out/reference-full" \
+  --candidate "$out/reference-cached" --max-visit-rel-l2 1e-4 \
+  --max-logits-abs 1e-3 --max-logits-rel-l2 1e-4 --min-top1 1 --min-routes 1
+```
+
+`--tokens ID ...` uses exact IDs instead of rendering a chat prompt. Pass those same IDs from
+`manifest.json` to `bucle trace` and `bucle logits` with `--binary --device cpu --tokens`.
+Compare the files with `compare_ringloop.py REF --trace TRACE --logits LOGITS`. The little-endian
+F32 layout is `[token][visit][hidden]` for trace and `[token][vocab]` for logits. With `--routes`,
+the little-endian I32 layout is `[token][MoE visit][expert rank]`; use `--routes-layout all` if the
+file includes a row for every visit. The comparator reports both set and ordered route agreement;
+`--min-routes` gates the set agreement.
+
+Convert the checkpoint with `convert_hf_to_gguf.py CHECKPOINT --outtype bf16 --outfile FILE` and the
+`gguf-py` from the publisher's patched llama.cpp (`a9cbbc9507f222b763994cb8f61ae482772b89c4`).
+That conversion retains the F32 loop adapter tensors.
+
 ## Compare the CPU reference
 
 Build Bucle and the external llama.cpp checkout, then run the harness from the

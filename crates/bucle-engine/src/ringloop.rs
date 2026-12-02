@@ -9,13 +9,15 @@ use crate::{
     tensor::{Kind, Tensor},
 };
 
+mod forward;
+pub use forward::RingLoopState;
+
 const ARCHITECTURE: &str = "bailingmoe2_loop";
 
 pub struct RingLoopModel {
     config: RingLoopConfig,
     schedule: Schedule,
-    #[allow(dead_code, reason = "RingLoop forward pass is implemented separately")]
-    pub(crate) weights: Weights,
+    weights: Weights,
 }
 
 #[derive(Debug, PartialEq)]
@@ -224,8 +226,7 @@ impl RingLoopModel {
     }
 }
 
-#[allow(dead_code, reason = "RingLoop forward pass is implemented separately")]
-pub(crate) struct Weights {
+struct Weights {
     pub map: Mmap,
     pub embedding: Tensor,
     pub output_norm: Tensor,
@@ -233,8 +234,7 @@ pub(crate) struct Weights {
     pub layers: Vec<Layer>,
 }
 
-#[allow(dead_code, reason = "RingLoop forward pass is implemented separately")]
-pub(crate) struct Layer {
+struct Layer {
     pub attention_norm: Tensor,
     pub qkv: Tensor,
     pub q_norm: Tensor,
@@ -245,12 +245,11 @@ pub(crate) struct Layer {
     pub loop_weights: Option<LoopWeights>,
 }
 
-#[allow(dead_code, reason = "RingLoop forward pass is implemented separately")]
 #[allow(
     clippy::large_enum_variant,
     reason = "Most layers use MoE; keeping tensor descriptors inline avoids per-layer allocations"
 )]
-pub(crate) enum Ffn {
+enum Ffn {
     Dense(Projection),
     Moe {
         router: Tensor,
@@ -260,22 +259,19 @@ pub(crate) enum Ffn {
     },
 }
 
-#[allow(dead_code, reason = "RingLoop forward pass is implemented separately")]
-pub(crate) struct Projection {
+struct Projection {
     pub gate: Tensor,
     pub up: Tensor,
     pub down: Tensor,
 }
 
-#[allow(dead_code, reason = "RingLoop forward pass is implemented separately")]
-pub(crate) struct LoopWeights {
+struct LoopWeights {
     pub message_queries: Tensor,
     pub attention: Controller,
     pub ffn: Controller,
 }
 
-#[allow(dead_code, reason = "RingLoop forward pass is implemented separately")]
-pub(crate) struct Controller {
+struct Controller {
     pub down: Tensor,
     pub forget: Tensor,
     pub gain: Tensor,
@@ -298,6 +294,11 @@ impl LayerShapes {
             .width
             .checked_mul(2)
             .context("loop controller input width overflow")?;
+        config
+            .context
+            .checked_mul(config.kv_heads * config.head_width)
+            .filter(|&elements| elements <= isize::MAX as usize / size_of::<f32>())
+            .context("K/V slot exceeds addressable memory")?;
         Ok(Self {
             qkv_width,
             controller_input_width,

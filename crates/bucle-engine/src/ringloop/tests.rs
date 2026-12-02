@@ -3,7 +3,7 @@ use std::{env, path::PathBuf};
 use super::*;
 use crate::gguf_architecture;
 
-fn metadata() -> HashMap<&'static str, Value<'static>> {
+pub(super) fn metadata() -> HashMap<&'static str, Value<'static>> {
     use Value::{Bool, F32, U32};
 
     HashMap::from([
@@ -207,4 +207,80 @@ fn loads_published_ringloop_gguf() {
     println!(
         "Loaded bailingmoe2_loop: {tensors} tensor shapes validated, 30 visits, 20 + 10 slots"
     );
+}
+
+#[test]
+#[ignore = "requires BUCLE_RINGLOOP_MODEL"]
+fn runs_published_ringloop_gguf() {
+    let path = PathBuf::from(env::var_os("BUCLE_RINGLOOP_MODEL").expect("BUCLE_RINGLOOP_MODEL"));
+    let model = RingLoopModel::load(path).unwrap();
+    let mut state = model.state();
+    let prompt = "<role>HUMAN</role>Say hello.<role>ASSISTANT</role><think>\n";
+    let ids = [
+        157151, 39, 116171, 157152, 52114, 36302, 13, 157151, 8469, 7342, 5468, 157152, 27, 30583,
+        29, 198,
+    ];
+    let sample = &ids[..4];
+    let rows = state.prefill(sample).unwrap();
+    assert_eq!(rows.len(), sample.len());
+    assert!(rows.iter().all(|row| {
+        row.len() == model.config().vocab && row.iter().all(|logit| logit.is_finite())
+    }));
+
+    state.reset();
+    const LOGIT_TOLERANCE: f32 = 1e-5;
+    let max_diff = |expected: &[f32], actual: &[f32]| {
+        assert_eq!(expected.len(), actual.len());
+        assert!(actual.iter().all(|logit| logit.is_finite()));
+        expected
+            .iter()
+            .zip(actual)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max)
+    };
+    let decode_diff = rows
+        .iter()
+        .zip(sample)
+        .map(|(expected, &id)| max_diff(expected, &state.decode(id).unwrap()))
+        .fold(0.0f32, f32::max);
+    state.reset();
+    let (first, second) = sample.split_at(2);
+    let chunk_diff = max_diff(&rows[1], &state.prefill_last(first).unwrap())
+        .max(max_diff(&rows[3], &state.prefill_last(second).unwrap()));
+    println!(
+        "Absolute logit difference: decode {decode_diff:e}, chunked {chunk_diff:e} (tolerance {LOGIT_TOLERANCE:e})"
+    );
+    assert!(decode_diff <= LOGIT_TOLERANCE);
+    assert!(chunk_diff <= LOGIT_TOLERANCE);
+
+    let gguf = Gguf::parse_as(&model.weights.map, ARCHITECTURE).unwrap();
+    let Some(Value::List(8, count, bytes)) = gguf.metadata.get("tokenizer.ggml.tokens") else {
+        panic!("missing GGUF tokens");
+    };
+    let mut reader = gguf::Reader(bytes);
+    let pieces: Vec<_> = (0..*count).map(|_| reader.text().unwrap()).collect();
+    state.reset();
+    let mut logits = state.prefill_last(&ids).unwrap();
+    let mut greedy = Vec::new();
+    for _ in 0..3 {
+        assert!(logits.iter().all(|logit| logit.is_finite()));
+        let (id, _) = logits
+            .iter()
+            .enumerate()
+            .max_by(|(a, x), (b, y)| x.total_cmp(y).then(b.cmp(a)))
+            .unwrap();
+        let piece = pieces[id].replace('Ġ', " ").replace('Ċ', "\n");
+        greedy.push((id, piece));
+        logits = state.decode(id).unwrap();
+    }
+    println!("Chat prompt: {prompt:?}");
+    println!("Greedy pieces: {greedy:?}");
+    assert!(
+        greedy[0]
+            .1
+            .trim()
+            .chars()
+            .all(|ch| ch.is_ascii_alphabetic())
+    );
+    assert!(!greedy[0].1.trim().is_empty());
 }
