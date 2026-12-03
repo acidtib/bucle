@@ -8,7 +8,9 @@ fi
 rounds=$1 model=$2; shift 2
 bins=(${@:-target/release/bucle})
 ids=${BENCH_IDS:-compare-output/bench/opencode.ids}
-tokens=$(tr -d '\n ' < $ids) || exit 1
+tokens=$(tr -s '[:space:],' ',' < "$ids") || exit 1
+tokens=${tokens#,}
+tokens=${tokens%,}
 [[ -n $tokens ]] || { echo "empty token file: $ids" >&2; exit 1; }
 costs_dir=$(mktemp -d "${TMPDIR:-/tmp}/bucle-bench-device-costs.XXXXXX") || exit 1
 costs_file=$costs_dir/costs.json
