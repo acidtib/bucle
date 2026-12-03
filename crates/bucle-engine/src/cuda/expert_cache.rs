@@ -1156,30 +1156,79 @@ fn budget_slots(budget: usize, demand: usize, stride: usize, total: usize) -> us
     share / stride
 }
 
+fn balanced_budgets(
+    budgets: &[usize],
+    total_demand: usize,
+    loads: &[(u128, u128)],
+) -> Option<Vec<usize>> {
+    let capacity = budgets
+        .iter()
+        .try_fold(0usize, |total, &budget| total.checked_add(budget))?;
+    if budgets.len() < 2 || budgets.len() != loads.len() || capacity < total_demand {
+        return None;
+    }
+    let demand = total_demand as u128;
+    let shares = |level: u128| -> Vec<usize> {
+        budgets
+            .iter()
+            .zip(loads)
+            .map(|(&budget, &(fixed, experts))| {
+                let share = level.saturating_sub(fixed).saturating_mul(demand) / experts.max(1);
+                usize::try_from(share).map_or(budget, |share| share.min(budget))
+            })
+            .collect()
+    };
+    let covers = |level: u128| {
+        shares(level)
+            .iter()
+            .try_fold(0usize, |total, &share| total.checked_add(share))
+            .is_none_or(|total| total >= total_demand)
+    };
+    let mut high = loads
+        .iter()
+        .map(|&(fixed, experts)| fixed.saturating_add(experts))
+        .max()?;
+    let mut low = 0;
+    while low < high {
+        let middle = low + (high - low) / 2;
+        if covers(middle) {
+            high = middle;
+        } else {
+            low = middle + 1;
+        }
+    }
+    let mut shares = shares(high);
+    *shares.first_mut()? = *budgets.first()?;
+    Some(shares)
+}
+
 fn policy_slot_counts(
     budgets: &[usize],
     classes: &[(usize, usize)],
     total_demand: usize,
     loans: &[usize],
+    primary_last: bool,
 ) -> Result<PolicySlots> {
     ensure!(budgets.len() == loans.len(), "expert K/V loan device count");
     let mut remaining: Vec<_> = classes
         .iter()
         .map(|&(demand, stride)| demand / stride)
         .collect();
-    let mut counts = Vec::new();
-    for &budget in budgets {
-        counts.push(
-            classes
-                .iter()
-                .zip(&mut remaining)
-                .map(|(&(demand, stride), remaining)| {
-                    let count = budget_slots(budget, demand, stride, total_demand).min(*remaining);
-                    *remaining -= count;
-                    count
-                })
-                .collect::<Vec<_>>(),
-        );
+    let mut counts = vec![vec![0; classes.len()]; budgets.len()];
+    let order: Vec<usize> = if primary_last && !budgets.is_empty() {
+        (1..budgets.len()).chain([0]).collect()
+    } else {
+        (0..budgets.len()).collect()
+    };
+    for device in order {
+        let budget = *budgets.get(device).context("expert budget device")?;
+        let counts = counts.get_mut(device).context("expert slot device")?;
+        for ((count, &(demand, stride)), remaining) in
+            counts.iter_mut().zip(classes).zip(&mut remaining)
+        {
+            *count = budget_slots(budget, demand, stride, total_demand).min(*remaining);
+            *remaining -= *count;
+        }
     }
     let base_resident_bytes = counts
         .iter()
@@ -1243,6 +1292,7 @@ impl PrefillLease {
 
 struct PrefillPlan {
     lent: Vec<(usize, usize, usize, usize, usize)>,
+    spare_slots: usize,
     want: Vec<usize>,
     extra: Vec<usize>,
     freed: Vec<usize>,
@@ -1274,6 +1324,7 @@ fn prefill_loan_plan(
     staged: impl IntoIterator<Item = Option<usize>>,
     stride: usize,
     shares: &[usize],
+    spare: &[usize],
     bytes: usize,
 ) -> Result<PrefillPlan> {
     ensure!(stride != 0, "expert staging slot size is zero");
@@ -1297,7 +1348,15 @@ fn prefill_loan_plan(
         })
         .collect();
     let mut lent = Vec::new();
-    let mut freed = vec![0usize; want.len()];
+    let mut freed: Vec<_> = (0..want.len())
+        .map(|device| spare.get(device).copied().unwrap_or(0))
+        .collect();
+    let spare_slots = freed
+        .iter()
+        .zip(&want)
+        .map(|(&spare, &want)| spare.min(want))
+        .fold(0usize, usize::saturating_add)
+        / stride;
     for index in (0..policy.resident.len()).rev() {
         let Some((device, gate, down)) = slot(index) else {
             continue;
@@ -1330,6 +1389,7 @@ fn prefill_loan_plan(
         .collect();
     Ok(PrefillPlan {
         lent,
+        spare_slots,
         want,
         extra,
         freed,
@@ -1337,6 +1397,7 @@ fn prefill_loan_plan(
 }
 
 pub(super) struct ExpertCache {
+    spare: Vec<usize>,
     policy: Policy,
     slots: Vec<Option<Slot>>,
     kv_loan: Option<KvLoan>,
@@ -1556,10 +1617,53 @@ impl ExpertCache {
             .zip(&formats)
             .map(|(&demand, &(gate, down))| (demand, gate + down))
             .collect();
+        let schedule = model.schedule();
+        let token_visits = schedule.visits().len() as u128;
+        let routes_per_token = schedule.visits().iter().try_fold(0u128, |total, visit| {
+            model
+                .layers
+                .get(visit.layer)
+                .map(|layer| total + layer.experts_used as u128)
+                .context("expert balance visit layer")
+        })?;
+        let loads: Vec<_> = tunings
+            .iter()
+            .enumerate()
+            .map(|(index, tuning)| {
+                let visit_ns = tuning.dense_ns_per_token_visit as u128
+                    + tuning.attention_ns_per_token_visit as u128;
+                let fixed = if index == 0 {
+                    token_visits * visit_ns
+                } else {
+                    0
+                };
+                let experts = routes_per_token * u128::from(tuning.gpu_ns_per_route);
+                (fixed, experts)
+            })
+            .collect();
+        let balanced = match balanced_budgets(&policy_budgets, total_demand, &loads) {
+            Some(shares) => {
+                policy_budgets = shares;
+                true
+            }
+            None => false,
+        };
         let PolicySlots {
             counts,
             base_resident_bytes,
-        } = policy_slot_counts(&policy_budgets, &class_sizes, total_demand, loans)?;
+        } = policy_slot_counts(&policy_budgets, &class_sizes, total_demand, loans, balanced)?;
+        let spare: Vec<_> = policy_budgets
+            .iter()
+            .zip(&counts)
+            .map(|(&budget, counts)| {
+                let used: usize = counts
+                    .iter()
+                    .zip(&class_sizes)
+                    .map(|(&count, &(_, stride))| count * stride)
+                    .sum();
+                budget.saturating_sub(used)
+            })
+            .collect();
         for (index, counts) in counts.into_iter().enumerate() {
             let has_staging = Some(index) == staging_device && staging_count != 0;
             if !has_staging && counts.iter().all(|&count| count == 0) {
@@ -1822,6 +1926,7 @@ impl ExpertCache {
             tunings,
             route_ns,
             stats: CacheStats::new(budgets.len(), top),
+            spare,
         };
         // Preload the cache at start: a chat prefill that reuses the prompt's experts
         // misses 32% of its routes on an empty cache, and those misses run on the
@@ -1866,7 +1971,8 @@ impl ExpertCache {
             .flatten()
             .filter(|slot| slot.device == device)
             .map(|slot| slot.gate_up.data.len() + slot.down.data.len())
-            .sum()
+            .sum::<usize>()
+            .saturating_add(self.spare.get(device).copied().unwrap_or(0))
     }
 
     fn prefill_shares(&self, model: &Model, workload: PrefillWork<'_>) -> Result<Vec<usize>> {
@@ -1927,6 +2033,7 @@ impl ExpertCache {
             }),
             stride,
             &shares,
+            &self.spare,
             bytes,
         )
     }
@@ -1936,8 +2043,19 @@ impl ExpertCache {
         bytes: usize,
         model: &Model,
         workload: PrefillWork<'_>,
-    ) -> Result<usize> {
-        Ok(self.prefill_plan(bytes, model, workload)?.lent_slots())
+    ) -> Result<(usize, usize)> {
+        let plan = self.prefill_plan(bytes, model, workload)?;
+        let (gate, down) = self.staging_shape;
+        let spare = self
+            .spare
+            .iter()
+            .fold(0usize, |total, &spare| total.saturating_add(spare))
+            / gate.saturating_add(down).max(1);
+        let lent = plan.lent_slots();
+        Ok((
+            lent.saturating_add(plan.spare_slots),
+            lent.saturating_add(spare),
+        ))
     }
 
     pub(super) fn lend_for_prefill(
@@ -3802,6 +3920,7 @@ mod tests {
     fn cost_cache(tunings: Vec<Tuning>, route_ns: Vec<Vec<u64>>) -> ExpertCache {
         let uploaders = tunings.iter().map(|_| None).collect();
         ExpertCache {
+            spare: Vec::new(),
             policy: Policy::new(
                 std::iter::empty::<usize>(),
                 Vec::new(),
@@ -3943,6 +4062,7 @@ mod tests {
             std::iter::empty::<Option<usize>>(),
             8,
             &shares,
+            &[0, 0],
             16,
         )?;
         assert_eq!(plan.lent_slots(), 6);
@@ -3958,6 +4078,49 @@ mod tests {
         })?;
         assert_eq!(lent, plan.lent_slots());
         assert_eq!(policy.class_slots[0].len(), devices.len() - lent);
+        Ok(())
+    }
+
+    #[test]
+    fn prefill_plan_spends_unallocated_budget_before_lending_slots() -> Result<()> {
+        let devices = [0usize, 0, 0, 0, 1, 1, 1, 1];
+        let policy = Policy::new(
+            [4],
+            vec![Some(0)],
+            vec![(0..devices.len()).collect()],
+            devices.to_vec(),
+        );
+        let slot = |index: usize| devices.get(index).map(|&device| (device, 4, 4));
+        let plan = prefill_loan_plan(
+            &policy,
+            slot,
+            std::iter::empty::<Option<usize>>(),
+            8,
+            &[1, 1],
+            &[32, 0],
+            16,
+        )?;
+        assert!(plan.lent.iter().all(|&(_, _, device, _, _)| device == 1));
+        assert_eq!(plan.lent_slots(), 2);
+        assert_eq!(plan.spare_slots, 4);
+        assert_eq!(plan.extra, [2, 2]);
+        let plan = prefill_loan_plan(
+            &policy,
+            slot,
+            std::iter::empty::<Option<usize>>(),
+            8,
+            &[1, 1],
+            &[20, 0],
+            16,
+        )?;
+        assert_eq!(
+            plan.lent
+                .iter()
+                .filter(|&&(_, _, device, _, _)| device == 0)
+                .count(),
+            2
+        );
+        assert_eq!(plan.extra, [2, 2]);
         Ok(())
     }
 
@@ -4171,22 +4334,56 @@ mod tests {
     fn kv_loan_does_not_displace_peer_expert_slots() -> Result<()> {
         let classes = [(24, 4), (24, 8)];
         assert_eq!(
-            policy_slot_counts(&[20, 28], &classes, 48, &[0, 0])?.counts,
+            policy_slot_counts(&[20, 28], &classes, 48, &[0, 0], false)?.counts,
             [[2, 1], [3, 1]]
         );
         assert_eq!(
-            policy_slot_counts(&[20, 28], &classes, 48, &[32, 0])?.counts,
+            policy_slot_counts(&[20, 28], &classes, 48, &[32, 0], false)?.counts,
             [[3, 2], [3, 1]]
         );
         Ok(())
     }
 
     #[test]
+    fn balanced_budgets_offset_primary_dense_and_attention_time() {
+        assert_eq!(balanced_budgets(&[100], 50, &[(0, 10)]), None);
+        assert_eq!(balanced_budgets(&[40, 40], 100, &[(0, 10), (0, 10)]), None);
+        assert_eq!(
+            balanced_budgets(&[20, 20], 20, &[(0, 200), (0, 200)]),
+            Some(vec![20, 10])
+        );
+        assert_eq!(
+            balanced_budgets(&[100, 100], 100, &[(100, 200), (0, 200)]),
+            Some(vec![100, 75])
+        );
+        assert_eq!(
+            balanced_budgets(&[12, 12], 15, &[(425, 354), (0, 354)]),
+            Some(vec![12, 12])
+        );
+        assert_eq!(
+            balanced_budgets(&[100, 100, 100], 120, &[(500, 300), (0, 300), (0, 600)]),
+            Some(vec![100, 80, 40])
+        );
+    }
+
+    #[test]
+    fn primary_last_takes_the_slots_peers_leave() -> Result<()> {
+        let slots = policy_slot_counts(&[30, 10], &[(30, 4)], 30, &[0, 0], true)?;
+        assert_eq!(slots.counts, [[5], [2]]);
+        assert_eq!(slots.base_resident_bytes, 28);
+        let slots = policy_slot_counts(&[30, 10], &[(30, 4)], 30, &[0, 0], false)?;
+        assert_eq!(slots.counts, [[7], [0]]);
+        let slots = policy_slot_counts(&[8, 12], &[(24, 4), (24, 8)], 48, &[0, 0], true)?;
+        assert_eq!(slots.counts, [[1, 0], [1, 0]]);
+        Ok(())
+    }
+
+    #[test]
     fn zero_base_device_gets_only_loan_slots_after_peers_keep_their_base() -> Result<()> {
-        let slots = policy_slot_counts(&[0, 16, 0], &[(40, 4)], 40, &[24, 0, 24])?;
+        let slots = policy_slot_counts(&[0, 16, 0], &[(40, 4)], 40, &[24, 0, 24], false)?;
         assert_eq!(slots.counts, [[6], [4], [0]]);
         assert_eq!(slots.base_resident_bytes, 16);
-        let slots = policy_slot_counts(&[0, 16, 0], &[(40, 4)], 40, &[12, 0, 24])?;
+        let slots = policy_slot_counts(&[0, 16, 0], &[(40, 4)], 40, &[12, 0, 24], false)?;
         assert_eq!(slots.counts, [[3], [4], [3]]);
         Ok(())
     }
@@ -4776,6 +4973,7 @@ mod tests {
             }))
         };
         let mut cache = ExpertCache {
+            spare: Vec::new(),
             policy: Policy::new([4], vec![Some(0)], vec![vec![0, 1]], vec![0, 0]),
             slots: vec![slot((0, 0))?, slot((0, 1))?, slot((0, 3))?],
             kv_loan: None,
@@ -4907,6 +5105,7 @@ mod tests {
             })
         };
         let mut cache = ExpertCache {
+            spare: Vec::new(),
             policy: Policy::new([top], vec![Some(0)], vec![vec![0]], vec![0]),
             slots: vec![Some(Slot {
                 device: 0,

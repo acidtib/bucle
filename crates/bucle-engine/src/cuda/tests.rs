@@ -23,10 +23,11 @@ fn prefill_loan_chunk_matches_the_measured_cache_table() {
     for (cache_mib, slots, expected) in cases {
         let lendable = slots * slot_bytes;
         let chosen = prefill_loan_chunk(8451, per_token, lendable, |_, bytes| {
-            Ok(bytes
+            let slots = bytes
                 .saturating_add(staging)
                 .div_ceil(slot_bytes)
-                .min(slots))
+                .min(slots);
+            Ok((slots, slots))
         })
         .unwrap();
         assert_eq!(chosen, expected, "cache {cache_mib} MiB");
@@ -38,7 +39,8 @@ fn prefill_loan_chunk_needs_more_slots_for_a_larger_chunk() {
     let slots = [300usize; 3];
     let mut next = slots.iter();
     let chosen = prefill_loan_chunk(8451, 1 << 20, usize::MAX, |_, _| {
-        Ok(next.next().copied().unwrap_or(usize::MAX))
+        let slots = next.next().copied().unwrap_or(usize::MAX);
+        Ok((slots, slots))
     })
     .unwrap();
     assert_eq!(chosen, Some(512));
@@ -48,13 +50,31 @@ fn prefill_loan_chunk_needs_more_slots_for_a_larger_chunk() {
 fn prefill_loan_chunk_enforces_the_slot_ratio() {
     let lendable = 1 << 30;
     assert_eq!(
-        prefill_loan_chunk(8451, 1, lendable, |_, _| Ok(112)).unwrap(),
+        prefill_loan_chunk(8451, 1, lendable, |_, _| Ok((112, 112))).unwrap(),
         None
     );
     assert_eq!(
-        prefill_loan_chunk(8451, 1, lendable, |_, _| Ok(113)).unwrap(),
+        prefill_loan_chunk(8451, 1, lendable, |_, _| Ok((113, 113))).unwrap(),
         Some(512)
     );
+}
+
+#[test]
+fn prefill_loan_chunk_counts_unallocated_budget_toward_the_slot_ratio() {
+    let mut growth = [268usize, 331, 446].into_iter();
+    let chosen = prefill_loan_chunk(8451, 1, usize::MAX, |_, _| {
+        let slots = growth.next().unwrap_or(usize::MAX);
+        Ok((slots, slots))
+    })
+    .unwrap();
+    assert_eq!(chosen, Some(1024));
+    let mut growth = [268usize, 331, 446].into_iter();
+    let chosen = prefill_loan_chunk(8451, 1, usize::MAX, |_, _| {
+        let slots = growth.next().unwrap_or(usize::MAX);
+        Ok((slots, slots + 2000))
+    })
+    .unwrap();
+    assert_eq!(chosen, Some(2048));
 }
 
 #[test]
@@ -64,16 +84,17 @@ fn prefill_loan_chunk_uses_the_largest_fitting_chunk_with_enough_slots() {
     let staging = 1024 << 20;
     let lendable = 2048 << 20;
     let chosen = prefill_loan_chunk(8451, per_token, lendable, |_, bytes| {
-        Ok(bytes.saturating_add(staging).div_ceil(slot_bytes).min(402))
+        let slots = bytes.saturating_add(staging).div_ceil(slot_bytes).min(402);
+        Ok((slots, slots))
     })
     .unwrap();
     assert_eq!(chosen, Some(1024));
     assert_eq!(
-        prefill_loan_chunk(8451, per_token, slot_bytes, |_, _| Ok(402)).unwrap(),
+        prefill_loan_chunk(8451, per_token, slot_bytes, |_, _| Ok((402, 402))).unwrap(),
         None
     );
     assert_eq!(
-        prefill_loan_chunk(PREFILL_CHUNK, per_token, lendable, |_, _| Ok(402)).unwrap(),
+        prefill_loan_chunk(PREFILL_CHUNK, per_token, lendable, |_, _| Ok((402, 402))).unwrap(),
         None
     );
 }
