@@ -300,14 +300,18 @@ impl ModelRef {
         let mut parts = base.split('/');
         let (owner, name) = (parts.next()?, parts.next()?);
         let rest: Vec<&str> = parts.collect();
-        if !valid(owner) || !valid(name) || !rest.iter().all(|part| valid(part)) {
+        if !valid(owner) || !valid(name) {
+            return None;
+        }
+        let file = rest.join("/");
+        if !rest.is_empty() && !is_safe_path(&file) {
             return None;
         }
         let repo = format!("{owner}/{name}");
         let selector = match (quant, rest.is_empty()) {
             (Some(quant), true) if valid(quant) => Selector::Quant(quant.to_string()),
             (None, true) if !name.ends_with(".gguf") => Selector::Default,
-            (None, false) if base.ends_with(".gguf") => Selector::File(rest.join("/")),
+            (None, false) if file.to_ascii_lowercase().ends_with(".gguf") => Selector::File(file),
             _ => return None,
         };
         Some(Self {
@@ -1047,6 +1051,20 @@ mod tests {
         ] {
             assert_eq!(ModelRef::parse(local, Role::Model), None, "{local}");
         }
+    }
+
+    #[test]
+    fn parses_file_names_with_spaces_and_plus() -> Result<()> {
+        for name in [
+            "Inkling 2 Mini+UD-Q4_K_XL.gguf",
+            "modèle-Inkling+2 Mini-UD-Q4_K_XL.GGUF",
+        ] {
+            assert!(Role::Model.holds(name) && is_safe_path(name), "{name}");
+            let parsed = reference(&format!("unsloth/Inkling-2-Mini-GGUF/{name}"));
+            assert_eq!(parsed.selector, Selector::File(name.into()), "{name}");
+            assert_eq!(parsed.select(&[name], true)?, &name);
+        }
+        Ok(())
     }
 
     #[test]
