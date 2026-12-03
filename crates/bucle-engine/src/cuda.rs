@@ -1504,7 +1504,7 @@ impl<'a> CudaState<'a> {
             .collect::<Result<_>>()?;
         device.stream.synchronize()?;
         let expert_cache = cache_enabled
-            .then(|| ExpertCache::new(&pool, model, budgets, loans, reserved_host_kv))
+            .then(|| ExpertCache::new(&pool, model, budgets, loans, reserved_host_kv, &placement))
             .transpose()?;
         let decode_hits = expert_cache
             .as_ref()

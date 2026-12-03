@@ -1149,6 +1149,8 @@ struct KvLoan {
 struct PolicySlots {
     counts: Vec<Vec<usize>>,
     base_resident_bytes: u64,
+    spare: Vec<usize>,
+    balanced: bool,
 }
 
 fn budget_slots(budget: usize, demand: usize, stride: usize, total: usize) -> usize {
@@ -1202,27 +1204,62 @@ fn balanced_budgets(
     Some(shares)
 }
 
-fn policy_slot_counts(
+fn expert_balance_loads(
+    tunings: &[Tuning],
+    placement: &Placement,
+    sliding_visits: u128,
+    full_visits: u128,
+    routes_per_token: u128,
+) -> Vec<(u128, u128)> {
+    let full_pages = placement.host_indices().len()
+        + (0..tunings.len())
+            .map(|index| placement.indices(index).len())
+            .sum::<usize>();
+    tunings
+        .iter()
+        .enumerate()
+        .map(|(index, tuning)| {
+            let attention = tuning.attention_ns_per_token_visit as u128;
+            let mut fixed = (full_visits * attention * placement.indices(index).len() as u128)
+                .checked_div(full_pages as u128)
+                .unwrap_or(0);
+            if index == 0 {
+                fixed += (sliding_visits + full_visits) * tuning.dense_ns_per_token_visit as u128
+                    + sliding_visits * attention;
+            }
+            let experts = routes_per_token * u128::from(tuning.gpu_ns_per_route);
+            (fixed, experts)
+        })
+        .collect()
+}
+
+fn slot_bytes(counts: &[usize], classes: &[(usize, usize)]) -> usize {
+    counts
+        .iter()
+        .zip(classes)
+        .map(|(&count, &(_, stride))| count * stride)
+        .sum()
+}
+
+fn permanent_slot_counts(
     budgets: &[usize],
     classes: &[(usize, usize)],
     total_demand: usize,
-    loans: &[usize],
     primary_last: bool,
-) -> Result<PolicySlots> {
-    ensure!(budgets.len() == loans.len(), "expert K/V loan device count");
+) -> (Vec<Vec<usize>>, Vec<usize>) {
     let mut remaining: Vec<_> = classes
         .iter()
         .map(|&(demand, stride)| demand / stride)
         .collect();
     let mut counts = vec![vec![0; classes.len()]; budgets.len()];
-    let order: Vec<usize> = if primary_last && !budgets.is_empty() {
-        (1..budgets.len()).chain([0]).collect()
-    } else {
-        (0..budgets.len()).collect()
-    };
-    for device in order {
-        let budget = *budgets.get(device).context("expert budget device")?;
-        let counts = counts.get_mut(device).context("expert slot device")?;
+    let split = usize::from(primary_last && !budgets.is_empty());
+    let (primary, peers) = counts.split_at_mut(split);
+    let (primary_budget, peer_budgets) = budgets.split_at(split);
+    for (counts, &budget) in peers
+        .iter_mut()
+        .chain(primary)
+        .zip(peer_budgets.iter().chain(primary_budget))
+    {
         for ((count, &(demand, stride)), remaining) in
             counts.iter_mut().zip(classes).zip(&mut remaining)
         {
@@ -1230,11 +1267,50 @@ fn policy_slot_counts(
             *remaining -= *count;
         }
     }
+    (counts, remaining)
+}
+
+fn policy_slot_counts(
+    budgets: &[usize],
+    classes: &[(usize, usize)],
+    total_demand: usize,
+    loans: &[usize],
+    loads: &[(u128, u128)],
+) -> Result<PolicySlots> {
+    ensure!(budgets.len() == loans.len(), "expert K/V loan device count");
+    let balanced = balanced_budgets(budgets, total_demand, loads).and_then(|shares| {
+        let (mut counts, mut remaining) =
+            permanent_slot_counts(&shares, classes, total_demand, true);
+        let (primary, peers) = counts.split_first_mut()?;
+        let (primary_budget, peer_budgets) = budgets.split_first()?;
+        for (counts, &budget) in peers
+            .iter_mut()
+            .chain([primary])
+            .zip(peer_budgets.iter().chain([primary_budget]))
+        {
+            let mut spare = budget.saturating_sub(slot_bytes(counts, classes));
+            for ((count, &(_, stride)), remaining) in
+                counts.iter_mut().zip(classes).zip(&mut remaining)
+            {
+                let extra = (spare / stride).min(*remaining);
+                *count += extra;
+                *remaining -= extra;
+                spare -= extra * stride;
+            }
+        }
+        remaining
+            .iter()
+            .all(|&count| count == 0)
+            .then_some((counts, remaining))
+    });
+    let is_balanced = balanced.is_some();
+    let (mut counts, mut remaining) =
+        balanced.unwrap_or_else(|| permanent_slot_counts(budgets, classes, total_demand, false));
     let base_resident_bytes = counts
         .iter()
-        .flat_map(|counts| counts.iter().zip(classes))
-        .map(|(&count, &(_, stride))| (count * stride) as u64)
+        .map(|counts| slot_bytes(counts, classes) as u64)
         .sum();
+    let loans = if is_balanced { &[] } else { loans };
     // Place permanent slots before any loans, so temporary slots on one device
     // never displace permanent slots on another.
     for ((counts, &budget), &loan) in counts.iter_mut().zip(budgets).zip(loans) {
@@ -1250,9 +1326,16 @@ fn policy_slot_counts(
             *remaining -= extra;
         }
     }
+    let spare = budgets
+        .iter()
+        .zip(&counts)
+        .map(|(&budget, counts)| budget.saturating_sub(slot_bytes(counts, classes)))
+        .collect();
     Ok(PolicySlots {
         counts,
         base_resident_bytes,
+        spare,
+        balanced: is_balanced,
     })
 }
 
@@ -1472,6 +1555,7 @@ impl ExpertCache {
         budgets: &[usize],
         loans: &[usize],
         reserved_host_kv: u64,
+        placement: &Placement,
     ) -> Result<Self> {
         ensure!(
             budgets.len() == loans.len() && budgets.len() == 1 + pool.peers().len(),
@@ -1619,51 +1703,33 @@ impl ExpertCache {
             .collect();
         let schedule = model.schedule();
         let token_visits = schedule.visits().len() as u128;
-        let routes_per_token = schedule.visits().iter().try_fold(0u128, |total, visit| {
-            model
-                .layers
-                .get(visit.layer)
-                .map(|layer| total + layer.experts_used as u128)
-                .context("expert balance visit layer")
-        })?;
-        let loads: Vec<_> = tunings
-            .iter()
-            .enumerate()
-            .map(|(index, tuning)| {
-                let visit_ns = tuning.dense_ns_per_token_visit as u128
-                    + tuning.attention_ns_per_token_visit as u128;
-                let fixed = if index == 0 {
-                    token_visits * visit_ns
-                } else {
-                    0
-                };
-                let experts = routes_per_token * u128::from(tuning.gpu_ns_per_route);
-                (fixed, experts)
-            })
-            .collect();
-        let balanced = match balanced_budgets(&policy_budgets, total_demand, &loads) {
-            Some(shares) => {
-                policy_budgets = shares;
-                true
-            }
-            None => false,
-        };
+        let (sliding_visits, routes_per_token) =
+            schedule
+                .visits()
+                .iter()
+                .try_fold((0, 0), |(sliding, routes), visit| {
+                    let layer = model
+                        .layers
+                        .get(visit.layer)
+                        .context("expert balance visit layer")?;
+                    Ok::<_, anyhow::Error>((
+                        sliding + u128::from(layer.sliding),
+                        routes + layer.experts_used as u128,
+                    ))
+                })?;
+        let loads = expert_balance_loads(
+            &tunings,
+            placement,
+            sliding_visits,
+            token_visits - sliding_visits,
+            routes_per_token,
+        );
         let PolicySlots {
             counts,
             base_resident_bytes,
-        } = policy_slot_counts(&policy_budgets, &class_sizes, total_demand, loans, balanced)?;
-        let spare: Vec<_> = policy_budgets
-            .iter()
-            .zip(&counts)
-            .map(|(&budget, counts)| {
-                let used: usize = counts
-                    .iter()
-                    .zip(&class_sizes)
-                    .map(|(&count, &(_, stride))| count * stride)
-                    .sum();
-                budget.saturating_sub(used)
-            })
-            .collect();
+            spare,
+            balanced,
+        } = policy_slot_counts(&policy_budgets, &class_sizes, total_demand, loans, &loads)?;
         for (index, counts) in counts.into_iter().enumerate() {
             let has_staging = Some(index) == staging_device && staging_count != 0;
             if !has_staging && counts.iter().all(|&count| count == 0) {
@@ -1904,7 +1970,7 @@ impl ExpertCache {
         let mut cache = Self {
             policy: Policy::new(experts_per_layer, classes, class_slots, devices),
             slots,
-            kv_loan: loans.iter().any(|&loan| loan != 0).then(|| KvLoan {
+            kv_loan: (!balanced && loans.iter().any(|&loan| loan != 0)).then(|| KvLoan {
                 base_policy_bytes: policy_budgets
                     .into_iter()
                     .zip(loans)
@@ -4334,11 +4400,11 @@ mod tests {
     fn kv_loan_does_not_displace_peer_expert_slots() -> Result<()> {
         let classes = [(24, 4), (24, 8)];
         assert_eq!(
-            policy_slot_counts(&[20, 28], &classes, 48, &[0, 0], false)?.counts,
+            policy_slot_counts(&[20, 28], &classes, 48, &[0, 0], &[])?.counts,
             [[2, 1], [3, 1]]
         );
         assert_eq!(
-            policy_slot_counts(&[20, 28], &classes, 48, &[32, 0], false)?.counts,
+            policy_slot_counts(&[20, 28], &classes, 48, &[32, 0], &[])?.counts,
             [[3, 2], [3, 1]]
         );
         Ok(())
@@ -4367,23 +4433,93 @@ mod tests {
     }
 
     #[test]
+    fn balanced_slots_recover_each_class_after_rounding() -> Result<()> {
+        let budgets = [10, 100];
+        let classes = [(48, 3), (49, 7)];
+        let loads = [(0, 100); 2];
+        let slots = policy_slot_counts(&budgets, &classes, 97, &[0, 0], &loads)?;
+        assert!(slots.balanced);
+        assert_eq!(slots.counts, [[1, 0], [15, 7]]);
+        assert_eq!(slots.base_resident_bytes, 97);
+        assert_eq!(slots.spare, [7, 6]);
+        Ok(())
+    }
+
+    #[test]
+    fn balanced_peer_spare_funds_prefill_without_lending_slots() -> Result<()> {
+        let slots = policy_slot_counts(&[16, 64], &[(32, 8)], 32, &[0, 16], &[(0, 100); 2])?;
+        assert!(slots.balanced);
+        assert_eq!(slots.counts, [[2], [2]]);
+        assert_eq!(slots.spare, [0, 48]);
+        let devices = vec![0, 0, 1, 1];
+        let policy = Policy::new([4], vec![Some(0)], vec![vec![0, 1, 2, 3]], devices.clone());
+        let plan = prefill_loan_plan(
+            &policy,
+            |index| devices.get(index).map(|&device| (device, 4, 4)),
+            [],
+            8,
+            &[0, 1],
+            &slots.spare,
+            0,
+        )?;
+        assert_eq!(plan.lent_slots(), 0);
+        assert_eq!(plan.spare_slots, 2);
+        assert_eq!(plan.extra, [0, 2]);
+        Ok(())
+    }
+
+    #[test]
+    fn balanced_peer_with_full_attention_pages_gets_fewer_expert_bytes() -> Result<()> {
+        use super::super::KvLocation::{Gpu, Host};
+
+        let tunings = [Tuning {
+            dense_ns_per_token_visit: 10,
+            attention_ns_per_token_visit: 20,
+            gpu_ns_per_route: 10,
+            ..Tuning::reference()
+        }; 2];
+        let no_peer_pages = Placement::new(&[Gpu(0), Host, Host, Host], 4, 2)?;
+        let peer_pages = Placement::new(&[Gpu(0), Gpu(1), Host, Host], 4, 2)?;
+        let loads_without = expert_balance_loads(&tunings, &no_peer_pages, 2, 4, 20);
+        let loads_with = expert_balance_loads(&tunings, &peer_pages, 2, 4, 20);
+        assert_eq!(loads_without, [(120, 200), (0, 200)]);
+        assert_eq!(loads_with, [(120, 200), (20, 200)]);
+        let slots = |loads| policy_slot_counts(&[100, 100], &[(100, 1)], 100, &[0, 0], loads);
+        assert_eq!(slots(&loads_without)?.counts, [[20], [80]]);
+        assert_eq!(slots(&loads_with)?.counts, [[25], [75]]);
+        Ok(())
+    }
+
+    #[test]
+    fn fragmented_base_budgets_keep_unbalanced_loan_counts() -> Result<()> {
+        let loads = [(0, 100); 2];
+        let slots = policy_slot_counts(&[3, 1], &[(4, 4)], 4, &[1, 0], &loads)?;
+        assert!(!slots.balanced);
+        assert_eq!(slots.counts, [[1], [0]]);
+        assert_eq!(slots.base_resident_bytes, 0);
+        assert_eq!(slots.spare, [0, 1]);
+        Ok(())
+    }
+
+    #[test]
     fn primary_last_takes_the_slots_peers_leave() -> Result<()> {
-        let slots = policy_slot_counts(&[30, 10], &[(30, 4)], 30, &[0, 0], true)?;
+        let loads = [(100, 200), (0, 200)];
+        let slots = policy_slot_counts(&[30, 10], &[(28, 4)], 28, &[0, 0], &loads)?;
         assert_eq!(slots.counts, [[5], [2]]);
         assert_eq!(slots.base_resident_bytes, 28);
-        let slots = policy_slot_counts(&[30, 10], &[(30, 4)], 30, &[0, 0], false)?;
+        let slots = policy_slot_counts(&[30, 10], &[(28, 4)], 28, &[0, 0], &[])?;
         assert_eq!(slots.counts, [[7], [0]]);
-        let slots = policy_slot_counts(&[8, 12], &[(24, 4), (24, 8)], 48, &[0, 0], true)?;
+        let slots = policy_slot_counts(&[8, 12], &[(24, 4), (24, 8)], 48, &[0, 0], &loads)?;
         assert_eq!(slots.counts, [[1, 0], [1, 0]]);
         Ok(())
     }
 
     #[test]
     fn zero_base_device_gets_only_loan_slots_after_peers_keep_their_base() -> Result<()> {
-        let slots = policy_slot_counts(&[0, 16, 0], &[(40, 4)], 40, &[24, 0, 24], false)?;
+        let slots = policy_slot_counts(&[0, 16, 0], &[(40, 4)], 40, &[24, 0, 24], &[])?;
         assert_eq!(slots.counts, [[6], [4], [0]]);
         assert_eq!(slots.base_resident_bytes, 16);
-        let slots = policy_slot_counts(&[0, 16, 0], &[(40, 4)], 40, &[12, 0, 24], false)?;
+        let slots = policy_slot_counts(&[0, 16, 0], &[(40, 4)], 40, &[12, 0, 24], &[])?;
         assert_eq!(slots.counts, [[3], [4], [3]]);
         Ok(())
     }
