@@ -54,9 +54,10 @@ an issue.
 | `unsloth/Inkling-2-Mini-GGUF:UD-IQ3_XXS` | 11.7 GB | 92.0% | 0.104 |
 | `ggml-org/Inkling-2-Mini-GGUF:Q8_0` | 27.8 GB | reference | |
 
-Quality is measured against Q8_0 on prose, code and agent text. A model can be a repo, a repo and
-quant (`unsloth/Inkling-2-Mini-GGUF:UD-Q4_K_M`), a file in a repo (`owner/repo/path/file.gguf`) or
-a local path. Given a repo, `bucle plan` shows which file it would pick.
+Top-1 is how often the file picks the same next token as Q8_0. Mean KL is how far its predictions
+drift from Q8_0; lower is better. Both are measured on prose, code and agent text.
+
+Given a repo, `serve` picks the file that fits your GPUs and RAM. `bucle plan REPO` shows which one.
 
 ## Commands
 
@@ -68,7 +69,9 @@ a local path. Given a repo, `bucle plan` shows which file it would pick.
 | `bucle pull MODEL` | downloads a GGUF to the Hugging Face cache |
 | `bucle bench MODEL --tokens-file FILE` | prefill and decode speed on a prompt |
 
-`bucle COMMAND --help` lists every flag.
+`MODEL` is a repo (`unsloth/Inkling-2-Mini-GGUF`), a repo and quant
+(`unsloth/Inkling-2-Mini-GGUF:UD-Q4_K_M`), a file in a repo (`owner/repo/path/file.gguf`) or a
+local path. `bucle COMMAND --help` lists every flag.
 
 <details>
 <summary><code>serve</code> flags</summary>
