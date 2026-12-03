@@ -420,7 +420,7 @@ impl CudaState<'_> {
         }
         let rest = prefix.blobs.get(used..).unwrap_or_default();
         match &mut self.drafter {
-            Some(drafter) => drafter.load_prefix(primary, rest)?,
+            Some(drafter) => drafter.load_prefix(primary, position, rest)?,
             None => ensure!(
                 rest.is_empty(),
                 InvalidPrefix("saved prefix: too many blobs")

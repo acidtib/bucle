@@ -105,6 +105,55 @@ fn float(gguf: &Gguf, name: &str) -> Result<f32> {
     }
 }
 
+fn validate_heads(heads: usize, kv_heads: usize, head_width: usize, width: usize) -> Result<()> {
+    ensure!(
+        heads > 0,
+        "DSpark GGUF: dflash.attention.head_count is zero"
+    );
+    ensure!(
+        kv_heads > 0,
+        "DSpark GGUF: dflash.attention.head_count_kv is zero"
+    );
+    ensure!(
+        head_width == THREADS as usize,
+        "DSpark GGUF: head width {head_width} does not match the kernel's {THREADS}"
+    );
+    ensure!(
+        heads.is_multiple_of(kv_heads),
+        "DSpark GGUF: attention head count {heads} is not a multiple of the K/V head count {kv_heads}"
+    );
+    ensure!(
+        heads * head_width <= 4 * width,
+        "DSpark GGUF: {heads} heads of width {head_width} exceed the embedding width {width}"
+    );
+    Ok(())
+}
+
+fn prefix_head(
+    head: &[u8],
+    width: usize,
+    capacity: usize,
+    position: usize,
+) -> Result<(usize, &[u8])> {
+    ensure!(
+        head.len() == 16 + 4 * width,
+        InvalidPrefix("saved prefix: wrong DSpark feature size")
+    );
+    let (context, rest) = head.split_at(8);
+    let (written, feature) = rest.split_at(8);
+    let context = usize::try_from(u64::from_le_bytes(context.try_into()?))?;
+    let written = usize::try_from(u64::from_le_bytes(written.try_into()?))?;
+    ensure!(
+        context == position,
+        InvalidPrefix("saved prefix: DSpark context does not match the prefix position")
+    );
+    ensure!(
+        written <= context && written <= capacity,
+        InvalidPrefix("saved prefix: DSpark rows past its context")
+    );
+    Ok((written, feature))
+}
+
 /// Integer list (u32 or i32 elements) or boolean list as values.
 fn list(gguf: &Gguf, name: &str) -> Result<Vec<u32>> {
     match key(gguf, name) {
@@ -167,16 +216,14 @@ impl Dspark {
             .collect();
         let pattern = list(&file, "attention.sliding_window_pattern")?;
         let visits = model.schedule.visits().len();
+        validate_heads(heads, kv_heads, head_width, width)?;
         ensure!(
-            head_width == THREADS as usize
-                && heads.is_multiple_of(kv_heads.max(1))
-                && heads * head_width <= 4 * width
-                && (2..=16).contains(&block)
+            (2..=16).contains(&block)
                 && !taps.is_empty()
                 && taps.windows(2).all(|pair| pair[0] < pair[1])
                 && taps.last() == Some(&visits)
                 && !pattern.is_empty(),
-            "unsupported DSpark configuration"
+            "unsupported DSpark block, taps or sliding window pattern"
         );
         let tensor = |name: &str, shape: &[usize]| file.tensor(name, shape);
         let matrix = |name: &str, shape: &[usize]| -> Result<Matrix> {
@@ -353,7 +400,12 @@ impl Dspark {
     }
 
     /// Restores what `save_prefix` wrote. The caller has checked `prefix_shape`.
-    pub(super) fn load_prefix(&mut self, device: &Device, blobs: &[Vec<u8>]) -> Result<()> {
+    pub(super) fn load_prefix(
+        &mut self,
+        device: &Device,
+        position: usize,
+        blobs: &[Vec<u8>],
+    ) -> Result<()> {
         ensure!(
             blobs.len() == 1 + 2 * self.layers.len(),
             InvalidPrefix("saved prefix: wrong DSpark blob count")
@@ -361,18 +413,7 @@ impl Dspark {
         let (head, caches) = blobs
             .split_first()
             .ok_or(InvalidPrefix("saved prefix: DSpark state"))?;
-        ensure!(
-            head.len() == 16 + 4 * self.width,
-            InvalidPrefix("saved prefix: wrong DSpark feature size")
-        );
-        let (context, rest) = head.split_at(8);
-        let (written, feature) = rest.split_at(8);
-        let context = usize::try_from(u64::from_le_bytes(context.try_into()?))?;
-        let written = usize::try_from(u64::from_le_bytes(written.try_into()?))?;
-        ensure!(
-            written <= context && written <= self.capacity,
-            InvalidPrefix("saved prefix: DSpark rows past its context")
-        );
+        let (written, feature) = prefix_head(head, self.width, self.capacity, position)?;
         let len = written * (self.kv_heads * self.head_width) as usize;
         for (layer, pair) in self.layers.iter_mut().zip(caches.as_chunks::<2>().0) {
             for (cache, bytes) in [&mut layer.keys, &mut layer.values].into_iter().zip(pair) {
@@ -388,7 +429,7 @@ impl Dspark {
             }
         }
         self.feature = f32::decode(feature)?;
-        self.context = context;
+        self.context = position;
         self.written = written;
         Ok(())
     }
@@ -701,5 +742,58 @@ impl Dspark {
             }
         }
         Ok(tokens)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn prefix_blob(context: u64, written: u64, width: usize) -> Vec<u8> {
+        let mut blob = context.to_le_bytes().to_vec();
+        blob.extend(written.to_le_bytes());
+        blob.extend((0..width).flat_map(|_| 0.0f32.to_le_bytes()));
+        blob
+    }
+
+    #[test]
+    fn rejects_zero_head_counts() {
+        let head_width = THREADS as usize;
+        let width = 2 * head_width;
+        assert!(validate_heads(2, 1, head_width, width).is_ok());
+        for (heads, kv_heads) in [(0, 1), (2, 0), (0, 0)] {
+            let error = validate_heads(heads, kv_heads, head_width, width).unwrap_err();
+            assert!(error.to_string().contains("zero"), "{error}");
+        }
+    }
+
+    #[test]
+    fn rejects_prefix_context_that_mismatches_position() {
+        let width = 4;
+        let blob = prefix_blob(8, 5, width);
+        let error = prefix_head(&blob, width, 16, 7).unwrap_err();
+        assert!(error.downcast_ref::<InvalidPrefix>().is_some());
+        assert!(error.to_string().contains("context"), "{error}");
+        let (written, feature) = prefix_head(&blob, width, 16, 8).unwrap();
+        assert_eq!(written, 5);
+        assert_eq!(f32::decode(feature).unwrap(), vec![0.0; width]);
+    }
+
+    #[test]
+    fn rejects_prefix_rows_past_context_or_capacity() {
+        let width = 4;
+        for (context, written, capacity) in [(8, 9, 16), (8, 5, 4)] {
+            let blob = prefix_blob(context, written, width);
+            let error = prefix_head(&blob, width, capacity, context as usize).unwrap_err();
+            assert!(error.downcast_ref::<InvalidPrefix>().is_some());
+        }
+    }
+
+    #[test]
+    fn accepts_prefix_context_past_capacity_from_an_exhausted_drafter() {
+        let width = 4;
+        let blob = prefix_blob(20, 5, width);
+        let (written, _) = prefix_head(&blob, width, 16, 20).unwrap();
+        assert_eq!(written, 5);
     }
 }
