@@ -9,8 +9,14 @@ with at least one NVIDIA Pascal GPU and a working NVIDIA driver.
   and `LICENSE`) from the release workflow artifact.
 - Copy the exact Inkling 2 Mini GGUF used to generate the Linux FP32 CPU
   oracle, and the full oracle dump directory. Each of `short`, `second`,
-  `trace`, `decode`, `wrap`, and `chat` needs its `*.cpu.f32` and `*.cpu.i32`
-  files. Allow several GB of free disk space for the CUDA comparison dumps.
+  `trace`, `decode`, `wrap`, and `chat` needs its `*.cpu.f32`, `*.cpu.i32` and
+  `*.cpu.manifest.json` files. Allow several GB of free disk space for the CUDA
+  comparison dumps.
+- `verify.ps1` passes `--accept-cpu-oracle` to `compare_cuda.py`. The script
+  accepts the copied dumps only when each manifest's model and expert hashes,
+  non-path command arguments and dump lengths match. The binary hash and paths
+  may differ. A mismatch fails the gate, and the Linux oracle is never
+  regenerated or overwritten.
 - Copy `tools/windows/verify.ps1` and `tools/compare/`, including its
   `prompts/` folder. Keep `windows` and `compare` under the same `tools` folder.
 - Optional: copy the 8,451-token opencode prompt IDs and a separate long-prompt

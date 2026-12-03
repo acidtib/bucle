@@ -116,6 +116,7 @@ try {
         foreach ($extension in 'f32', 'i32') {
             $null = Get-RequiredPath (Join-Path $Oracle "$case.cpu.$extension") Leaf 'CPU oracle dump'
         }
+        $null = Get-RequiredPath (Join-Path $Oracle "$case.cpu.manifest.json") Leaf 'CPU oracle manifest'
     }
     $compare = Get-RequiredPath (Join-Path $PSScriptRoot '..\compare\compare_cuda.py') Leaf 'CUDA comparison script'
     $null = Get-RequiredPath (Join-Path $PSScriptRoot '..\compare\prompts\chat.txt') Leaf 'Chat gate prompt'
@@ -197,7 +198,7 @@ if ($status['Preflight'] -eq 'pass') {
         Invoke-Step -Name $gate.Name -OneGpu:($gate.Id -eq 'on1') -Action {
             $gateOut = Join-Path $Out "gates-$($gate.Id)"
             $gateLog = "$gateOut.log"
-            $gateArgs = @($compare, $Model, '--bucle', $Bucle, '--reuse-cpu',
+            $gateArgs = @($compare, $Model, '--bucle', $Bucle, '--accept-cpu-oracle',
                 '--cpu-dir', $Oracle, '--out', $gateOut, '--cases') + $cases
             if ($gate.Cache) {
                 $gateArgs += @('--expert-cache-mib', "$($gate.Cache)")

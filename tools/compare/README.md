@@ -238,7 +238,13 @@ unpinned chat mean KL 2.4e-3, top-1 97.3%; wrap 1.4e-3, 100%; decode 1.4e-4,
 To run a subset, use `--cases short second trace decode`, for example.
 `--reuse-cpu` reuses a CPU dump only when the manifest written after its
 successful run matches the SHA-256 of the binary, model and experts and the
-exact command; any change regenerates it. The full run uses about 2.7 GB for dumps.
+exact command; any change regenerates it. `--accept-cpu-oracle` instead accepts
+existing CPU dumps copied from another machine. Each dump is accepted only when
+its manifest model and expert hashes and its non-path command arguments match
+and the logit and route files have the expected lengths; the binary hash and
+path arguments may differ. A mismatch is an error, so this option never
+regenerates the oracle. The Windows check uses it for the oracle generated on
+Linux. The full run uses about 2.7 GB for dumps.
 
 To check sequence reset, decode a short prompt, abandon an uncommitted
 verification chunk, reset, and decode the same prompt again on the same state.
