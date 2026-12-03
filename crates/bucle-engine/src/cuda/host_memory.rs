@@ -155,7 +155,7 @@ fn cgroup_v1_scope<'a>(membership: &'a str, mountinfo: &'a str) -> Option<(&'a P
             .any(|controller| controller == "memory")
             .then_some(Path::new(path))
     })?;
-    let (root, mount) = mountinfo.lines().find_map(|line| {
+    mountinfo.lines().find_map(|line| {
         let (mount, filesystem) = line.split_once(" - ")?;
         let mut filesystem = filesystem.split_whitespace();
         if filesystem.next()? != "cgroup" {
@@ -172,11 +172,14 @@ fn cgroup_v1_scope<'a>(membership: &'a str, mountinfo: &'a str) -> Option<(&'a P
         let mut fields = mount.split_whitespace();
         let root = fields.nth(3)?;
         let mount = fields.next()?;
-        (!root.contains('\\') && !mount.contains('\\')).then(|| (Path::new(root), Path::new(mount)))
-    })?;
-    let relative = path.strip_prefix(root).ok()?;
-    let mount_relative = mount.strip_prefix("/").ok()?;
-    (normal_path(relative) && normal_path(mount_relative)).then_some((mount, relative))
+        if root.contains('\\') || mount.contains('\\') {
+            return None;
+        }
+        let mount = Path::new(mount);
+        let relative = path.strip_prefix(root).ok()?;
+        let mount_relative = mount.strip_prefix("/").ok()?;
+        (normal_path(relative) && normal_path(mount_relative)).then_some((mount, relative))
+    })
 }
 
 #[cfg(target_os = "linux")]
@@ -202,8 +205,11 @@ fn cgroup_v1_memory(
             let total = number("memory.limit_in_bytes")?
                 .min(stat_value("hierarchical_memory_limit").unwrap_or(u64::MAX));
             let usage = number("memory.usage_in_bytes")?;
-            let cache = stat_value("total_cache").or_else(|| stat_value("cache"))?;
-            let available = total.saturating_sub(usage.saturating_sub(cache));
+            let reclaimable = match stat_value("total_cache") {
+                Some(cache) => cache.saturating_sub(stat_value("total_shmem").unwrap_or(0)),
+                None => stat_value("cache")?.saturating_sub(stat_value("shmem").unwrap_or(0)),
+            };
+            let available = total.saturating_sub(usage.saturating_sub(reclaimable));
             Some(HostMemory { total, available })
         };
         if let Some(limit) = limit() {
@@ -492,6 +498,13 @@ mod tests {
         );
         assert_eq!(cgroup_v1_scope("0::/docker/abc\n", mountinfo), None);
         assert_eq!(cgroup_v1_scope("4:memory:/other\n", mountinfo), None);
+        let other_first = "\
+            2 1 0:3 /docker/other /mnt/other rw - cgroup cgroup rw,memory\n\
+            3 1 0:3 /docker/abc /sys/fs/cgroup/memory rw - cgroup cgroup rw,memory\n";
+        assert_eq!(
+            cgroup_v1_scope(membership, other_first),
+            Some((Path::new("/sys/fs/cgroup/memory"), Path::new("")))
+        );
         assert_eq!(cgroup_v1_scope("4:memory:/../x\n", namespaced), None);
         assert_eq!(
             cgroup_v1_scope(
@@ -523,11 +536,11 @@ mod tests {
                 "memory.limit_in_bytes" => "113724358656\n",
                 "memory.usage_in_bytes" => "10737418240\n",
                 "memory.stat" => {
-                    "cache 1\nhierarchical_memory_limit 9223372036854771712\ntotal_cache 8589934592\n"
+                    "cache 1\nshmem 1\nhierarchical_memory_limit 9223372036854771712\ntotal_cache 8589934592\ntotal_shmem 1073741824\n"
                 }
                 "job/memory.limit_in_bytes" => "9223372036854771712\n",
                 "job/memory.usage_in_bytes" => "100\n",
-                "job/memory.stat" => "cache 60\nhierarchical_memory_limit 1000\n",
+                "job/memory.stat" => "cache 60\nshmem 20\nhierarchical_memory_limit 1000\n",
                 _ => return None,
             };
             Some(contents.to_owned())
@@ -536,14 +549,31 @@ mod tests {
             cgroup_v1_memory(host, mount, Path::new(""), read),
             HostMemory {
                 total: 113_724_358_656,
-                available: 113_724_358_656 - (2 << 30),
+                available: 113_724_358_656 - (3 << 30),
             }
         );
         assert_eq!(
             cgroup_v1_memory(host, mount, Path::new("job"), read),
             HostMemory {
                 total: 1000,
-                available: 960,
+                available: 940,
+            }
+        );
+        let tmpfs = cgroup_v1_memory(host, mount, Path::new(""), |path| {
+            let name = path.file_name()?.to_str()?;
+            let contents = match name {
+                "memory.limit_in_bytes" => "8589934592",
+                "memory.usage_in_bytes" => "7516192768",
+                "memory.stat" => "total_cache 6442450944\ntotal_shmem 6442450944\n",
+                _ => return None,
+            };
+            Some(contents.to_owned())
+        });
+        assert_eq!(
+            tmpfs,
+            HostMemory {
+                total: 8 << 30,
+                available: 1 << 30,
             }
         );
         let unlimited = cgroup_v1_memory(host, mount, Path::new(""), |path| {
