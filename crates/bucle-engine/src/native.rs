@@ -62,14 +62,22 @@ impl Checkpoint {
             if name == "__metadata__" {
                 continue;
             }
-            let dtype = entry["dtype"].as_str().context("dtype")?.to_owned();
-            let shape = entry["shape"]
-                .as_array()
+            let dtype = entry
+                .get("dtype")
+                .and_then(serde_json::Value::as_str)
+                .context("dtype")?
+                .to_owned();
+            let shape = entry
+                .get("shape")
+                .and_then(serde_json::Value::as_array)
                 .context("shape")?
                 .iter()
                 .map(|dim| dim.as_u64().map(|dim| dim as usize).context("shape"))
                 .collect::<Result<Vec<_>>>()?;
-            let offsets = entry["data_offsets"].as_array().context("offsets")?;
+            let offsets = entry
+                .get("data_offsets")
+                .and_then(serde_json::Value::as_array)
+                .context("offsets")?;
             let start = offsets.first().and_then(|x| x.as_u64()).context("offset")?;
             let end = offsets.get(1).and_then(|x| x.as_u64()).context("offset")?;
             header.insert(name.clone(), (dtype, shape, (start as usize, end as usize)));
@@ -128,6 +136,24 @@ fn native_row(row: usize, inter: usize, fused: bool) -> usize {
     }
 }
 
+fn row_at<'a>(
+    bytes: &'a [u8],
+    width: usize,
+    source: usize,
+    divisor: usize,
+    prefix: &str,
+) -> Result<&'a [u8]> {
+    let len = width / divisor;
+    let start = source
+        .checked_mul(width)
+        .with_context(|| format!("{prefix}: expert row {source} is too large"))?
+        / divisor;
+    bytes
+        .get(start..)
+        .and_then(|bytes| bytes.get(..len))
+        .with_context(|| format!("{prefix}: expert row {source} is out of range"))
+}
+
 /// Convert one expert matrix into sidecar rows. `rows` and `width` are per expert.
 fn convert_matrix(
     checkpoint: &Checkpoint,
@@ -147,7 +173,14 @@ fn convert_matrix(
         Kind::Mx8
     };
     let out_row = Tensor::new(tensor_kind, &[width], 0)?.range().len();
-    let mut out = vec![0u8; experts * rows * out_row];
+    let expert_bytes = rows
+        .checked_mul(out_row)
+        .with_context(|| format!("{prefix}: expert matrix is too large"))?;
+    ensure!(expert_bytes > 0, "{prefix}: empty expert matrix");
+    let out_len = experts
+        .checked_mul(expert_bytes)
+        .with_context(|| format!("{prefix}: expert matrix is too large"))?;
+    let mut out = vec![0u8; out_len];
     if kind == KIND_NV4 {
         expect(&weight, prefix, "U8", &[experts, rows, width / 2])?;
         expect(&scale, prefix, "F8_E4M3", &[experts, rows, width / 16])?;
@@ -173,15 +206,23 @@ fn convert_matrix(
             scale.bytes.iter().all(|&byte| !e4m3(byte).is_nan()),
             "{prefix}: E4M3 block scale is NaN"
         );
-        out.par_chunks_exact_mut(rows * out_row)
+        out.par_chunks_exact_mut(expert_bytes)
             .enumerate()
-            .for_each(|(expert, dest)| {
-                let factor = amax[expert] / denominator;
+            .try_for_each(|(expert, dest)| -> Result<()> {
+                let factor = *amax
+                    .get(expert)
+                    .with_context(|| format!("{prefix}: amax has no entry for expert {expert}"))?
+                    / denominator;
                 for (row, dest) in dest.chunks_exact_mut(out_row).enumerate() {
-                    let source = expert * rows + native_row(row, inter, fused);
-                    let values = &weight.bytes[source * width / 2..][..width / 2];
-                    let scales = &scale.bytes[source * width / 16..][..width / 16];
-                    let (head, blocks) = dest.split_at_mut(4);
+                    let source = expert
+                        .checked_mul(rows)
+                        .and_then(|source| source.checked_add(native_row(row, inter, fused)))
+                        .with_context(|| format!("{prefix}: expert {expert} row {row}"))?;
+                    let values = row_at(weight.bytes, width, source, 2, prefix)?;
+                    let scales = row_at(scale.bytes, width, source, 16, prefix)?;
+                    let (head, blocks) = dest
+                        .split_at_mut_checked(4)
+                        .with_context(|| format!("{prefix}: expert {expert} row {row}"))?;
                     head.copy_from_slice(&factor.to_le_bytes());
                     for ((block, &scale), packed) in blocks
                         .as_chunks_mut::<9>()
@@ -194,7 +235,8 @@ fn convert_matrix(
                         block[1..].copy_from_slice(packed);
                     }
                 }
-            });
+                Ok(())
+            })?;
     } else {
         expect(&weight, prefix, "F8_E4M3", &[experts, rows, width])?;
         expect(&scale, prefix, "U8", &[experts, rows, width / 32])?;
@@ -206,13 +248,16 @@ fn convert_matrix(
             weight.bytes.iter().all(|&byte| !e4m3(byte).is_nan()),
             "{prefix}: E4M3 weight is NaN"
         );
-        out.par_chunks_exact_mut(rows * out_row)
+        out.par_chunks_exact_mut(expert_bytes)
             .enumerate()
-            .for_each(|(expert, dest)| {
+            .try_for_each(|(expert, dest)| -> Result<()> {
                 for (row, dest) in dest.chunks_exact_mut(out_row).enumerate() {
-                    let source = expert * rows + native_row(row, inter, fused);
-                    let values = &weight.bytes[source * width..][..width];
-                    let scales = &scale.bytes[source * width / 32..][..width / 32];
+                    let source = expert
+                        .checked_mul(rows)
+                        .and_then(|source| source.checked_add(native_row(row, inter, fused)))
+                        .with_context(|| format!("{prefix}: expert {expert} row {row}"))?;
+                    let values = row_at(weight.bytes, width, source, 1, prefix)?;
+                    let scales = row_at(scale.bytes, width, source, 32, prefix)?;
                     for ((block, &scale), chunk) in dest
                         .as_chunks_mut::<33>()
                         .0
@@ -224,7 +269,8 @@ fn convert_matrix(
                         block[1..].copy_from_slice(chunk);
                     }
                 }
-            });
+                Ok(())
+            })?;
     }
     Ok(out)
 }
@@ -274,7 +320,9 @@ pub fn convert(model: &Model, checkpoint_dir: &Path, out: &Path) -> Result<()> {
             let position = file.stream_position()?.next_multiple_of(ALIGN);
             file.seek(SeekFrom::Start(position))?;
             file.write_all(&bytes)?;
-            offsets[slot] = position;
+            *offsets
+                .get_mut(slot)
+                .with_context(|| format!("{prefix}: expert matrix slot {slot}"))? = position;
         }
         eprintln!(
             "converted layer {index} ({})",
@@ -361,4 +409,36 @@ pub fn attach(model: &mut Model, path: &Path) -> Result<()> {
     }
     model.experts = Some(map);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn short_weight_row_is_an_error() {
+        let dir = std::env::temp_dir().join(format!("bucle-native-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("model-00001-of-00001.safetensors");
+        let header = serde_json::json!({
+            "w2_weight": {"dtype": "U8", "shape": [1, 1, 8], "data_offsets": [0, 4]},
+            "w2_weight_scale": {"dtype": "F8_E4M3", "shape": [1, 1, 1], "data_offsets": [4, 5]},
+            "w2_weight_amax": {"dtype": "F32", "shape": [1], "data_offsets": [5, 9]},
+            "w2_weight_outer_scale_denominator": {"dtype": "F32", "shape": [1], "data_offsets": [9, 13]},
+        });
+        let json = serde_json::to_vec(&header).unwrap();
+        let mut bytes = u64::try_from(json.len()).unwrap().to_le_bytes().to_vec();
+        bytes.extend(&json);
+        bytes.extend([0u8; 4]);
+        bytes.push(0);
+        bytes.extend(1f32.to_le_bytes());
+        bytes.extend(1f32.to_le_bytes());
+        std::fs::write(&path, &bytes).unwrap();
+        let checkpoint = Checkpoint::open(&path).unwrap();
+        let error = convert_matrix(&checkpoint, "w2_weight", KIND_NV4, 1, 1, 16, 1).unwrap_err();
+        assert!(error.to_string().contains("w2_weight"));
+        assert!(error.to_string().contains("out of range"));
+        drop(checkpoint);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }
