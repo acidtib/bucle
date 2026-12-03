@@ -320,7 +320,36 @@ pub(crate) fn minimum_primary_bytes(fixed: usize, display: bool, page: usize) ->
         .context("GPU 0 minimum VRAM overflow")
 }
 
-fn check_primary_vram(
+pub(crate) fn first_page_bytes(
+    context: Option<usize>,
+    model_context: usize,
+    available: usize,
+    bytes_per_token: usize,
+) -> Result<usize> {
+    let page_tokens = match context {
+        Some(tokens) => tokens.clamp(1, INITIAL_KV_TOKENS),
+        None => {
+            let model_context = model_context.min(INITIAL_KV_TOKENS);
+            plan_kv(
+                &[KvDevice {
+                    available_bytes: available,
+                    bandwidth: 1,
+                }],
+                None,
+                bytes_per_token,
+                model_context,
+                None,
+            )?
+            .limit
+            .min(INITIAL_KV_TOKENS)
+        }
+    };
+    page_tokens
+        .checked_mul(bytes_per_token)
+        .context("first K/V page too large")
+}
+
+pub(crate) fn check_primary_vram(
     name: &str,
     total_bytes: u64,
     fixed: usize,
@@ -367,7 +396,7 @@ fn kv_devices(
     draft: bool,
     attention: AttentionFormat,
     format: KvFormat,
-    first_page_tokens: usize,
+    context: Option<usize>,
 ) -> Result<Vec<KvDevice>> {
     // SAFETY: This only probes for a loadable CUDA driver.
     ensure!(
@@ -375,37 +404,32 @@ fn kv_devices(
         "could not find the CUDA driver library"
     );
     let probes = crate::gpus::probe_all()?;
-    let primary = probes.first().context("no CUDA devices available")?;
+    ensure!(!probes.is_empty(), "no CUDA devices available");
     let fixed = fixed_bytes(
         dense_bytes,
         draft,
         CudaState::large_chunk_ring_bytes(model, format)?,
         attention.bytes_saved(model),
     )?;
-    check_primary_vram(
-        &primary.name,
-        primary.total_bytes,
-        fixed,
-        primary.display,
-        first_page_tokens
-            .checked_mul(CudaState::context_bytes_per_token(model, format)?)
-            .context("first K/V page too large")?,
-    )?;
-    let mut readings = probes
-        .iter()
-        .map(|probe| {
-            let device = CudaContext::new(probe.ordinal).with_context(|| {
-                format!("open CUDA device {} for memory planning", probe.ordinal)
-            })?;
-            let (free, total) = device
-                .mem_get_info()
-                .with_context(|| format!("read VRAM on CUDA device {}", probe.ordinal))?;
-            Ok(KvDevice {
-                available_bytes: available_bytes(probe.ordinal, free, total, fixed, probe.display),
-                bandwidth: probe.bandwidth.unwrap_or(0),
-            })
-        })
-        .collect::<Result<Vec<_>>>()?;
+    let bytes_per_token = CudaState::context_bytes_per_token(model, format)?;
+    let mut readings = Vec::with_capacity(probes.len());
+    for probe in probes {
+        let device = CudaContext::new(probe.ordinal)
+            .with_context(|| format!("open CUDA device {} for memory planning", probe.ordinal))?;
+        let (free, total) = device
+            .mem_get_info()
+            .with_context(|| format!("read VRAM on CUDA device {}", probe.ordinal))?;
+        let available = available_bytes(probe.ordinal, free, total, fixed, probe.display);
+        if probe.ordinal == 0 {
+            let page =
+                first_page_bytes(context, model.context_length(), available, bytes_per_token)?;
+            check_primary_vram(&probe.name, probe.total_bytes, fixed, probe.display, page)?;
+        }
+        readings.push(KvDevice {
+            available_bytes: available,
+            bandwidth: probe.bandwidth.unwrap_or(0),
+        });
+    }
     if readings.iter().any(|device| device.bandwidth == 0) {
         for device in &mut readings {
             device.bandwidth = 100_000_000_000;
@@ -530,17 +554,7 @@ pub fn plan_memory(
 ) -> Result<MemoryPlan> {
     CudaState::check_expert_formats(model)?;
     let bytes_per_token = CudaState::context_bytes_per_token(model, format)?;
-    let first_page_tokens = context.map_or(INITIAL_KV_TOKENS, |tokens| {
-        tokens.clamp(1, INITIAL_KV_TOKENS)
-    });
-    let devices = kv_devices(
-        model,
-        dense_bytes,
-        draft,
-        attention,
-        format,
-        first_page_tokens,
-    )?;
+    let devices = kv_devices(model, dense_bytes, draft, attention, format, context)?;
     let plan = plan_pool_memory(
         &devices,
         Some(CudaState::host_kv_device(model)?),
@@ -725,32 +739,29 @@ mod tests {
                 } else {
                     0
                 };
-                let minimum = minimum_primary_bytes(fixed, display, FIRST_PAGE)?;
                 let primary = available_bytes(0, total, total, fixed, display);
                 let peer = available_bytes(1, total, total, fixed, display);
-                let below_minimum = card_gib < 4 || (card_gib == 4 && display);
-                if below_minimum {
-                    assert!(
-                        minimum > total,
-                        "{card_gib} GiB display {display} should be below the minimum"
-                    );
-                    let error =
-                        check_primary_vram("test card", total as u64, fixed, display, FIRST_PAGE)
-                            .expect_err("a card below the minimum must be refused");
+                let first_page = first_page_bytes(None, MODEL_CONTEXT, primary, TOKEN_BYTES);
+                if card_gib < 4 {
+                    let error = first_page.expect_err("a card below one K/V page must be refused");
                     let message = format!("{error:#}");
                     assert!(message.contains("GPU 0"));
-                    assert!(message.contains(&format!("{} MiB", total / MIB)));
-                    assert!(message.contains(&format!("{} MiB", minimum / MIB)));
-                    assert!(message.contains("CUDA_VISIBLE_DEVICES"));
                 } else {
-                    assert!(minimum <= total, "{card_gib} GiB should meet the minimum");
-                    check_primary_vram("test card", total as u64, fixed, display, FIRST_PAGE)?;
+                    let first_page = first_page?;
+                    check_primary_vram("test card", total as u64, fixed, display, first_page)?;
+                    assert_eq!(
+                        minimum_primary_bytes(fixed, display, first_page)?,
+                        fixed + desktop + first_page
+                    );
                     assert_eq!(
                         primary,
                         total
                             .saturating_sub(fixed.saturating_add(desktop))
                             .min(round_down_to_step(total.saturating_sub(fixed)))
                     );
+                    if card_gib == 4 && display {
+                        assert_eq!(first_page, FIRST_PAGE / 2);
+                    }
                 }
                 assert_eq!(
                     peer,
@@ -761,6 +772,37 @@ mod tests {
                 }
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn small_cards_get_a_first_page_they_can_hold() -> Result<()> {
+        let fixed = q8_fixed_with_ring();
+        for card_gib in [2, 3] {
+            let total = card_gib * 1024 * MIB;
+            for display in [false, true] {
+                let available = available_bytes(0, total, total, fixed, display);
+                let error = first_page_bytes(None, MODEL_CONTEXT, available, TOKEN_BYTES)
+                    .expect_err("a card below one K/V page must be refused");
+                assert!(format!("{error:#}").contains("GPU 0"));
+            }
+        }
+        let total = 4096 * MIB;
+        let available = available_bytes(0, total, total, fixed, true);
+        let first_page = first_page_bytes(None, MODEL_CONTEXT, available, TOKEN_BYTES)?;
+        assert_eq!(first_page, 4096 * TOKEN_BYTES);
+        assert_eq!(first_page, FIRST_PAGE / 2);
+        check_primary_vram("test card", total as u64, fixed, true, first_page)?;
+        assert_eq!(
+            minimum_primary_bytes(fixed, true, first_page)?,
+            fixed + DESKTOP_RESERVE_MIB * MIB + first_page
+        );
+        let error = check_primary_vram("test card", total as u64, fixed, true, FIRST_PAGE)
+            .expect_err("the full first page does not fit a 4 GiB card with a display");
+        let message = format!("{error:#}");
+        assert!(message.contains("GPU 0"));
+        assert!(message.contains(&format!("{} MiB", total / MIB)));
+        assert!(message.contains("CUDA_VISIBLE_DEVICES"));
         Ok(())
     }
 
