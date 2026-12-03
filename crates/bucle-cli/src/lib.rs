@@ -1,4 +1,6 @@
 #[cfg(any(feature = "cuda", test))]
+mod device_costs;
+#[cfg(any(feature = "cuda", test))]
 pub mod doctor;
 mod draft_depth;
 #[cfg(any(feature = "cuda", test))]
@@ -21,6 +23,8 @@ use anyhow::Result;
 #[cfg(feature = "cuda")]
 use clap::Args;
 
+#[cfg(feature = "cuda")]
+pub use device_costs::{DeviceCostsArgs, resolve as resolve_device_costs};
 pub use draft_depth::DraftDepth;
 #[cfg(feature = "cuda")]
 pub use gpus::report_startup;

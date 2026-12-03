@@ -200,6 +200,7 @@ mod host_memory;
 mod kv_pages;
 mod kv_plan;
 mod launches;
+mod measure;
 mod pool;
 mod prefix;
 mod profile;
@@ -216,8 +217,9 @@ use expert_cache::{
 use experts::{ExpertWeights, ExpertWork};
 use kv_pages::{PeerAttention, PeerSlot, Placement};
 pub use kv_plan::{KvDevice, KvLocation, KvPlan, plan_kv};
-use pool::Pool;
+use pool::{PeerAccess, Pool};
 pub use prefix::{InvalidPrefix, PrefixState};
+pub use profile::{DeviceCosts, HostCosts};
 use timing::{ExpertTiming, Stage, Timing, VisitEvents};
 use weights::{
     Controller, KIND_F32_COLUMNS, KIND_IQ2_S, KIND_IQ2_XS, KIND_IQ2_XXS, KIND_IQ3_XXS,
@@ -1159,6 +1161,40 @@ fn validate_expert_memory(
 }
 
 impl<'a> CudaState<'a> {
+    pub fn measure_costs(&mut self, model: &Model) -> Result<(Vec<DeviceCosts>, HostCosts)> {
+        ensure!(
+            std::ptr::eq(self.model, model),
+            "device costs must be measured with the state's loaded model"
+        );
+        measure::costs(&self.stage.pool, model)
+    }
+
+    pub fn apply_costs(&mut self, devices: &[DeviceCosts]) -> Result<()> {
+        profile::validate_costs(devices, self.stage.pool.len())?;
+        self.stage.pool.set_costs(devices);
+        if let Some(cache) = &mut self.stage.expert_cache {
+            cache.set_costs(devices);
+        }
+        Ok(())
+    }
+
+    pub fn peer_routes(&self) -> Vec<bool> {
+        self.stage
+            .pool
+            .decode_peers()
+            .map(|(_, _, access)| matches!(access, PeerAccess::Direct))
+            .collect()
+    }
+
+    pub fn estimated_costs(&self) -> Vec<DeviceCosts> {
+        self.stage
+            .pool
+            .devices()
+            .enumerate()
+            .map(|(ordinal, device)| device.tuning.costs(ordinal))
+            .collect()
+    }
+
     pub fn check_expert_formats(model: &Model) -> Result<()> {
         for (index, layer) in model.layers.iter().enumerate() {
             let (gate_up, down) = (layer.gate_up.shape().0, layer.down.shape().0);
@@ -2077,6 +2113,7 @@ impl<'a> CudaState<'a> {
                 page_rows: self.context.page_rows,
                 position: self.position + len - batch,
                 tokens: batch,
+                width: config.width,
             };
             cache.predicted_lent_slots(bytes, model, workload)
         })?
@@ -2099,6 +2136,7 @@ impl<'a> CudaState<'a> {
             page_rows: self.context.page_rows,
             position: self.position + len - batch,
             tokens: batch,
+            width: config.width,
         };
         let lease = match cache.lend_for_prefill(&self.stage.pool, bytes, model, workload) {
             Ok(lease) => lease,
@@ -2995,6 +3033,7 @@ impl<'a> CudaState<'a> {
                     page_rows: self.context.page_rows,
                     position: run.position,
                     tokens: run.chunk.batch as usize,
+                    width: config.width,
                 },
             )
         });

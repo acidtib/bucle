@@ -35,7 +35,7 @@ pub(crate) struct PrefixCache {
 }
 
 /// Hashes a file's path, size, modification time and first MiB.
-fn hash_file(hasher: &mut Sha256, path: &Path) -> Result<()> {
+pub(crate) fn hash_file(hasher: &mut Sha256, path: &Path) -> Result<()> {
     let path = path
         .canonicalize()
         .with_context(|| format!("resolve {}", path.display()))?;
@@ -62,6 +62,27 @@ fn abandoned(entry: &fs::DirEntry) -> bool {
         .is_ok_and(|modified| modified.elapsed().is_ok_and(|age| age >= ABANDONED_AFTER))
 }
 
+pub(crate) fn binary_hash() -> Result<[u8; 32]> {
+    let binary = std::env::current_exe().context("locate the bucle binary")?;
+    let mut hasher = Sha256::new();
+    std::io::copy(&mut File::open(&binary)?, &mut hasher)?;
+    Ok(hasher.finalize().into())
+}
+
+pub(crate) fn bucle_cache_dir() -> Result<PathBuf> {
+    let var = |name| std::env::var_os(name).filter(|value| !value.is_empty());
+    let root = if let Some(cache) = var("XDG_CACHE_HOME") {
+        PathBuf::from(cache)
+    } else if let Some(home) = var("HOME") {
+        PathBuf::from(home).join(".cache")
+    } else if let Some(local) = var("LOCALAPPDATA") {
+        PathBuf::from(local)
+    } else {
+        anyhow::bail!("set XDG_CACHE_HOME or HOME for the bucle cache");
+    };
+    Ok(root.join("bucle"))
+}
+
 impl PrefixCache {
     /// `files` and `settings` are everything a saved state depends on besides its
     /// tokens. The running binary is always included: kernels and numerics change with
@@ -71,10 +92,7 @@ impl PrefixCache {
             .with_context(|| format!("create prefix cache {}", dir.display()))?;
         let mut hasher = Sha256::new();
         hasher.update(MAGIC);
-        let binary = std::env::current_exe().context("locate the bucle binary")?;
-        let mut binary_hash = Sha256::new();
-        std::io::copy(&mut File::open(&binary)?, &mut binary_hash)?;
-        hasher.update(binary_hash.finalize());
+        hasher.update(binary_hash()?);
         for file in files {
             hash_file(&mut hasher, file)?;
         }

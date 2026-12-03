@@ -10,7 +10,43 @@ const REFERENCE_CLOCK_KHZ: u32 = 1_835_000;
 const REFERENCE_COMPUTE: u128 =
     REFERENCE_SMS * REFERENCE_LANES_PER_SM * (REFERENCE_CLOCK_KHZ as u128);
 const REFERENCE_PAIR_BUDGET: u128 = 1 << 25;
-const REFERENCE_LINK_BYTES_PER_NS: usize = 6;
+const REFERENCE_LINK_BYTES_PER_NS: u64 = 6;
+const REFERENCE_LINK_PS_PER_BYTE: u64 = 1_000u64.div_ceil(REFERENCE_LINK_BYTES_PER_NS);
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct DeviceCosts {
+    pub prefill_ns_per_route: u64,
+    pub decode_ns_per_hit: u64,
+    pub upload_ps_per_byte: u64,
+    pub peer_ps_per_byte: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct HostCosts {
+    pub cpu_ns_per_route: u64,
+}
+
+pub(super) fn validate_costs(devices: &[DeviceCosts], count: usize) -> Result<()> {
+    ensure!(
+        devices.len() == count,
+        "expected costs for {count} CUDA devices, got {}",
+        devices.len()
+    );
+    for (ordinal, costs) in devices.iter().enumerate() {
+        ensure!(
+            costs.prefill_ns_per_route != 0
+                && costs.decode_ns_per_hit != 0
+                && costs.upload_ps_per_byte != 0
+                && costs.peer_ps_per_byte != Some(0),
+            "CUDA device {ordinal} costs must be nonzero"
+        );
+        ensure!(
+            costs.peer_ps_per_byte.is_none() == (ordinal == 0),
+            "peer copy cost must be present for every CUDA device except GPU 0"
+        );
+    }
+    Ok(())
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct DeviceProfile {
@@ -29,10 +65,12 @@ pub(super) struct PcieLink {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Tuning {
     pub(super) full_prefill_pair_budget: u64,
-    pub(super) gpu_ns_per_route: usize,
+    pub(super) gpu_ns_per_route: u64,
+    pub(super) decode_ns_per_hit: u64,
     pub(super) dense_ns_per_token_visit: usize,
     pub(super) attention_ns_per_token_visit: usize,
-    pub(super) link_bytes_per_ns: usize,
+    pub(super) upload_ps_per_byte: u64,
+    pub(super) peer_ps_per_byte: u64,
 }
 
 impl Default for Tuning {
@@ -46,9 +84,11 @@ impl Tuning {
         Self {
             full_prefill_pair_budget: REFERENCE_PAIR_BUDGET as u64,
             gpu_ns_per_route: 5_000,
+            decode_ns_per_hit: 5_000,
             dense_ns_per_token_visit: 32_000,
             attention_ns_per_token_visit: 16_000,
-            link_bytes_per_ns: REFERENCE_LINK_BYTES_PER_NS,
+            upload_ps_per_byte: REFERENCE_LINK_PS_PER_BYTE,
+            peer_ps_per_byte: REFERENCE_LINK_PS_PER_BYTE,
         }
     }
 
@@ -57,16 +97,42 @@ impl Tuning {
         let lanes = u128::from(fp32_lanes_per_sm(profile.compute_capability));
         let compute = (u128::from(profile.sm_count) * lanes * u128::from(clock_khz)).max(1);
         let reference = Tuning::reference();
+        let gpu_ns_per_route = scale_ns(reference.gpu_ns_per_route.into(), compute);
+        let upload_ps_per_byte = 1_000u64.div_ceil(link_bytes_per_ns(profile.link));
         Self {
             full_prefill_pair_budget: saturating_u64(
                 REFERENCE_PAIR_BUDGET * compute / REFERENCE_COMPUTE,
             )
             .max(1),
-            gpu_ns_per_route: scale_ns(reference.gpu_ns_per_route, compute),
-            dense_ns_per_token_visit: scale_ns(reference.dense_ns_per_token_visit, compute),
-            attention_ns_per_token_visit: scale_ns(reference.attention_ns_per_token_visit, compute),
-            link_bytes_per_ns: link_bytes_per_ns(profile.link),
+            gpu_ns_per_route: saturating_u64(gpu_ns_per_route),
+            decode_ns_per_hit: saturating_u64(gpu_ns_per_route),
+            dense_ns_per_token_visit: saturating_usize(scale_ns(
+                reference.dense_ns_per_token_visit as u128,
+                compute,
+            )),
+            attention_ns_per_token_visit: saturating_usize(scale_ns(
+                reference.attention_ns_per_token_visit as u128,
+                compute,
+            )),
+            upload_ps_per_byte,
+            peer_ps_per_byte: upload_ps_per_byte,
         }
+    }
+
+    pub(super) fn costs(self, ordinal: usize) -> DeviceCosts {
+        DeviceCosts {
+            prefill_ns_per_route: self.gpu_ns_per_route,
+            decode_ns_per_hit: self.decode_ns_per_hit,
+            upload_ps_per_byte: self.upload_ps_per_byte,
+            peer_ps_per_byte: (ordinal != 0).then_some(self.peer_ps_per_byte),
+        }
+    }
+
+    pub(super) fn set_costs(&mut self, costs: &DeviceCosts) {
+        self.gpu_ns_per_route = costs.prefill_ns_per_route;
+        self.decode_ns_per_hit = costs.decode_ns_per_hit;
+        self.upload_ps_per_byte = costs.upload_ps_per_byte;
+        self.peer_ps_per_byte = costs.peer_ps_per_byte.unwrap_or_default();
     }
 }
 
@@ -77,19 +143,18 @@ pub(super) fn fp32_lanes_per_sm(compute_capability: (u32, u32)) -> u32 {
     }
 }
 
-fn scale_ns(base: usize, compute: u128) -> usize {
-    let scaled = (base as u128 * REFERENCE_COMPUTE).div_ceil(compute);
-    saturating_usize(scaled).max(1)
+fn scale_ns(base: u128, compute: u128) -> u128 {
+    (base * REFERENCE_COMPUTE).div_ceil(compute).max(1)
 }
 
-fn link_bytes_per_ns(link: Option<PcieLink>) -> usize {
+fn link_bytes_per_ns(link: Option<PcieLink>) -> u64 {
     let Some(link) = link else {
         return REFERENCE_LINK_BYTES_PER_NS;
     };
     let Some(per_lane) = link_per_lane(link.mega_transfers) else {
         return REFERENCE_LINK_BYTES_PER_NS;
     };
-    saturating_usize(
+    saturating_u64(
         REFERENCE_LINK_BYTES_PER_NS as u128 * u128::from(link.lanes) * per_lane / (8 * 985),
     )
     .max(1)
@@ -303,6 +368,75 @@ mod tests {
     }
 
     #[test]
+    fn device_costs_export_and_replace_only_expert_and_copy_tuning() {
+        let mut tuning = link_tuning(8_000, 8);
+        let reference = tuning;
+        assert_eq!(
+            tuning.costs(0),
+            DeviceCosts {
+                prefill_ns_per_route: 5_000,
+                decode_ns_per_hit: 5_000,
+                upload_ps_per_byte: 167,
+                peer_ps_per_byte: None,
+            }
+        );
+        assert_eq!(tuning.costs(1).peer_ps_per_byte, Some(167));
+        let updated = DeviceCosts {
+            prefill_ns_per_route: 123,
+            decode_ns_per_hit: 456,
+            upload_ps_per_byte: 7,
+            peer_ps_per_byte: Some(89),
+        };
+        tuning.set_costs(&updated);
+        assert_eq!(tuning.costs(1), updated);
+        assert_eq!(
+            tuning.full_prefill_pair_budget,
+            reference.full_prefill_pair_budget
+        );
+        assert_eq!(
+            tuning.dense_ns_per_token_visit,
+            reference.dense_ns_per_token_visit
+        );
+        assert_eq!(
+            tuning.attention_ns_per_token_visit,
+            reference.attention_ns_per_token_visit
+        );
+    }
+
+    #[test]
+    fn device_cost_validation_rejects_missing_and_zero_costs() {
+        let primary = Tuning::reference().costs(0);
+        let peer = Tuning::reference().costs(1);
+        assert!(validate_costs(&[primary.clone(), peer.clone()], 2).is_ok());
+        assert!(validate_costs(std::slice::from_ref(&primary), 2).is_err());
+        for costs in [
+            DeviceCosts {
+                prefill_ns_per_route: 0,
+                ..peer.clone()
+            },
+            DeviceCosts {
+                decode_ns_per_hit: 0,
+                ..peer.clone()
+            },
+            DeviceCosts {
+                upload_ps_per_byte: 0,
+                ..peer.clone()
+            },
+            DeviceCosts {
+                peer_ps_per_byte: Some(0),
+                ..peer.clone()
+            },
+            DeviceCosts {
+                peer_ps_per_byte: None,
+                ..peer.clone()
+            },
+        ] {
+            assert!(validate_costs(&[primary.clone(), costs], 2).is_err());
+        }
+        assert!(validate_costs(&[peer], 1).is_err());
+    }
+
+    #[test]
     fn tuning_scales_with_compute_capacity_without_reaching_zero() {
         let reference = Tuning::reference();
         let large = Tuning::derive(&profile(56, (6, 0), Some(1_480_000), None));
@@ -316,7 +450,7 @@ mod tests {
         assert!(large.gpu_ns_per_route > 2_215);
         assert!(large.dense_ns_per_token_visit > 14_170);
         assert!(large.attention_ns_per_token_visit > 7_085);
-        assert_eq!(large.link_bytes_per_ns, reference.link_bytes_per_ns);
+        assert_eq!(large.upload_ps_per_byte, reference.upload_ps_per_byte);
 
         let small = Tuning::derive(&profile(3, (6, 1), Some(1_468_000), None));
         assert_eq!(small.full_prefill_pair_budget, 4_026_531);
@@ -325,7 +459,7 @@ mod tests {
         assert_eq!(small.attention_ns_per_token_visit, 133_334);
         assert!(small.full_prefill_pair_budget < reference.full_prefill_pair_budget);
         assert!(small.gpu_ns_per_route > reference.gpu_ns_per_route);
-        assert_eq!(small.link_bytes_per_ns, reference.link_bytes_per_ns);
+        assert_eq!(small.upload_ps_per_byte, reference.upload_ps_per_byte);
 
         for tuning in [
             large,
@@ -336,7 +470,7 @@ mod tests {
             assert!(tuning.gpu_ns_per_route >= 1);
             assert!(tuning.dense_ns_per_token_visit >= 1);
             assert!(tuning.attention_ns_per_token_visit >= 1);
-            assert!(tuning.link_bytes_per_ns >= 1);
+            assert!(tuning.upload_ps_per_byte >= 1);
         }
     }
 
@@ -385,12 +519,12 @@ mod tests {
 
     #[test]
     fn link_bandwidth_scales_with_speed_and_width() {
-        assert_eq!(link_tuning(8_000, 8).link_bytes_per_ns, 6);
-        assert_eq!(link_tuning(8_000, 16).link_bytes_per_ns, 12);
-        assert_eq!(link_tuning(2_500, 16).link_bytes_per_ns, 3);
-        assert_eq!(link_tuning(16_000, 16).link_bytes_per_ns, 23);
-        assert_eq!(link_tuning(7_000, 16).link_bytes_per_ns, 6);
-        assert_eq!(link_tuning(8_000, 0).link_bytes_per_ns, 1);
+        assert_eq!(link_tuning(8_000, 8).upload_ps_per_byte, 167);
+        assert_eq!(link_tuning(8_000, 16).upload_ps_per_byte, 84);
+        assert_eq!(link_tuning(2_500, 16).upload_ps_per_byte, 334);
+        assert_eq!(link_tuning(16_000, 16).upload_ps_per_byte, 44);
+        assert_eq!(link_tuning(7_000, 16).upload_ps_per_byte, 167);
+        assert_eq!(link_tuning(8_000, 0).upload_ps_per_byte, 1_000);
     }
 
     #[cfg(unix)]

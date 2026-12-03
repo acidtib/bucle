@@ -13,7 +13,9 @@ Run these from the workspace root after
   verify and rewind, compared bit for bit with a ring that never wraps (about ten minutes on one
   card). Exits nonzero on a failed gate.
 - `tools/compare/bench.sh ROUNDS MODEL [BUCLE ...]`: the opencode prompt (8,451 tokens) with 128
-  decode steps, one card then two, alternating the binaries given. Exits nonzero when a run fails
+  decode steps, one card then two, alternating the binaries given. Each invocation gives every
+  binary that supports `--device-costs-file` one shared temporary cost profile, removed on exit,
+  so all builds in a run plan with the same costs. Exits nonzero when a run fails
   or prints no prefill or decode line. The prompt IDs default to
   `compare-output/bench/opencode.ids` (a local recording, not committed because it holds local
   paths); set `BENCH_IDS` to use another file.
