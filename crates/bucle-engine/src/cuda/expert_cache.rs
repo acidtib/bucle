@@ -797,8 +797,12 @@ struct Slot {
     content: Option<Key>,
     ready: Option<CudaEvent>,
     /// `ExpertCache::decode_tokens` when `ready` was recorded.
-    uploaded_token: u64,
+    uploaded_token: Option<u64>,
     released: Option<Arc<CudaEvent>>,
+}
+
+fn decode_upload_eligible(uploaded_token: Option<u64>, current: u64) -> bool {
+    uploaded_token.is_none_or(|token| current.saturating_sub(token) > 1)
 }
 
 struct Staging {
@@ -1930,7 +1934,7 @@ impl ExpertCache {
                         down: matrix(down_bytes)?,
                         content: None,
                         ready: None,
-                        uploaded_token: 0,
+                        uploaded_token: None,
                         released: None,
                     }));
                 }
@@ -1963,7 +1967,7 @@ impl ExpertCache {
                     down: matrix(*largest_down)?,
                     content: None,
                     ready: None,
-                    uploaded_token: 0,
+                    uploaded_token: None,
                     released: None,
                 }));
             }
@@ -2171,7 +2175,7 @@ impl ExpertCache {
                 .layers
                 .get(admission.key.0)
                 .with_context(|| format!("expert cache preload layer {}", admission.key.0))?;
-            cache.copy_expert(model, layer, admission.slot, admission.key)?;
+            cache.copy_expert(model, layer, admission.slot, admission.key, false)?;
             cache.policy.install(admission)?;
         }
         Ok(cache)
@@ -2359,7 +2363,7 @@ impl ExpertCache {
                     down: matrix(down)?,
                     content: None,
                     ready: None,
-                    uploaded_token: 0,
+                    uploaded_token: None,
                     released: None,
                 };
                 ring.positions.push(self.staged.len());
@@ -2417,7 +2421,7 @@ impl ExpertCache {
                 down: matrix(down)?,
                 content: None,
                 ready: None,
-                uploaded_token: 0,
+                uploaded_token: None,
                 released: None,
             });
             self.policy.restore(index, class)?;
@@ -2438,7 +2442,7 @@ impl ExpertCache {
                 .layers
                 .get(admission.key.0)
                 .context("refilled expert layer")?;
-            self.upload(model, layer, admission)?;
+            self.upload(model, layer, admission, true)?;
             uploaded += 1;
         }
         Ok(uploaded)
@@ -2566,14 +2570,13 @@ impl ExpertCache {
                     };
                     let ready = if key.is_some() && key == slot.content {
                         match &slot.ready {
-                            Some(_) if slot.uploaded_token + 1 >= current => false,
-                            Some(ready) => {
+                            Some(ready) if decode_upload_eligible(slot.uploaded_token, current) => {
                                 if !ready.try_is_complete()? {
                                     wait(slot.device, ready)?;
                                 }
                                 true
                             }
-                            None => false,
+                            _ => false,
                         }
                     } else {
                         false
@@ -2680,7 +2683,7 @@ impl ExpertCache {
                 .layers
                 .get(admission.key.0)
                 .context("decode admission layer")?;
-            let bytes = self.copy_expert(model, layer, admission.slot, admission.key)?;
+            let bytes = self.copy_expert(model, layer, admission.slot, admission.key, true)?;
             self.stats.uploads += 1;
             self.stats.upload_bytes += bytes;
         }
@@ -2962,13 +2965,19 @@ impl ExpertCache {
         admissions: Vec<Admission>,
     ) -> Result<()> {
         for admission in admissions {
-            self.upload(model, layer, admission)?;
+            self.upload(model, layer, admission, false)?;
         }
         Ok(())
     }
 
-    fn upload(&mut self, model: &Model, layer: &Layer, admission: Admission) -> Result<()> {
-        let bytes = self.copy_expert(model, layer, admission.slot, admission.key)?;
+    fn upload(
+        &mut self,
+        model: &Model,
+        layer: &Layer,
+        admission: Admission,
+        during_decode: bool,
+    ) -> Result<()> {
+        let bytes = self.copy_expert(model, layer, admission.slot, admission.key, during_decode)?;
         self.stats.uploads += 1;
         self.stats.upload_bytes += bytes;
         self.policy.install(admission)
@@ -3263,7 +3272,7 @@ impl ExpertCache {
         key: Key,
     ) -> Result<usize> {
         let slot = *self.staged.get(position).context("prefill staging slot")?;
-        self.copy_expert(model, layer, slot, key)?;
+        self.copy_expert(model, layer, slot, key, false)?;
         *self
             .staged_keys
             .get_mut(position)
@@ -3355,7 +3364,7 @@ impl ExpertCache {
             let expert = group.expert;
             let routes = group.routes.len();
             group.cache_slot = Some(slot);
-            self.copy_expert(model, layer, slot, (layer_index, expert))?;
+            self.copy_expert(model, layer, slot, (layer_index, expert), false)?;
             if let Some(entry) = self.staged_keys.get_mut(position) {
                 *entry = Some(((layer_index, expert), clock));
             }
@@ -3363,6 +3372,10 @@ impl ExpertCache {
             self.stats.staged_routes += routes;
         }
         Ok(())
+    }
+
+    fn upload_token(&self, during_decode: bool) -> Option<u64> {
+        during_decode.then_some(self.decode_tokens)
     }
 
     /// Copies one expert from the pinned mirror (or the fallback staging buffers).
@@ -3373,8 +3386,10 @@ impl ExpertCache {
         layer: &Layer,
         slot_index: usize,
         key: Key,
+        during_decode: bool,
     ) -> Result<usize> {
-        let copied = self.copy_expert_bytes(model, layer, slot_index, key);
+        let token = self.upload_token(during_decode);
+        let copied = self.copy_expert_bytes(model, layer, slot_index, key, token);
         if copied.is_err() {
             self.forget_slot(slot_index);
         }
@@ -3401,8 +3416,8 @@ impl ExpertCache {
         layer: &Layer,
         slot_index: usize,
         key: Key,
+        token: Option<u64>,
     ) -> Result<usize> {
-        let token = self.decode_tokens;
         let slot = self
             .slots
             .get_mut(slot_index)
@@ -4171,6 +4186,25 @@ mod tests {
             route_ns,
             stats: CacheStats::default(),
         }
+    }
+
+    #[test]
+    fn preload_and_prefill_uploads_are_eligible_on_the_next_decode_snapshot() {
+        let mut cache = cost_cache(Vec::new(), Vec::new());
+        assert!(decode_upload_eligible(cache.upload_token(false), 1));
+
+        cache.decode_tokens = 7;
+        assert!(decode_upload_eligible(cache.upload_token(false), 8));
+    }
+
+    #[test]
+    fn decode_uploads_wait_one_full_token_before_becoming_eligible() {
+        let mut cache = cost_cache(Vec::new(), Vec::new());
+        cache.decode_tokens = 7;
+        let uploaded = cache.upload_token(true);
+        assert!(!decode_upload_eligible(uploaded, 7));
+        assert!(!decode_upload_eligible(uploaded, 8));
+        assert!(decode_upload_eligible(uploaded, 9));
     }
 
     #[test]
@@ -5330,7 +5364,7 @@ mod tests {
                 down: matrix()?,
                 content: Some(content),
                 ready: None,
-                uploaded_token: 0,
+                uploaded_token: None,
                 released: None,
             }))
         };
@@ -5475,7 +5509,7 @@ mod tests {
                 down: expert_matrix(down, (hidden, width))?,
                 content: Some((0, cached)),
                 ready: None,
-                uploaded_token: 0,
+                uploaded_token: None,
                 released: None,
             })],
             kv_loan: None,
