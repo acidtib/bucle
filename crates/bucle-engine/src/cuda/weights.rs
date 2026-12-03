@@ -192,6 +192,10 @@ pub(super) fn repackable(width: usize) -> bool {
     width.is_multiple_of(128)
 }
 
+fn nv4_factor_start(rows: usize, width: usize) -> usize {
+    (rows * (width / 2 + width / 16)).next_multiple_of(4)
+}
+
 /// Rewrite sidecar NVFP4 rows (FP32 factor, then 9-byte blocks of one E4M3 scale and
 /// eight packed bytes) as all packed values row-major, then all scale bytes, then one
 /// FP32 factor per row, for the `nv4r` kernels. The output has the same size.
@@ -199,11 +203,14 @@ fn repack_nv4(raw: &[u8], width: usize, rows: usize, out: &mut [u8]) -> Result<(
     let blocks = width / 16;
     let row_bytes = 4 + blocks * 9;
     ensure!(
-        width.is_multiple_of(16) && raw.len() == rows * row_bytes && out.len() == raw.len(),
+        width.is_multiple_of(16)
+            && raw.len() == rows * row_bytes
+            && out.len() == raw.len().next_multiple_of(4),
         "NVFP4 repack shape mismatch"
     );
-    let (values, rest) = out.split_at_mut(rows * width / 2);
-    let (scales, factors) = rest.split_at_mut(rows * blocks);
+    let values_len = rows * width / 2;
+    let (values, rest) = out.split_at_mut(values_len);
+    let (scales, factors) = rest.split_at_mut(nv4_factor_start(rows, width) - values_len);
     for (((row, values), scales), factor) in raw
         .chunks_exact(row_bytes)
         .zip(values.chunks_exact_mut(width / 2))
@@ -253,9 +260,9 @@ fn repack_mx8(raw: &[u8], width: usize, rows: usize, out: &mut [u8]) -> Result<(
 /// Bytes of an expert matrix once repacked, including any added FP32 row factors.
 pub(super) fn repacked_len(kind: Kind, raw_len: usize, rows: usize) -> usize {
     match kind {
-        Kind::GgmlNv4 | Kind::Iq2Xxs | Kind::Iq2Xs | Kind::Iq2S | Kind::Iq3Xxs => {
-            raw_len + 4 * rows
-        }
+        Kind::Nv4 => raw_len.next_multiple_of(4),
+        Kind::GgmlNv4 => raw_len.next_multiple_of(4) + 4 * rows,
+        Kind::Iq2Xxs | Kind::Iq2Xs | Kind::Iq2S | Kind::Iq3Xxs => raw_len + 4 * rows,
         _ => raw_len,
     }
 }
@@ -299,7 +306,7 @@ fn repack_ggml_nv4(
         "GGML NVFP4 repack shape mismatch"
     );
     let (values, rest) = out.split_at_mut(rows * width / 2);
-    let (scales, factors) = rest.split_at_mut(rows * width / 16);
+    let (scales, factors) = rest.split_at_mut(nv4_factor_start(rows, width) - rows * width / 2);
     for (block, (values, scales)) in raw.as_chunks::<36>().0.iter().zip(
         values
             .as_chunks_mut::<32>()

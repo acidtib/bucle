@@ -591,6 +591,10 @@ __device__ float e4m3_over_256(uint byte) {
         static_cast<unsigned short>(((byte & 0x80u) << 8) | ((byte & 0x7Fu) << 7))));
 }
 
+__device__ size_t nv4_factor_start(uint width, uint stored) {
+    return (size_t(stored) * (width / 2 + width / 16) + 3) & ~size_t(3);
+}
+
 // Native NVFP4 repacked by the host (kind 5): packed values row-major (two per byte, low
 // nibble first), then one E4M3 scale byte per 16 values, then one FP32 expert factor
 // per row. Each lane reads 4 bytes (8 values) per step; the block dot is scaled per
@@ -607,7 +611,7 @@ __device__ void project_nv4r(const char *weights, const float *input, float *out
     const unsigned char *scales = reinterpret_cast<const unsigned char *>(weights) +
                                   size_t(stored) * (width / 2) + size_t(row_id) * (width / 16);
     const float factor = __ldg(reinterpret_cast<const float *>(
-        weights + size_t(stored) * (width / 2 + width / 16)) + row_id);
+        weights + nv4_factor_start(width, stored)) + row_id);
     float sums[tile] = {};
     #pragma unroll 2
     for (uint chunk = lane; chunk < chunks; chunk += warp) {
@@ -1653,7 +1657,8 @@ __device__ void project_tiled(const char *weights, const float *input, float *ou
         if (row >= rows) continue;
         float factor =
             format == format_nv4
-                ? __ldg(reinterpret_cast<const float *>(weights + size_t(stored) * (width / 2 + width / 16)) + row)
+                ? __ldg(reinterpret_cast<const float *>(
+                      weights + nv4_factor_start(width, stored)) + row)
                 : 1.0f;
         if (iq_expert<format>)
             factor = __ldg(reinterpret_cast<const float *>(weights) + row);
@@ -1882,15 +1887,8 @@ __device__ void project_tiled_dp4a(const char *weights, const signed char *codes
         if (r >= rows) continue;
         float factor = 1.0f;
         if (format == format_nv4) {
-            const size_t offset = size_t(stored) * (width / 2 + width / 16) + size_t(r) * 4;
-            if (offset % 4 == 0) {
-                factor = __ldg(reinterpret_cast<const float *>(weights + offset));
-            } else {
-                // An odd number of rows with only 32-column alignment can place
-                // the factor plane at a two-byte boundary.
-                const auto *halves = reinterpret_cast<const uint16_t *>(weights + offset);
-                factor = __uint_as_float(uint(__ldg(halves)) | (uint(__ldg(halves + 1)) << 16));
-            }
+            factor = __ldg(reinterpret_cast<const float *>(
+                weights + nv4_factor_start(width, stored)) + r);
         } else if (iq_expert<format>) {
             factor = __ldg(reinterpret_cast<const float *>(weights) + r);
         }
