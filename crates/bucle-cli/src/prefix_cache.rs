@@ -336,27 +336,45 @@ fn write_file(
 struct Reader<R: Read> {
     inner: R,
     digest: Sha256,
+    remaining: u64,
 }
 
 impl<R: Read> Reader<R> {
     fn bytes(&mut self, len: usize) -> Result<Vec<u8>> {
-        let mut bytes = vec![0; len];
+        let len = u64::try_from(len).context("a length runs past the end of the file")?;
+        ensure!(
+            len <= self.remaining,
+            "a length runs past the end of the file"
+        );
+        let mut bytes = vec![0; usize::try_from(len)?];
         self.inner.read_exact(&mut bytes)?;
         self.digest.update(&bytes);
+        self.remaining -= len;
         Ok(bytes)
     }
 
     fn word(&mut self) -> Result<u64> {
+        ensure!(
+            self.remaining >= 8,
+            "a length runs past the end of the file"
+        );
         let mut bytes = [0; 8];
         self.inner.read_exact(&mut bytes)?;
         self.digest.update(bytes);
+        self.remaining -= 8;
         Ok(u64::from_le_bytes(bytes))
     }
 
     /// A count or length, bounded by what is left in the file.
-    fn size(&mut self, left: u64) -> Result<usize> {
+    fn size(&mut self, unit: u64) -> Result<usize> {
         let size = self.word()?;
-        ensure!(size <= left, "a length runs past the end of the file");
+        let bytes = size
+            .checked_mul(unit)
+            .context("a length runs past the end of the file")?;
+        ensure!(
+            bytes <= self.remaining,
+            "a length runs past the end of the file"
+        );
         Ok(usize::try_from(size)?)
     }
 }
@@ -382,14 +400,19 @@ fn read_file(path: &Path, identity: &[u8; 32], tokens: &[usize]) -> Result<Prefi
     let mut reader = Reader {
         inner: BufReader::with_capacity(1 << 20, (&file).take(body - 32)),
         digest: Sha256::new(),
+        remaining: body - 32,
     };
     ensure!(reader.bytes(8)? == MAGIC, "not a bucle prefix file");
     ensure!(
         reader.bytes(32)? == identity,
         "saved for another model or build"
     );
-    let count = reader.size(body / 4)?;
-    let saved = reader.bytes(4 * count)?;
+    let count = reader.size(4)?;
+    let saved = reader.bytes(
+        count
+            .checked_mul(4)
+            .context("a length runs past the end of the file")?,
+    )?;
     let matches = count == tokens.len()
         && saved
             .as_chunks::<4>()
@@ -408,14 +431,14 @@ fn read_file(path: &Path, identity: &[u8; 32], tokens: &[usize]) -> Result<Prefi
         "position {position} does not match its {} tokens",
         tokens.len()
     );
-    let shape_len = reader.size(body / 8)?;
+    let shape_len = reader.size(8)?;
     let shape = (0..shape_len)
         .map(|_| reader.word())
         .collect::<Result<Vec<_>>>()?;
-    let blob_count = reader.size(body / 8)?;
-    let mut blobs = Vec::with_capacity(blob_count);
+    let blob_count = reader.size(8)?;
+    let mut blobs = Vec::new();
     for _ in 0..blob_count {
-        let len = reader.size(body)?;
+        let len = reader.size(1)?;
         blobs.push(reader.bytes(len)?);
     }
     let mut rest = [0; 1];
@@ -580,6 +603,101 @@ mod tests {
             .map(|e| e.to_string());
         assert!(
             error.as_deref().is_some_and(|e| e.contains("position")),
+            "{error:?}"
+        );
+        fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    fn crafted_prefix(identity: &[u8; 32], tokens: &[usize], shape: &[u64]) -> Result<Vec<u8>> {
+        let mut content = Vec::new();
+        content.extend_from_slice(MAGIC);
+        content.extend_from_slice(identity);
+        content.extend_from_slice(&u64::try_from(tokens.len())?.to_le_bytes());
+        for &token in tokens {
+            content.extend_from_slice(&u32::try_from(token)?.to_le_bytes());
+        }
+        content.extend_from_slice(&u64::try_from(tokens.len())?.to_le_bytes());
+        content.extend_from_slice(&u64::try_from(shape.len())?.to_le_bytes());
+        for word in shape {
+            content.extend_from_slice(&word.to_le_bytes());
+        }
+        Ok(content)
+    }
+
+    fn sealed(content: Vec<u8>) -> Result<Vec<u8>> {
+        let body = u64::try_from(content.len())?
+            .checked_add(32)
+            .context("crafted file body")?;
+        let mut file = content;
+        file.extend_from_slice(&[0; 32]);
+        file.extend_from_slice(TRAILER);
+        file.extend_from_slice(&body.to_le_bytes());
+        Ok(file)
+    }
+
+    fn length_error(path: &Path, identity: &[u8; 32], tokens: &[usize]) -> Option<String> {
+        read_file(path, identity, tokens)
+            .err()
+            .map(|error| error.to_string())
+    }
+
+    #[test]
+    fn blob_count_past_the_bytes_left_is_rejected_before_reading() -> Result<()> {
+        let dir = temp_dir("count")?;
+        let cache = cache(&dir, 64)?;
+        let tokens = vec![7; 3];
+        let shape = state().shape;
+        let pad = 1 << 20;
+        let pad_bytes = u64::try_from(pad)?;
+        let mut content = crafted_prefix(&cache.identity, &tokens, &shape)?;
+        let body = u64::try_from(content.len())?
+            .checked_add(8)
+            .and_then(|length| length.checked_add(pad_bytes))
+            .and_then(|length| length.checked_add(32))
+            .context("crafted body length")?;
+        content.extend_from_slice(&(body / 8).to_le_bytes());
+        content.resize(content.len() + pad, 0);
+        let path = dir.join("count.prefix");
+        fs::write(&path, sealed(content)?)?;
+        let error = length_error(&path, &cache.identity, &tokens);
+        assert!(
+            error
+                .as_deref()
+                .is_some_and(|error| error.contains("runs past the end of the file")),
+            "{error:?}"
+        );
+        fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn blob_length_past_the_bytes_left_is_rejected_before_reading() -> Result<()> {
+        let dir = temp_dir("length")?;
+        let cache = cache(&dir, 64)?;
+        let tokens = vec![7; 3];
+        let shape = state().shape;
+        let pad = 1 << 20;
+        let mut content = crafted_prefix(&cache.identity, &tokens, &shape)?;
+        content.extend_from_slice(&1u64.to_le_bytes());
+        let length_at = content.len();
+        content.extend_from_slice(&0u64.to_le_bytes());
+        content.resize(content.len() + pad, 0);
+        let body = u64::try_from(content.len())?
+            .checked_add(32)
+            .context("crafted body length")?;
+        let length_at_end = length_at.checked_add(8).context("blob length field")?;
+        content
+            .get_mut(length_at..length_at_end)
+            .context("blob length field")?
+            .copy_from_slice(&body.to_le_bytes());
+        let path = dir.join("length.prefix");
+        fs::write(&path, sealed(content)?)?;
+        let error = length_error(&path, &cache.identity, &tokens);
+        assert!(
+            error
+                .as_deref()
+                .is_some_and(|error| error.contains("runs past the end of the file")),
             "{error:?}"
         );
         fs::remove_dir_all(&dir)?;
