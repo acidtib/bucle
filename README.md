@@ -17,7 +17,8 @@ on Pascal GPUs.
 
 ## Speed
 
-UD-Q4_K_XL, 8,451-token prompt, then 128 tokens. Tokens per second:
+Tokens per second with UD-Q4_K_XL. Prefill reads an 8,451-token prompt (opencode's system prompt
+and tools); decode generates 128 tokens after it.
 
 | GPU | VRAM | Prefill 1x | Prefill 2x | Decode 1x | Decode 2x |
 |---|---:|---:|---:|---:|---:|
