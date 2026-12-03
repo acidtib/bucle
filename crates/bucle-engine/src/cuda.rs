@@ -1043,6 +1043,18 @@ struct Handoff {
     expert_begin: Instant,
 }
 
+fn needs_output_hidden(tracing: bool, has_drafter_taps: bool) -> bool {
+    !tracing || has_drafter_taps
+}
+
+fn validate_token_ids(ids: &[usize], vocab: usize) -> Result<()> {
+    ensure!(
+        ids.iter().all(|&id| id < vocab),
+        "token ID outside unpadded vocabulary"
+    );
+    Ok(())
+}
+
 /// Copies `rows` into the drafter's buffer if the drafter taps visit `tap`.
 fn capture(
     device: &Device,
@@ -1846,8 +1858,11 @@ impl<'a> CudaState<'a> {
                 .context("checkpoint convolution history")?;
             stream.memcpy_htod(saved, history)?;
         }
-        if let (Some(drafter), Some(saved)) = (&mut self.drafter, &checkpoint.drafter) {
-            drafter.restore(saved);
+        if let Some(drafter) = &mut self.drafter {
+            match &checkpoint.drafter {
+                Some(saved) => drafter.restore(saved),
+                None => drafter.reset(),
+            }
         }
         if let Some(cache) = self.stage.expert_cache.as_mut() {
             cache.restart_at(position);
@@ -1929,6 +1944,7 @@ impl<'a> CudaState<'a> {
         let Some(drafter) = &self.drafter else {
             bail!("no DSpark drafter attached");
         };
+        validate_token_ids(&[anchor], self.model.config.vocab)?;
         if !drafter.can_draft() {
             return Ok(Vec::new());
         }
@@ -2139,10 +2155,7 @@ impl<'a> CudaState<'a> {
             "distributed K/V attention is unusable after an enqueue failure"
         );
         let pages = self.context.for_call(self.position, ids.len())?;
-        ensure!(
-            ids.iter().all(|&id| id < self.model.config.vocab),
-            "token ID outside unpadded vocabulary"
-        );
+        validate_token_ids(ids, self.model.config.vocab)?;
         check_route_coverage(self.forced_routes.as_ref(), self.position + ids.len())?;
         self.save_rings_before(ids.len())?;
         if pages > self.context.pages {
@@ -3513,9 +3526,11 @@ impl<'a> CudaState<'a> {
         if let (Some(dest), Some(rows)) = (&mut self.recorded_routes, recorded) {
             dest.extend(rows.into_iter().flatten());
         }
+        let needs_output = needs_output_hidden(trace.is_some(), !taps.is_empty());
         if let Some(trace) = trace {
             output.trace.extend(trace);
-        } else {
+        }
+        if needs_output {
             let start = timing.event(device)?;
             let sources = Sources {
                 stack: &stack,

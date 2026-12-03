@@ -437,6 +437,7 @@ impl Dspark {
     pub(super) fn reset(&mut self) {
         self.context = 0;
         self.written = 0;
+        self.feature.fill(0.0);
     }
 
     /// Whether `rows` more context tokens, plus a draft block, would pass the K/V.

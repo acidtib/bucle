@@ -163,6 +163,102 @@ pub(super) fn device() -> Result<Option<Device>> {
 }
 
 #[test]
+fn trace_requires_output_hidden_for_drafter_taps() {
+    assert!(!needs_output_hidden(true, false));
+    assert!(needs_output_hidden(true, true));
+    assert!(needs_output_hidden(false, false));
+    assert!(needs_output_hidden(false, true));
+}
+
+#[test]
+fn token_validation_rejects_ids_outside_unpadded_vocabulary() -> Result<()> {
+    validate_token_ids(&[0, 4], 5)?;
+    for id in [5, usize::MAX] {
+        let error = validate_token_ids(&[id], 5).unwrap_err();
+        assert_eq!(error.to_string(), "token ID outside unpadded vocabulary");
+    }
+    assert!(validate_token_ids(&[0, 5], 5).is_err());
+    Ok(())
+}
+
+fn drafter_test_models() -> Result<(Model, std::path::PathBuf)> {
+    let target =
+        std::env::var_os("BUCLE_TEST_MODEL").context("set BUCLE_TEST_MODEL to the GGUF")?;
+    let draft = std::env::var_os("BUCLE_TEST_DRAFT").context("set BUCLE_TEST_DRAFT to the GGUF")?;
+    Ok((Model::load(target)?, draft.into()))
+}
+
+#[test]
+#[ignore = "requires BUCLE_TEST_MODEL, BUCLE_TEST_DRAFT and a CUDA device"]
+fn draft_rejects_out_of_range_anchors_even_when_exhausted() -> Result<()> {
+    let (model, draft) = drafter_test_models()?;
+    let mut state = CudaState::new(&model, 16, false)?;
+    state.attach_drafter(&draft)?;
+    state
+        .drafter
+        .as_mut()
+        .context("missing drafter")?
+        .cap_context(1);
+    state.prefill_last(&[13225, 11])?;
+    assert!(state.draft(model.config.vocab - 1, 1)?.is_empty());
+    for anchor in [model.config.vocab, usize::MAX] {
+        let error = state.draft(anchor, 1).unwrap_err();
+        assert_eq!(error.to_string(), "token ID outside unpadded vocabulary");
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires BUCLE_TEST_MODEL, BUCLE_TEST_DRAFT and a CUDA device"]
+fn trace_and_prefill_feed_the_same_drafter_context() -> Result<()> {
+    let (model, draft) = drafter_test_models()?;
+    let mut state = CudaState::new(&model, 16, false)?;
+    state.attach_drafter(&draft)?;
+    let prompt = [13225, 11, 2375];
+    state.prefill_last(&prompt)?;
+    let expected = state.drafter.as_ref().context("missing drafter")?.saved();
+    let drafts = state.draft(0, 2)?;
+    assert_eq!(expected.0, prompt.len());
+    assert!(!drafts.is_empty());
+
+    state.reset()?;
+    let trace = state.trace(&prompt)?;
+    assert_eq!(trace.len(), prompt.len());
+    let actual = state.drafter.as_ref().context("missing drafter")?.saved();
+    assert!(actual == expected, "trace fed different drafter features");
+    assert_eq!(state.draft(0, 2)?, drafts);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires BUCLE_TEST_MODEL, BUCLE_TEST_DRAFT and a CUDA device"]
+fn rewind_to_checkpoint_before_drafter_attachment_restores_empty_context() -> Result<()> {
+    let (model, draft) = drafter_test_models()?;
+    let mut state = CudaState::new(&model, 16, false)?;
+    state.checkpoint()?;
+    state.attach_drafter(&draft)?;
+    let empty = state.drafter.as_ref().context("missing drafter")?.saved();
+    let prompt = [13225, 11, 2375];
+    let expected = state.prefill_last(&prompt)?;
+
+    state.rewind()?;
+    let restored = state.drafter.as_ref().context("missing drafter")?.saved();
+    assert!(
+        restored == empty,
+        "rewind did not clear the drafter context"
+    );
+    let actual = state.prefill_last(&prompt)?;
+    assert!(
+        actual
+            .iter()
+            .map(|v| v.to_bits())
+            .eq(expected.iter().map(|v| v.to_bits())),
+        "replaying the prompt after rewind changed logits"
+    );
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires the Inkling 2 Mini GGUF and a CUDA device"]
 fn cached_decode_is_bit_deterministic() -> Result<()> {
     let path = std::env::var_os("BUCLE_TEST_MODEL").context("set BUCLE_TEST_MODEL to the GGUF")?;
