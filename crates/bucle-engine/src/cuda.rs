@@ -212,7 +212,8 @@ use decode_hits::{DecodeHits, Message as DecodeMessage, VisitRing};
 use device::{Device, THREADS, grid, launch};
 pub use expert_cache::PoolDevice;
 use expert_cache::{
-    Admission, CacheStats, ExpertCache, HitBuffers, PrefillLease, PrefillProgress, PrefillWork,
+    Admission, CacheStats, ExpertCache, ExpertCachePlan, HitBuffers, PolicySlots, PrefillLease,
+    PrefillProgress, PrefillWork,
 };
 use experts::{ExpertWeights, ExpertWork};
 use kv_pages::{PeerAttention, PeerSlot, Placement};
@@ -1132,6 +1133,7 @@ pub struct CudaState<'a> {
     context: ContextCapacity<'static>,
     kv_plan: KvPlan,
     placement: Placement,
+    balanced_experts: Option<(ExpertCachePlan, PolicySlots)>,
     kv_bytes_per_token: usize,
     forced_routes: Option<Routes>,
     greedy_logits: Option<Vector>,
@@ -1211,6 +1213,50 @@ impl<'a> CudaState<'a> {
             .collect::<Vec<_>>();
         if let Some(cache) = &mut self.stage.expert_cache {
             cache.set_costs(devices, &layers)?;
+        }
+        if let Some((plan, current)) = &mut self.balanced_experts {
+            let pool = &self.stage.pool;
+            let policy = plan.policy(pool, &self.placement, devices)?;
+            if policy.should_replace(self.stage.expert_cache.as_ref().map(|_| &*current)) {
+                for device in pool.devices() {
+                    device.stream.synchronize()?;
+                }
+                drop(self.stage.decode_hits.take());
+                self.stage.expert_buffers = [None, None];
+                drop(self.stage.expert_cache.take());
+                for device in pool.devices() {
+                    device.stream.synchronize()?;
+                }
+                let model = self.model;
+                let position = self.position;
+                let build = |slots: &PolicySlots| -> Result<(ExpertCache, DecodeHits)> {
+                    let mut cache = ExpertCache::new(pool, model, plan, slots)
+                        .context("rebuild balanced CUDA expert cache")?;
+                    cache.set_costs(devices, &layers)?;
+                    cache.restart_at(position);
+                    let decode_hits = cache
+                        .decode_hits(pool, model)
+                        .context("rebuild balanced CUDA decode hits")?;
+                    pool.primary().stream.synchronize()?;
+                    Ok((cache, decode_hits))
+                };
+                let (cache, decode_hits) = match build(&policy) {
+                    Ok(built) => {
+                        *current = policy;
+                        built
+                    }
+                    Err(error) => {
+                        for device in pool.devices() {
+                            device.stream.synchronize()?;
+                        }
+                        build(current).with_context(|| {
+                            format!("restore the previous CUDA expert cache after: {error:#}")
+                        })?
+                    }
+                };
+                self.stage.expert_cache = Some(cache);
+                self.stage.decode_hits = Some(decode_hits);
+            }
         }
         self.stage.pool.set_costs(devices);
         Ok(())
@@ -1503,9 +1549,14 @@ impl<'a> CudaState<'a> {
             })
             .collect::<Result<_>>()?;
         device.stream.synchronize()?;
-        let expert_cache = cache_enabled
-            .then(|| ExpertCache::new(&pool, model, budgets, loans, reserved_host_kv, &placement))
-            .transpose()?;
+        let (expert_cache, balanced_experts) = if cache_enabled {
+            let plan = ExpertCachePlan::new(model, budgets, loans, reserved_host_kv)?;
+            let policy = plan.policy(&pool, &placement, &[])?;
+            let cache = ExpertCache::new(&pool, model, &plan, &policy)?;
+            (Some(cache), policy.balanced.then_some((plan, policy)))
+        } else {
+            (None, None)
+        };
         let decode_hits = expert_cache
             .as_ref()
             .map(|cache| cache.decode_hits(&pool, model))
@@ -1543,6 +1594,7 @@ impl<'a> CudaState<'a> {
             context,
             kv_plan: plan,
             placement,
+            balanced_experts,
             kv_bytes_per_token,
             forced_routes: None,
             greedy_logits: None,
