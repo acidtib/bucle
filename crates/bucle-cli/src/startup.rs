@@ -14,8 +14,9 @@ use clap::Args;
 use cudarc::driver::{CudaContext, sys::CUdevice_attribute};
 
 use crate::{
+    device_costs::{self, DeviceCostsArgs},
     hub::{self, Role},
-    prefix_cache::PrefixCache,
+    prefix_cache::{self, PrefixCache},
     session::Session,
 };
 
@@ -100,6 +101,8 @@ pub(crate) struct ModelArgs {
                 for generation."
     )]
     loopcd: Option<f32>,
+    #[command(flatten)]
+    pub(crate) device_costs: DeviceCostsArgs,
 }
 
 /// Saved system and tools prefixes (#71).
@@ -118,17 +121,9 @@ pub(crate) struct PrefixCacheArgs {
 }
 
 fn default_prefix_dir() -> Result<PathBuf> {
-    let var = |name| std::env::var_os(name).filter(|value| !value.is_empty());
-    let root = if let Some(cache) = var("XDG_CACHE_HOME") {
-        PathBuf::from(cache)
-    } else if let Some(home) = var("HOME") {
-        PathBuf::from(home).join(".cache")
-    } else if let Some(local) = var("LOCALAPPDATA") {
-        PathBuf::from(local)
-    } else {
-        anyhow::bail!("set --prefix-cache-dir, XDG_CACHE_HOME or HOME for saved prefixes");
-    };
-    Ok(root.join("bucle").join("prefix"))
+    prefix_cache::bucle_cache_dir()
+        .context("set --prefix-cache-dir, XDG_CACHE_HOME or HOME for saved prefixes")
+        .map(|root| root.join("prefix"))
 }
 
 pub(crate) fn with_session(
@@ -153,6 +148,10 @@ pub(crate) fn with_session(
     if let Some(draft) = &draft {
         ensure!(draft.is_file(), "missing DSpark GGUF: {}", draft.display());
     }
+    let files: Vec<&std::path::Path> = std::iter::once(model_path.as_path())
+        .chain(args.experts.as_deref())
+        .chain(draft.as_deref())
+        .collect();
     let tokenizer = Tokenizer::load(&model_path)?;
     let template = ChatTemplate::new(tokenizer.chat_template())?;
     let format = args.kv_format.into();
@@ -201,6 +200,7 @@ pub(crate) fn with_session(
             );
         }
     }
+    device_costs::resolve(&args.device_costs, &mut state, &model, &files);
     print_expert_pool(&state, &model, args.attn_format, args.prefill_activations)?;
     let mut session = Session::new(state, tokenizer, template, context, draft.is_some());
     if !prefix_args.no_prefix_cache && prefix_args.prefix_cache_mib == 0 {
@@ -211,10 +211,6 @@ pub(crate) fn with_session(
             Some(dir) => dir.clone(),
             None => default_prefix_dir()?,
         };
-        let files: Vec<&std::path::Path> = std::iter::once(model_path.as_path())
-            .chain(args.experts.as_deref())
-            .chain(draft.as_deref())
-            .collect();
         // Everything else the stored rows depend on. Tail skip is decode-only and the
         // engine checks the context-dependent ring sizes itself.
         let settings = format!(

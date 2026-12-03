@@ -25,7 +25,7 @@ use super::{
     host_memory::{GIB, HostMemory, plan_mirror},
     kv_pages::Placement,
     pool::{PeerAccess, Pool},
-    profile::Tuning,
+    profile::{DeviceCosts, Tuning},
     weights::{KIND_Q8_REPACKED, Matrix, repack_expert_part, repackable, repacked_len},
 };
 
@@ -65,6 +65,7 @@ pub(super) struct PrefillWork<'a> {
     pub(super) page_rows: usize,
     pub(super) position: usize,
     pub(super) tokens: usize,
+    pub(super) width: usize,
 }
 
 impl PrefillWork<'_> {
@@ -123,8 +124,34 @@ struct StreamLoad {
     bytes: usize,
     routes: usize,
     tuning: Tuning,
+    tokens: usize,
+    row_bytes: usize,
     /// Free staging positions, in reverse eviction order.
     free: Vec<usize>,
+}
+
+fn copy_ns(bytes: usize, ps_per_byte: u64) -> u128 {
+    (bytes as u128 * u128::from(ps_per_byte)).div_ceil(1_000)
+}
+
+impl StreamLoad {
+    fn finish_ns(&self, ordinal: usize, bytes: usize, routes: usize) -> u128 {
+        let routes = self.routes.saturating_add(routes);
+        let upload = copy_ns(
+            self.bytes.saturating_add(bytes),
+            self.tuning.upload_ps_per_byte,
+        );
+        let peer = if ordinal != 0 && routes != 0 {
+            let bytes = self
+                .row_bytes
+                .saturating_mul(self.tokens.saturating_add(routes));
+            copy_ns(bytes, self.tuning.peer_ps_per_byte)
+        } else {
+            0
+        };
+        let compute = routes as u128 * u128::from(self.tuning.gpu_ns_per_route);
+        (self.visit_ns as u128 + upload + peer).saturating_add(compute)
+    }
 }
 
 fn stream_device(
@@ -137,11 +164,7 @@ fn stream_device(
         .iter()
         .enumerate()
         .filter(|&(ordinal, load)| eligible(ordinal, load))
-        .min_by_key(|&(ordinal, load)| {
-            let transfer = (load.bytes + bytes).div_ceil(load.tuning.link_bytes_per_ns);
-            let compute = (load.routes + routes) * load.tuning.gpu_ns_per_route;
-            (load.visit_ns + transfer + compute, ordinal)
-        })
+        .min_by_key(|&(ordinal, load)| (load.finish_ns(ordinal, bytes, routes), ordinal))
         .map(|(ordinal, _)| ordinal)
 }
 
@@ -990,14 +1013,14 @@ impl ExpertMirror {
     }
 }
 
-fn expert_shapes(model: &Model, layer: &Layer) -> ((usize, usize), (usize, usize)) {
+pub(super) fn expert_shapes(model: &Model, layer: &Layer) -> ((usize, usize), (usize, usize)) {
     (
         (model.config.width, 2 * layer.expert_width),
         (layer.expert_width, model.config.width),
     )
 }
 
-fn expert_part_bytes(model: &Model, layer: &Layer) -> (usize, usize) {
+pub(super) fn expert_part_bytes(model: &Model, layer: &Layer) -> (usize, usize) {
     let (gate_shape, down_shape) = expert_shapes(model, layer);
     let count = layer.router.rows();
     (
@@ -1323,6 +1346,12 @@ pub(super) struct ExpertCache {
 }
 
 impl ExpertCache {
+    pub(super) fn set_costs(&mut self, devices: &[DeviceCosts]) {
+        for (tuning, costs) in self.tunings.iter_mut().zip(devices) {
+            tuning.set_costs(costs);
+        }
+    }
+
     pub(super) fn restart_at(&mut self, position: usize) {
         // The sequence continues from an earlier position, but the warm experts and
         // their counts survive.
@@ -2559,6 +2588,8 @@ impl ExpertCache {
                         workload.visit_ns(device, tuning, sliding)
                     },
                     tuning,
+                    tokens: workload.tokens,
+                    row_bytes: workload.width * size_of::<f32>(),
                     ..StreamLoad::default()
                 }
             })
@@ -3075,11 +3106,11 @@ impl ExpertCache {
     }
 }
 
-struct ExpertTask {
-    gate_up: u64,
-    down: u64,
-    start: u32,
-    count: u32,
+pub(super) struct ExpertTask {
+    pub(super) gate_up: u64,
+    pub(super) down: u64,
+    pub(super) start: u32,
+    pub(super) count: u32,
 }
 
 impl ExpertTask {
@@ -3090,7 +3121,7 @@ impl ExpertTask {
 
 /// The CUDA task layout is one matrix base pointer and one packed route run.
 /// Gate/up and down use separate tables, with tasks ordered by launch type.
-fn expert_task_words(tasks: &[Vec<ExpertTask>; 2]) -> Vec<u64> {
+pub(super) fn expert_task_words(tasks: &[Vec<ExpertTask>; 2]) -> Vec<u64> {
     let ordered = || tasks.iter().flatten();
     ordered()
         .flat_map(|task| [task.gate_up, task.run_word()])
@@ -3773,6 +3804,19 @@ mod tests {
 
     #[test]
     fn prefill_split_balances_equal_devices_with_stable_ties() -> Result<()> {
+        let legacy_device = |loads: &[StreamLoad], bytes: usize, routes: usize| {
+            loads
+                .iter()
+                .enumerate()
+                .filter(|(_, load)| !load.free.is_empty())
+                .min_by_key(|&(ordinal, load)| {
+                    let upload = (load.bytes + bytes).div_ceil(6) as u128;
+                    let compute =
+                        (load.routes + routes) as u128 * u128::from(load.tuning.gpu_ns_per_route);
+                    (load.visit_ns as u128 + upload + compute, ordinal)
+                })
+                .map(|(ordinal, _)| ordinal)
+        };
         let split = || -> Result<Vec<usize>> {
             let mut loads = [StreamLoad::default(), StreamLoad::default()];
             for load in &mut loads {
@@ -3782,6 +3826,7 @@ mod tests {
             for _ in 0..8 {
                 let device =
                     staging_device_for_load(&loads, 6_000_000, 64).context("streaming device")?;
+                assert_eq!(Some(device), legacy_device(&loads, 6_000_000, 64));
                 let load = loads.get_mut(device).context("streaming device load")?;
                 load.free.pop();
                 load.bytes += 6_000_000;
@@ -3806,8 +3851,50 @@ mod tests {
             },
         ];
         assert_eq!(staging_device_for_load(&loads, 6_000_000, 64), Some(0));
+        assert_eq!(legacy_device(&loads, 6_000_000, 64), Some(0));
         loads.get_mut(1).context("second streaming device")?.routes = 199;
         assert_eq!(staging_device_for_load(&loads, 6_000_000, 64), Some(1));
+        assert_eq!(legacy_device(&loads, 6_000_000, 64), Some(1));
+        Ok(())
+    }
+
+    #[test]
+    fn peer_copy_cost_moves_ring_shares_and_staging_to_primary() -> Result<()> {
+        let loads = |peer_ps_per_byte| {
+            (0..2)
+                .map(|ordinal| StreamLoad {
+                    visit_ns: if ordinal == 0 { 600_000 } else { 0 },
+                    tuning: Tuning {
+                        peer_ps_per_byte,
+                        ..Tuning::reference()
+                    },
+                    tokens: 256,
+                    row_bytes: 2048 * size_of::<f32>(),
+                    free: (0..4).collect(),
+                    ..StreamLoad::default()
+                })
+                .collect::<Vec<_>>()
+        };
+        let cheap = loads(167);
+        let expensive = loads(2_000);
+        assert_eq!(staging_device_for_load(&cheap, 6_000_000, 64), Some(1));
+        assert_eq!(staging_device_for_load(&expensive, 6_000_000, 64), Some(0));
+        assert_eq!(
+            cheap[0].finish_ns(0, 6_000_000, 64),
+            expensive[0].finish_ns(0, 6_000_000, 64)
+        );
+        assert_eq!(
+            cheap[0].finish_ns(1, 6_000_000, 0),
+            cheap[0].finish_ns(0, 6_000_000, 0)
+        );
+        assert_eq!(
+            cheap[0].finish_ns(1, 6_000_000, 64) - cheap[0].finish_ns(0, 6_000_000, 64),
+            437_781
+        );
+        let cheap = prefill_ring_shares(cheap, &[true, true], 4, 6_000_000, 4 * 64)?;
+        let expensive = prefill_ring_shares(expensive, &[true, true], 4, 6_000_000, 4 * 64)?;
+        assert_eq!(cheap, [2, 2]);
+        assert_eq!(expensive, [4, 0]);
         Ok(())
     }
 
@@ -3819,6 +3906,7 @@ mod tests {
             page_rows: 8192,
             position: 0,
             tokens: 2048,
+            width: 2048,
         };
         let tuning = Tuning::reference();
         let loads = || {
@@ -3870,6 +3958,7 @@ mod tests {
             page_rows: 256,
             position: 512,
             tokens: 128,
+            width: 2048,
         };
         let tuning = Tuning::reference();
         let dense = workload.tokens * tuning.dense_ns_per_token_visit;

@@ -192,6 +192,9 @@ struct Input {
                 for generation."
     )]
     loopcd: Option<f32>,
+    #[cfg(feature = "cuda")]
+    #[command(flatten)]
+    device_costs: bucle_cli::DeviceCostsArgs,
 }
 
 trait Inference {
@@ -482,6 +485,16 @@ fn main() -> Result<()> {
         {
             state.attach_drafter(path)?;
         }
+        let files: Vec<&Path> = std::iter::once(input.model.as_path())
+            .chain(input.experts.as_deref())
+            .chain(match &command {
+                Command::Bench {
+                    draft: Some(path), ..
+                } => Some(path.as_path()),
+                _ => None,
+            })
+            .collect();
+        bucle_cli::resolve_device_costs(&input.device_costs, &mut state, &model, &files);
         bucle_cli::print_expert_pool(&state, &model, attention, prefill_activations)?;
         return run(&command, input, &mut state);
     }

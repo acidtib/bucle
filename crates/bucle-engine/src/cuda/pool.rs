@@ -3,7 +3,11 @@ use std::{env, ffi::OsStr};
 use anyhow::{Result, bail};
 use cudarc::driver::{CudaContext, result, sys};
 
-use super::{PrefillActivations, device::Device, profile::fp32_lanes_per_sm};
+use super::{
+    PrefillActivations,
+    device::Device,
+    profile::{DeviceCosts, fp32_lanes_per_sm},
+};
 
 const PEER_ACCESS_ENV: &str = "BUCLE_PEER_ACCESS";
 
@@ -112,12 +116,12 @@ fn report(ordinal: usize, device: &Device) {
         },
     );
     eprintln!(
-        "GPU {ordinal}: sm_{major}{minor}, {sm_count} SMs x {lanes} lanes{clock}, {link}; full-attention launch budget {} pairs, expert route {} ns, dense {} ns and attention {} ns per token visit, upload {} bytes/ns",
+        "GPU {ordinal}: sm_{major}{minor}, {sm_count} SMs x {lanes} lanes{clock}, {link}; full-attention launch budget {} pairs, expert route {} ns, dense {} ns and attention {} ns per token visit, upload {} ps/byte",
         tuning.full_prefill_pair_budget,
         tuning.gpu_ns_per_route,
         tuning.dense_ns_per_token_visit,
         tuning.attention_ns_per_token_visit,
-        tuning.link_bytes_per_ns,
+        tuning.upload_ps_per_byte,
     );
 }
 
@@ -156,6 +160,18 @@ impl Pool {
 
     pub(super) fn primary(&self) -> &Device {
         &self.primary
+    }
+
+    pub(super) fn devices(&self) -> impl Iterator<Item = &Device> {
+        std::iter::once(self.primary()).chain(self.peers().map(|(_, device)| device))
+    }
+
+    pub(super) fn set_costs(&mut self, costs: &[DeviceCosts]) {
+        let devices = std::iter::once(&mut self.primary)
+            .chain(self.peers.iter_mut().map(|(device, _)| device));
+        for (device, cost) in devices.zip(costs) {
+            device.tuning.set_costs(cost);
+        }
     }
 
     pub(super) fn len(&self) -> usize {
