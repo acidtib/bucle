@@ -150,29 +150,27 @@ def run_agent_in(args, base, task, repo):
 
 
 def run_config(args, name, flags, tasks, out):
-    log = (out / f"{name}.serve.log").open("w")
     command = [str(args.bucle), "serve", str(args.model), "--port", str(args.port), *flags]
     print(f"[{name}] {shlex.join(command)}", flush=True)
     rows = []
-    with subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT) as server:
-        try:
-            base = f"http://127.0.0.1:{args.port}"
-            wait_ready(base, server, args.startup_seconds)
-            for task in tasks:
-                start = time.time()
-                runner = run_agent_task if task["kind"] == "agent" else run_code_task
-                row = dict(config=name, kind=task["kind"], id=task["id"], **runner(args, base, task))
-                row["seconds"] = round(time.time() - start, 1)
-                rows.append(row)
-                verdict = "pass" if row["passed"] else f"FAIL {row['error']}"
-                print(f"[{name}] {task['kind']}/{task['id']}: {verdict}", flush=True)
-        finally:
-            server.terminate()
-            server.wait(timeout=60)
-            log.close()
-    with (out / f"{name}.jsonl").open("w") as handle:
-        for row in rows:
-            handle.write(json.dumps(row) + "\n")
+    with (out / f"{name}.jsonl").open("w") as handle, (out / f"{name}.serve.log").open("w") as log:
+        with subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT) as server:
+            try:
+                base = f"http://127.0.0.1:{args.port}"
+                wait_ready(base, server, args.startup_seconds)
+                for task in tasks:
+                    start = time.time()
+                    runner = run_agent_task if task["kind"] == "agent" else run_code_task
+                    row = dict(config=name, kind=task["kind"], id=task["id"], **runner(args, base, task))
+                    row["seconds"] = round(time.time() - start, 1)
+                    rows.append(row)
+                    handle.write(json.dumps(row) + "\n")
+                    handle.flush()
+                    verdict = "pass" if row["passed"] else f"FAIL {row['error']}"
+                    print(f"[{name}] {task['kind']}/{task['id']}: {verdict}", flush=True)
+            finally:
+                server.terminate()
+                server.wait(timeout=60)
     return rows
 
 

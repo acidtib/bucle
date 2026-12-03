@@ -16,7 +16,7 @@ parser.add_argument("out", type=Path)
 args = parser.parse_args()
 
 routes = np.fromfile(args.routes, dtype="<i4").reshape(-1, args.visits, args.top)
-if routes.min() < 0 or routes.max() >= args.experts or args.decode > len(routes):
+if routes.min() < 0 or routes.max() >= args.experts or not 0 <= args.decode <= len(routes):
     raise SystemExit("route dump does not match --experts or --decode")
 
 
@@ -28,6 +28,6 @@ def counts(part):
 
 
 lines = [f"{len(routes)} {args.decode} {args.visits} {args.experts}"]
-for table in (counts(routes), counts(routes[-args.decode:])):
+for table in (counts(routes), counts(routes[len(routes) - args.decode:])):
     lines.extend(" ".join(map(str, row)) for row in table)
 args.out.write_text("\n".join(lines) + "\n")
