@@ -8,7 +8,7 @@
 [![Release](https://img.shields.io/github/v/release/acidtib/bucle)](https://github.com/acidtib/bucle/releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-[Quick start](#quick-start) · [Speed](#speed) · [Models](#models) · [Commands](#commands) · [Build](#build) · [Report your GPU](https://github.com/acidtib/bucle/issues/new?template=12_gpu_report.yml)
+[Quick start](#quick-start) · [Tested GPUs](#tested-gpus) · [Models](#models) · [Commands](#commands) · [Build](#build) · [Report your GPU](https://github.com/acidtib/bucle/issues/new?template=12_gpu_report.yml)
 
 </div>
 
@@ -31,7 +31,7 @@ Pascal cards with no tensor cores and no fast FP16, like the GTX 1080 and Tesla 
 
 > [!NOTE]
 > Builds have kernels for all Pascal GPUs (compute capability 6.0, 6.1 and 6.2) and PTX for newer
-> cards, but only GTX 1080s have run it so far. If you try another card,
+> cards. [Tested GPUs](#tested-gpus) lists the cards that have run it so far. If you try another card,
 > [tell us how it went](https://github.com/acidtib/bucle/issues/new?template=12_gpu_report.yml).
 
 ## Quick start
@@ -51,27 +51,19 @@ server listens on `127.0.0.1:8080`.
 If anything looks off, run `./bucle doctor unsloth/Inkling-2-Mini-GGUF` and paste the output into
 an issue.
 
-## Speed
+## Tested GPUs
 
-Same 2,670-token question to both servers, two GTX 1080s, IQ4_NL, greedy:
+`bucle doctor` and the gates against the CPU pass on these. UD-Q4_K_XL, an 8,451-token prompt then
+128 tokens, tok/s:
 
-| | Bucle | llama.cpp |
-|---|---:|---:|
-| First token | 8.4 s | 56.4 s |
-| Generation | 33.2 tok/s | 5.2 tok/s |
-| Done | 20 s | 1 min 58 s |
+| GPU | Arch | VRAM | Prefill 1x | Prefill 2x | Decode 1x | Decode 2x |
+|---|---|---:|---:|---:|---:|---:|
+| GTX 1080 | sm_61 | 8 GB | 323 | 512 | 20.2 | 30.2 |
+| Tesla P100 SXM2 | sm_60 | 16 GB | 299 | 366 | 32.1 | 33.4 |
 
-Opencode's first 4,096 prompt tokens, then 128 greedy tokens, same IQ4_NL file on both:
-
-| GPUs | Bucle prefill | Bucle decode | llama.cpp prefill | llama.cpp decode |
-|---|---:|---:|---:|---:|
-| 1x GTX 1080 | 227 | 16.6 | 44.4 | 10.4 |
-| 2x GTX 1080 | 382 | 26.8 | 50.7 | 6.0 |
-
-llama.cpp 07ba74b built for sm_61, through `llama-server` with F16 K/V, flash attention and its
-fastest expert placement for each card count. i7-9700K, 64 GB RAM.
-
-Long context works but gets slower. At 262,144 tokens on two cards it still decodes at 13.4 tok/s.
+The P100s were rented. Two of them do not scale well yet
+([#144](https://github.com/acidtib/bucle/issues/144)). Card not listed? Run `bucle doctor` and
+[report it](https://github.com/acidtib/bucle/issues/new?template=12_gpu_report.yml).
 
 ## Models
 
