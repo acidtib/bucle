@@ -31,7 +31,7 @@ Pascal cards with no tensor cores and no fast FP16, like the GTX 1080 and Tesla 
 
 > [!NOTE]
 > Builds have kernels for all Pascal GPUs (compute capability 6.0, 6.1 and 6.2) and PTX for newer
-> cards. [Tested GPUs](#tested-gpus) lists the cards that have run it so far. If you try another card,
+> cards. If you try another card,
 > [tell us how it went](https://github.com/acidtib/bucle/issues/new?template=12_gpu_report.yml).
 
 ## Quick start
@@ -53,17 +53,12 @@ an issue.
 
 ## Tested GPUs
 
-`bucle doctor` and the gates against the CPU pass on these. UD-Q4_K_XL, an 8,451-token prompt then
-128 tokens, tok/s:
+UD-Q4_K_XL, 8,451-token prompt, 128 tokens, tok/s:
 
 | GPU | Arch | VRAM | Prefill 1x | Prefill 2x | Decode 1x | Decode 2x |
 |---|---|---:|---:|---:|---:|---:|
 | GTX 1080 | sm_61 | 8 GB | 323 | 512 | 20.2 | 30.2 |
 | Tesla P100 SXM2 | sm_60 | 16 GB | 299 | 366 | 32.1 | 33.4 |
-
-The P100s were rented. Two of them do not scale well yet
-([#144](https://github.com/acidtib/bucle/issues/144)). Card not listed? Run `bucle doctor` and
-[report it](https://github.com/acidtib/bucle/issues/new?template=12_gpu_report.yml).
 
 ## Models
 
