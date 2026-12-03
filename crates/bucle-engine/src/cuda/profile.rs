@@ -5,15 +5,18 @@ use cudarc::driver::{CudaContext, sys::CUdevice_attribute};
 
 const SYSFS_PCI: &str = "/sys/bus/pci/devices";
 const REFERENCE_SMS: u128 = 20;
-const REFERENCE_CLOCK_KHZ: u128 = 1_835_000;
-const REFERENCE_COMPUTE: u128 = REFERENCE_SMS * REFERENCE_CLOCK_KHZ;
+const REFERENCE_LANES_PER_SM: u128 = 128;
+const REFERENCE_CLOCK_KHZ: u32 = 1_835_000;
+const REFERENCE_COMPUTE: u128 =
+    REFERENCE_SMS * REFERENCE_LANES_PER_SM * (REFERENCE_CLOCK_KHZ as u128);
 const REFERENCE_PAIR_BUDGET: u128 = 1 << 25;
 const REFERENCE_LINK_BYTES_PER_NS: usize = 6;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct DeviceProfile {
     pub(super) sm_count: u32,
-    pub(super) clock_khz: u32,
+    pub(super) compute_capability: (u32, u32),
+    pub(super) clock_khz: Option<u32>,
     pub(super) link: Option<PcieLink>,
 }
 
@@ -50,7 +53,9 @@ impl Tuning {
     }
 
     pub(super) fn derive(profile: &DeviceProfile) -> Self {
-        let compute = (u128::from(profile.sm_count) * u128::from(profile.clock_khz)).max(1);
+        let clock_khz = profile.clock_khz.unwrap_or(REFERENCE_CLOCK_KHZ);
+        let lanes = u128::from(fp32_lanes_per_sm(profile.compute_capability));
+        let compute = (u128::from(profile.sm_count) * lanes * u128::from(clock_khz)).max(1);
         let reference = Tuning::reference();
         Self {
             full_prefill_pair_budget: saturating_u64(
@@ -62,6 +67,13 @@ impl Tuning {
             attention_ns_per_token_visit: scale_ns(reference.attention_ns_per_token_visit, compute),
             link_bytes_per_ns: link_bytes_per_ns(profile.link),
         }
+    }
+}
+
+pub(super) fn fp32_lanes_per_sm(compute_capability: (u32, u32)) -> u32 {
+    match compute_capability {
+        (6, 0) | (7, _) | (8, 0) => 64,
+        _ => 128,
     }
 }
 
@@ -113,19 +125,33 @@ impl DeviceProfile {
             let value = context
                 .attribute(attribute)
                 .with_context(|| format!("could not read the {field} of {label}"))?;
-            let value = u32::try_from(value)
-                .with_context(|| format!("invalid {field} of {label}: {value}"))?;
+            u32::try_from(value).with_context(|| format!("invalid {field} of {label}: {value}"))
+        };
+        let read_nonzero = |attribute, field| -> Result<u32> {
+            let value = read(attribute, field)?;
             ensure!(value != 0, "{label} reports a zero {field}");
             Ok(value)
         };
-        let sm_count = read(
+        let sm_count = read_nonzero(
             CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT,
             "SM count",
         )?;
+        let compute_capability = (
+            read_nonzero(
+                CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR,
+                "compute capability major",
+            )?,
+            read(
+                CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR,
+                "compute capability minor",
+            )?,
+        );
         let clock_khz = read(
             CUdevice_attribute::CU_DEVICE_ATTRIBUTE_CLOCK_RATE,
             "clock rate",
-        )?;
+        )
+        .ok()
+        .filter(|&clock_khz| clock_khz != 0);
         let link = (|| {
             let domain = context
                 .attribute(CUdevice_attribute::CU_DEVICE_ATTRIBUTE_PCI_DOMAIN_ID)
@@ -140,6 +166,7 @@ impl DeviceProfile {
         })();
         Ok(Self {
             sm_count,
+            compute_capability,
             clock_khz,
             link,
         })
@@ -230,9 +257,15 @@ mod tests {
         }
     }
 
-    fn profile(sm_count: u32, clock_khz: u32, link: Option<PcieLink>) -> DeviceProfile {
+    fn profile(
+        sm_count: u32,
+        compute_capability: (u32, u32),
+        clock_khz: Option<u32>,
+        link: Option<PcieLink>,
+    ) -> DeviceProfile {
         DeviceProfile {
             sm_count,
+            compute_capability,
             clock_khz,
             link,
         }
@@ -241,7 +274,8 @@ mod tests {
     fn link_tuning(mega_transfers: u32, lanes: u32) -> Tuning {
         Tuning::derive(&profile(
             20,
-            1_835_000,
+            (6, 1),
+            Some(1_835_000),
             Some(PcieLink {
                 mega_transfers,
                 lanes,
@@ -258,7 +292,8 @@ mod tests {
     fn reference_profile_derives_reference_tuning() {
         let profile = profile(
             20,
-            1_835_000,
+            (6, 1),
+            Some(1_835_000),
             Some(PcieLink {
                 mega_transfers: 8_000,
                 lanes: 8,
@@ -270,16 +305,20 @@ mod tests {
     #[test]
     fn tuning_scales_with_compute_capacity_without_reaching_zero() {
         let reference = Tuning::reference();
-        let large = Tuning::derive(&profile(56, 1_480_000, None));
-        assert_eq!(large.full_prefill_pair_budget, 75_776_330);
-        assert_eq!(large.gpu_ns_per_route, 2_215);
-        assert_eq!(large.dense_ns_per_token_visit, 14_170);
-        assert_eq!(large.attention_ns_per_token_visit, 7_085);
+        let large = Tuning::derive(&profile(56, (6, 0), Some(1_480_000), None));
+        assert_eq!(large.full_prefill_pair_budget, 37_888_165);
+        assert_eq!(large.gpu_ns_per_route, 4_429);
+        assert_eq!(large.dense_ns_per_token_visit, 28_340);
+        assert_eq!(large.attention_ns_per_token_visit, 14_170);
         assert!(large.full_prefill_pair_budget > reference.full_prefill_pair_budget);
+        assert!(large.full_prefill_pair_budget < 75_776_330);
         assert!(large.gpu_ns_per_route < reference.gpu_ns_per_route);
+        assert!(large.gpu_ns_per_route > 2_215);
+        assert!(large.dense_ns_per_token_visit > 14_170);
+        assert!(large.attention_ns_per_token_visit > 7_085);
         assert_eq!(large.link_bytes_per_ns, reference.link_bytes_per_ns);
 
-        let small = Tuning::derive(&profile(3, 1_468_000, None));
+        let small = Tuning::derive(&profile(3, (6, 1), Some(1_468_000), None));
         assert_eq!(small.full_prefill_pair_budget, 4_026_531);
         assert_eq!(small.gpu_ns_per_route, 41_667);
         assert_eq!(small.dense_ns_per_token_visit, 266_667);
@@ -288,12 +327,59 @@ mod tests {
         assert!(small.gpu_ns_per_route > reference.gpu_ns_per_route);
         assert_eq!(small.link_bytes_per_ns, reference.link_bytes_per_ns);
 
-        for tuning in [large, small, Tuning::derive(&profile(1, 1, None))] {
+        for tuning in [
+            large,
+            small,
+            Tuning::derive(&profile(1, (6, 1), Some(1), None)),
+        ] {
             assert!(tuning.full_prefill_pair_budget >= 1);
             assert!(tuning.gpu_ns_per_route >= 1);
             assert!(tuning.dense_ns_per_token_visit >= 1);
             assert!(tuning.attention_ns_per_token_visit >= 1);
             assert!(tuning.link_bytes_per_ns >= 1);
+        }
+    }
+
+    #[test]
+    fn fp32_lane_count_halves_sm_60_compute() {
+        let sm_61 = Tuning::derive(&profile(56, (6, 1), Some(1_480_000), None));
+        let sm_60 = Tuning::derive(&profile(56, (6, 0), Some(1_480_000), None));
+        assert_eq!(sm_61.full_prefill_pair_budget, 75_776_330);
+        assert_eq!(
+            sm_60.full_prefill_pair_budget * 2,
+            sm_61.full_prefill_pair_budget
+        );
+        assert_eq!(sm_61.gpu_ns_per_route, 2_215);
+        assert_eq!(sm_60.gpu_ns_per_route, 4_429);
+        assert_eq!(
+            sm_60.dense_ns_per_token_visit,
+            sm_61.dense_ns_per_token_visit * 2
+        );
+        assert_eq!(
+            sm_60.attention_ns_per_token_visit,
+            sm_61.attention_ns_per_token_visit * 2
+        );
+    }
+
+    #[test]
+    fn unknown_clock_uses_the_reference_clock() {
+        assert_eq!(
+            Tuning::derive(&profile(20, (6, 1), None, None)),
+            Tuning::reference()
+        );
+        let unknown = Tuning::derive(&profile(56, (6, 0), None, None));
+        let known = Tuning::derive(&profile(56, (6, 0), Some(1_835_000), None));
+        assert_eq!(unknown, known);
+        assert_eq!(unknown.full_prefill_pair_budget, 46_976_204);
+    }
+
+    #[test]
+    fn fp32_lanes_per_sm_follows_the_compute_capability() {
+        for compute_capability in [(6, 0), (7, 0), (7, 5), (8, 0)] {
+            assert_eq!(fp32_lanes_per_sm(compute_capability), 64);
+        }
+        for compute_capability in [(6, 1), (6, 2), (8, 6), (8, 9), (9, 0), (12, 0)] {
+            assert_eq!(fp32_lanes_per_sm(compute_capability), 128);
         }
     }
 

@@ -3,7 +3,7 @@ use std::{env, ffi::OsStr};
 use anyhow::{Result, bail};
 use cudarc::driver::{CudaContext, result, sys};
 
-use super::{PrefillActivations, device::Device};
+use super::{PrefillActivations, device::Device, profile::fp32_lanes_per_sm};
 
 const PEER_ACCESS_ENV: &str = "BUCLE_PEER_ACCESS";
 
@@ -93,6 +93,13 @@ pub(super) struct Pool {
 fn report(ordinal: usize, device: &Device) {
     let profile = &device.profile;
     let tuning = &device.tuning;
+    let (major, minor) = profile.compute_capability;
+    let sm_count = profile.sm_count;
+    let lanes = fp32_lanes_per_sm(profile.compute_capability);
+    let clock = match profile.clock_khz {
+        Some(clock_khz) => format!(" at {} MHz", clock_khz / 1_000),
+        None => ", clock unknown".to_owned(),
+    };
     let link = profile.link.map_or_else(
         || "PCIe link unknown".to_owned(),
         |link| {
@@ -105,9 +112,7 @@ fn report(ordinal: usize, device: &Device) {
         },
     );
     eprintln!(
-        "GPU {ordinal}: {} SMs at {} MHz, {link}; full-attention launch budget {} pairs, expert route {} ns, dense {} ns and attention {} ns per token visit, upload {} bytes/ns",
-        profile.sm_count,
-        profile.clock_khz / 1_000,
+        "GPU {ordinal}: sm_{major}{minor}, {sm_count} SMs x {lanes} lanes{clock}, {link}; full-attention launch budget {} pairs, expert route {} ns, dense {} ns and attention {} ns per token visit, upload {} bytes/ns",
         tuning.full_prefill_pair_budget,
         tuning.gpu_ns_per_route,
         tuning.dense_ns_per_token_visit,
