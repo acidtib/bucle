@@ -7,7 +7,7 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
-use quinn::{Connection, Endpoint, SendStream, TransportConfig};
+use quinn::{Connection, Endpoint, Incoming, SendStream, TransportConfig};
 use rustls::pki_types::CertificateDer;
 
 use crate::{NodeId, NodeIdentity, PoolError, SignedMembership, VerifiedMembership};
@@ -217,11 +217,18 @@ impl LinkEndpoint {
     }
 
     pub async fn accept(&self) -> Result<Link> {
-        let incoming = self
-            .endpoint
+        let incoming = self.accept_incoming().await?;
+        self.finish_accept(incoming).await
+    }
+
+    pub(crate) async fn accept_incoming(&self) -> Result<Incoming> {
+        self.endpoint
             .accept()
             .await
-            .ok_or_else(|| LinkError::Accept("endpoint is closed".into()))?;
+            .ok_or_else(|| LinkError::Accept("endpoint is closed".into()))
+    }
+
+    pub(crate) async fn finish_accept(&self, incoming: Incoming) -> Result<Link> {
         let address = incoming.remote_address();
         let connection = tokio::time::timeout(ACCEPT_TIMEOUT, incoming)
             .await
