@@ -1,12 +1,16 @@
 use std::{
-    io::{Read, Write},
-    time::{SystemTime, UNIX_EPOCH},
+    io::{BufRead, BufReader, Read, Write},
+    net::{TcpListener, TcpStream},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use anyhow::{Context, Result, anyhow, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use bucle_tokens::Sampling;
 use serde_json::{Map, Value, json};
-use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
+use tiny_http::{HTTPVersion, Method, StatusCode};
+
+const MAX_LINE: usize = 8 * 1024;
+const MAX_HEADERS: usize = 64 * 1024;
 
 use crate::session::{Channel, Completion, GenerationEvent, Options, Prepared, Session, ToolCall};
 
@@ -36,12 +40,14 @@ impl ChatRequest {
             .as_array()
             .context("messages must be an array")?
             .clone();
-        ensure!(!messages.is_empty(), "messages must not be empty");
         if let Api::Anthropic = api {
             messages = from_anthropic(messages)?;
+            ensure!(!messages.is_empty(), "messages must not be empty");
             if let Some(content) = body.remove("system") {
                 messages.insert(0, json!({"role": "system", "content": content}));
             }
+        } else {
+            ensure!(!messages.is_empty(), "messages must not be empty");
         }
         for message in &mut messages {
             // Newer OpenAI clients send system prompts as "developer".
@@ -229,29 +235,347 @@ fn tool_result_text(block: &Value) -> Result<Value> {
 }
 
 pub(crate) fn serve(session: &mut Session<'_>, port: u16, max_body: u64) -> Result<()> {
-    let server = Server::http(("127.0.0.1", port))
-        .map_err(|error| anyhow!("{error}"))
+    let listener = TcpListener::bind(("127.0.0.1", port))
         .with_context(|| format!("listen on 127.0.0.1:{port}"))?;
-    eprintln!("Bucle listening on http://{}", server.server_addr());
-    for (index, request) in server.incoming_requests().enumerate() {
-        if let Err(error) = handle(session, request, index, max_body) {
-            eprintln!("request failed: {error:#}");
+    eprintln!(
+        "Bucle listening on http://{}",
+        listener.local_addr().context("local address")?
+    );
+    let mut index = 0usize;
+    for stream in listener.incoming() {
+        match stream {
+            Ok(stream) => {
+                if let Err(error) = serve_connection(session, stream, &mut index, max_body) {
+                    eprintln!("request failed: {error:#}");
+                }
+            }
+            Err(error) => eprintln!("connection failed: {error:#}"),
         }
     }
     Ok(())
 }
 
-fn handle(
+struct Head {
+    method: Method,
+    url: String,
+    version: HTTPVersion,
+    headers: Vec<(String, String)>,
+}
+
+impl Head {
+    fn header_values<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a str> + 'a {
+        self.headers
+            .iter()
+            .filter(move |(field, _)| field == name)
+            .map(|(_, value)| value.as_str())
+    }
+
+    fn content_length(&self) -> Result<Option<u64>> {
+        let mut length = None;
+        for value in self.header_values("content-length") {
+            let parsed = value
+                .parse()
+                .context("Content-Length is not a nonnegative integer")?;
+            ensure!(
+                length.is_none_or(|previous| previous == parsed),
+                "conflicting Content-Length headers"
+            );
+            length = Some(parsed);
+        }
+        Ok(length)
+    }
+
+    fn chunked(&self) -> Result<bool> {
+        let mut chunked = false;
+        for value in self.header_values("transfer-encoding") {
+            for token in value.split(',').map(str::trim) {
+                ensure!(
+                    token.eq_ignore_ascii_case("chunked"),
+                    "unsupported Transfer-Encoding {token}"
+                );
+                ensure!(!chunked, "repeated chunked Transfer-Encoding");
+                chunked = true;
+            }
+        }
+        ensure!(
+            !(chunked && self.content_length()?.is_some()),
+            "both Transfer-Encoding and Content-Length"
+        );
+        Ok(chunked)
+    }
+
+    fn expects_continue(&self) -> Result<bool> {
+        let mut expects = false;
+        for value in self.header_values("expect") {
+            ensure!(
+                value.eq_ignore_ascii_case("100-continue"),
+                "unsupported Expect header {value}"
+            );
+            expects = true;
+        }
+        Ok(expects)
+    }
+
+    fn api(&self) -> Api {
+        if self.method == Method::Post && endpoint(&self.url) == "/v1/messages" {
+            Api::Anthropic
+        } else {
+            Api::OpenAi
+        }
+    }
+}
+
+fn parse_version(text: &str) -> Result<HTTPVersion> {
+    match text {
+        "HTTP/1.0" => Ok(HTTPVersion(1, 0)),
+        "HTTP/1.1" => Ok(HTTPVersion(1, 1)),
+        _ => bail!("unsupported HTTP version {text}"),
+    }
+}
+
+fn endpoint(url: &str) -> &str {
+    url.split('?').next().unwrap_or_default()
+}
+
+fn reads_body(head: &Head) -> bool {
+    matches!(
+        (&head.method, endpoint(&head.url)),
+        (&Method::Post, "/v1/chat/completions" | "/v1/messages")
+    )
+}
+
+fn is_token(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte)
+}
+
+fn is_header_value(byte: u8) -> bool {
+    byte == b'\t' || (0x20..=0x7e).contains(&byte)
+}
+
+fn read_limited_line(
+    reader: &mut BufReader<TcpStream>,
+    limit: usize,
+    line: &mut String,
+) -> Result<usize> {
+    line.clear();
+    let read = reader.by_ref().take(limit as u64).read_line(line)?;
+    ensure!(
+        read < limit || line.ends_with('\n'),
+        "request line is too long"
+    );
+    Ok(read)
+}
+
+fn read_head(reader: &mut BufReader<TcpStream>) -> Result<Option<Head>> {
+    let mut line = String::new();
+    let read = read_limited_line(reader, MAX_LINE, &mut line)?;
+    if read == 0 {
+        return Ok(None);
+    }
+    let line = line
+        .strip_suffix("\r\n")
+        .or_else(|| line.strip_suffix('\n'))
+        .context("request line is not terminated")?;
+    let mut parts = line.split(' ');
+    let method = parts
+        .next()
+        .context("missing request method")?
+        .parse()
+        .map_err(|_| anyhow::anyhow!("invalid request method"))?;
+    let url = parts.next().context("missing request target")?.to_owned();
+    let version = parse_version(parts.next().context("missing HTTP version")?)?;
+    ensure!(parts.next().is_none(), "invalid request line");
+    let mut headers = Vec::new();
+    let mut total = read;
+    let mut header = String::new();
+    loop {
+        let read = read_limited_line(reader, MAX_LINE, &mut header)?;
+        ensure!(
+            read > 0,
+            "connection closed before the request headers ended"
+        );
+        total = total.saturating_add(read);
+        ensure!(total <= MAX_HEADERS, "request headers are too large");
+        if header == "\r\n" || header == "\n" {
+            break;
+        }
+        let header = header
+            .strip_suffix("\r\n")
+            .or_else(|| header.strip_suffix('\n'))
+            .context("request header is not terminated")?;
+        let (name, value) = header
+            .split_once(':')
+            .context("request header has no colon")?;
+        ensure!(
+            !name.is_empty() && name.bytes().all(is_token),
+            "invalid request header name"
+        );
+        let value = value.trim_matches([' ', '\t']);
+        ensure!(
+            value.bytes().all(is_header_value),
+            "invalid request header value"
+        );
+        headers.push((name.to_ascii_lowercase(), value.to_owned()));
+    }
+    Ok(Some(Head {
+        method,
+        url,
+        version,
+        headers,
+    }))
+}
+
+fn too_large(max_body: u64) -> String {
+    format!(
+        "request body exceeds {} MiB; raise --max-request-mib",
+        max_body / (1024 * 1024)
+    )
+}
+
+fn read_chunked(reader: &mut BufReader<TcpStream>, max_body: u64) -> Result<Option<Vec<u8>>> {
+    let mut body = Vec::new();
+    let mut line = String::new();
+    loop {
+        read_limited_line(reader, MAX_LINE, &mut line)?;
+        let line = line
+            .strip_suffix("\r\n")
+            .or_else(|| line.strip_suffix('\n'))
+            .context("chunk size line is not terminated")?;
+        let size = line.split(';').next().context("missing chunk size")?.trim();
+        let size = u64::from_str_radix(size, 16).context("invalid chunk size")?;
+        if size == 0 {
+            let mut trailer_bytes = 0usize;
+            let mut trailer = String::new();
+            loop {
+                let read = read_limited_line(reader, MAX_LINE, &mut trailer)?;
+                ensure!(read > 0, "connection closed inside the chunked trailers");
+                trailer_bytes = trailer_bytes.saturating_add(read);
+                ensure!(
+                    trailer_bytes <= MAX_HEADERS,
+                    "chunked trailers are too large"
+                );
+                if trailer == "\r\n" || trailer == "\n" {
+                    break;
+                }
+            }
+            return Ok(Some(body));
+        }
+        let total = (body.len() as u64)
+            .checked_add(size)
+            .context("chunked body length overflow")?;
+        if total > max_body {
+            return Ok(None);
+        }
+        let start = body.len();
+        let end = usize::try_from(total).context("chunked body is too large")?;
+        body.resize(end, 0);
+        reader
+            .read_exact(
+                body.get_mut(start..end)
+                    .context("chunked body range is invalid")?,
+            )
+            .context("could not read a chunk")?;
+        let mut terminator = [0u8; 2];
+        reader
+            .read_exact(&mut terminator)
+            .context("could not read the chunk terminator")?;
+        ensure!(terminator == *b"\r\n", "invalid chunk terminator");
+    }
+}
+
+fn read_body(
+    reader: &mut BufReader<TcpStream>,
+    writer: &mut TcpStream,
+    head: &Head,
+    max_body: u64,
+) -> Result<Option<Vec<u8>>> {
+    if head.chunked()? {
+        if head.expects_continue()? && head.version >= HTTPVersion(1, 1) {
+            writer.write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?;
+            writer.flush()?;
+        }
+        return read_chunked(reader, max_body);
+    }
+    let Some(length) = head.content_length()? else {
+        return Ok(Some(Vec::new()));
+    };
+    if length > max_body {
+        return Ok(None);
+    }
+    if length > 0 && head.expects_continue()? && head.version >= HTTPVersion(1, 1) {
+        writer.write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?;
+        writer.flush()?;
+    }
+    let capacity = usize::try_from(length).context("request body is too large")?;
+    let mut body = Vec::with_capacity(capacity);
+    reader
+        .by_ref()
+        .take(length)
+        .read_to_end(&mut body)
+        .context("could not read the request body")?;
+    ensure!(body.len() as u64 == length, "request body ended early");
+    Ok(Some(body))
+}
+
+fn serve_connection(
     session: &mut Session<'_>,
-    mut request: Request,
-    index: usize,
+    stream: TcpStream,
+    index: &mut usize,
     max_body: u64,
 ) -> Result<()> {
-    let endpoint = request.url().split('?').next().unwrap_or_default();
-    let api = match (request.method(), endpoint) {
+    let mut writer = stream
+        .try_clone()
+        .context("could not clone the connection")?;
+    stream
+        .set_read_timeout(Some(Duration::from_secs(30)))
+        .context("could not set the request read timeout")?;
+    let mut reader = BufReader::new(stream);
+    let head = match read_head(&mut reader) {
+        Ok(Some(head)) => head,
+        Ok(None) => return Ok(()),
+        Err(error) => {
+            return failure(&mut writer, Api::OpenAi, 400, &format!("{error:#}"));
+        }
+    };
+    let body = if reads_body(&head) {
+        match head.content_length() {
+            Ok(Some(length)) if length > max_body => {
+                return failure(&mut writer, head.api(), 413, &too_large(max_body));
+            }
+            Ok(_) => {}
+            Err(error) => {
+                return failure(&mut writer, head.api(), 400, &format!("{error:#}"));
+            }
+        }
+        match read_body(&mut reader, &mut writer, &head, max_body) {
+            Ok(Some(body)) => body,
+            Ok(None) => {
+                return failure(&mut writer, head.api(), 413, &too_large(max_body));
+            }
+            Err(error) => {
+                return failure(&mut writer, head.api(), 400, &format!("{error:#}"));
+            }
+        }
+    } else {
+        Vec::new()
+    };
+    let request_index = *index;
+    *index = index.saturating_add(1);
+    handle(session, head, &body, &mut writer, request_index)
+}
+
+fn handle(
+    session: &mut Session<'_>,
+    head: Head,
+    body: &[u8],
+    writer: &mut TcpStream,
+    index: usize,
+) -> Result<()> {
+    let endpoint = endpoint(&head.url);
+    let api = match (&head.method, endpoint) {
         (&Method::Get, "/v1/models") => {
-            return respond_json(
-                request,
+            respond_json(
+                writer,
                 200,
                 json!({
                     "object": "list", "data": [{
@@ -260,45 +584,30 @@ fn handle(
                         "max_model_len": session.capacity()
                     }]
                 }),
-            );
+            )?;
+            return Ok(());
         }
         (&Method::Post, "/v1/chat/completions") => Api::OpenAi,
         (&Method::Post, "/v1/messages") => Api::Anthropic,
-        _ => return failure(request, Api::OpenAi, 404, "unknown endpoint"),
+        _ => {
+            failure(writer, Api::OpenAi, 404, "unknown endpoint")?;
+            return Ok(());
+        }
     };
-    let too_large = format!(
-        "request body exceeds {} MiB; raise --max-request-mib",
-        max_body / (1024 * 1024)
-    );
-    if request
-        .body_length()
-        .is_some_and(|length| length as u64 > max_body)
-    {
-        return failure(request, api, 413, &too_large);
-    }
-    let mut bytes = Vec::new();
-    if let Err(error) = request
-        .as_reader()
-        .take(max_body + 1)
-        .read_to_end(&mut bytes)
-    {
-        return failure(
-            request,
-            api,
-            400,
-            &format!("could not read the request: {error}"),
-        );
-    }
-    if bytes.len() as u64 > max_body {
-        return failure(request, api, 413, &too_large);
-    }
-    let parsed = serde_json::from_slice(&bytes)
+    let parsed = serde_json::from_slice(body)
         .context("invalid request JSON")
         .and_then(|body| ChatRequest::parse(body, api));
     let parsed = match parsed {
         Ok(parsed) => parsed,
-        Err(error) => return failure(request, api, 400, &format!("{error:#}")),
+        Err(error) => {
+            failure(writer, api, 400, &format!("{error:#}"))?;
+            return Ok(());
+        }
     };
+    if parsed.stream && head.version < HTTPVersion(1, 1) {
+        failure(writer, api, 400, "streaming requires HTTP/1.1")?;
+        return Ok(());
+    }
     let prepared = match session.prepare(
         &parsed.messages,
         parsed.tools.as_ref(),
@@ -306,7 +615,10 @@ fn handle(
         &parsed.options,
     ) {
         Ok(prepared) => prepared,
-        Err(error) => return failure(request, api, 400, &format!("{error:#}")),
+        Err(error) => {
+            failure(writer, api, 400, &format!("{error:#}"))?;
+            return Ok(());
+        }
     };
     let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
     let prefix = match api {
@@ -322,16 +634,26 @@ fn handle(
         include_usage: parsed.include_usage,
     };
     if parsed.stream {
-        return stream_request(session, request, prepared, &reply);
+        stream_request(
+            session,
+            Box::new(
+                writer
+                    .try_clone()
+                    .context("could not clone the connection")?,
+            ),
+            prepared,
+            &reply,
+        )?;
+        return Ok(());
     }
     match session.generate(prepared, |_, _| Ok(())) {
         Ok(result) => {
             log_rejected(&reply, &result);
-            respond_json(request, 200, reply.response(&result))
+            respond_json(writer, 200, reply.response(&result))
         }
         Err(error) => {
             eprintln!("generation failed: {error:#}");
-            failure(request, api, 500, "generation failed")
+            failure(writer, api, 500, "generation failed")
         }
     }
 }
@@ -347,15 +669,17 @@ fn log_rejected(reply: &Reply, result: &Completion) {
     }
 }
 
-fn header(name: &'static str, value: &'static str) -> Result<Header> {
-    Header::from_bytes(name, value).map_err(|_| anyhow!("invalid response header {name}"))
-}
-
-fn respond_json(request: Request, code: u16, body: Value) -> Result<()> {
-    let response = Response::from_string(body.to_string())
-        .with_status_code(StatusCode(code))
-        .with_header(header("Content-Type", "application/json")?);
-    request.respond(response)?;
+fn respond_json(writer: &mut TcpStream, code: u16, body: Value) -> Result<()> {
+    let body = body.to_string();
+    write!(
+        writer,
+        "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        code,
+        StatusCode(code).default_reason_phrase(),
+        body.len()
+    )?;
+    writer.write_all(body.as_bytes())?;
+    writer.flush()?;
     Ok(())
 }
 
@@ -415,8 +739,8 @@ fn error_body(api: Api, code: u16, message: &str) -> Value {
     }
 }
 
-fn failure(request: Request, api: Api, code: u16, message: &str) -> Result<()> {
-    respond_json(request, code, error_body(api, code, message))
+fn failure(writer: &mut TcpStream, api: Api, code: u16, message: &str) -> Result<()> {
+    respond_json(writer, code, error_body(api, code, message))
 }
 
 struct Reply {
@@ -654,21 +978,18 @@ fn event(sender: &mut Events, name: Option<&str>, value: Value) -> Result<()> {
 
 fn stream_request(
     session: &mut Session<'_>,
-    request: Request,
+    writer: Box<dyn Write>,
     prepared: Prepared<'_>,
     reply: &Reply,
 ) -> Result<()> {
-    if request.http_version() < &tiny_http::HTTPVersion(1, 1) {
-        return failure(request, reply.api, 400, "streaming requires HTTP/1.1");
-    }
     let mut sender = Events {
-        writer: request.into_writer(),
+        writer,
         blocks: 0,
         text: None,
     };
     // tiny_http's response reader buffers output. Flush each chunk explicitly
     // so a client sees short deltas before the end of generation.
-    sender.writer.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nTransfer-Encoding: chunked\r\n\r\n")?;
+    sender.writer.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n")?;
     reply.start(&mut sender)?;
     match session.generate_observed(prepared, |update| match update {
         GenerationEvent::Text(channel, text) => reply.text(&mut sender, channel, text),
@@ -873,6 +1194,70 @@ mod tests {
         assert_eq!(parsed_arguments(" \n")?, json!({}));
         assert_eq!(parsed_arguments(r#"{"path":"."}"#)?, json!({"path": "."}));
         assert!(parsed_arguments("{").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn anthropic_conversation_empty_after_conversion_is_rejected() {
+        let error = request(
+            Api::Anthropic,
+            json!({"messages": [{"role": "user", "content": []}]}),
+        )
+        .err()
+        .map(|error| error.to_string());
+        assert!(
+            error
+                .as_deref()
+                .is_some_and(|error| error.contains("messages must not be empty")),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn only_known_post_endpoints_read_the_body() {
+        let head = |method, url: &str| Head {
+            method,
+            url: url.to_owned(),
+            version: HTTPVersion(1, 1),
+            headers: Vec::new(),
+        };
+        assert!(reads_body(&head(
+            Method::Post,
+            "/v1/chat/completions?trace=1"
+        )));
+        assert!(reads_body(&head(Method::Post, "/v1/messages")));
+        assert!(!reads_body(&head(Method::Get, "/v1/models")));
+        assert!(!reads_body(&head(Method::Post, "/v1/unknown")));
+    }
+
+    #[test]
+    fn oversized_declared_body_is_refused_without_reading_it() -> Result<()> {
+        use std::time::Duration;
+
+        let listener = TcpListener::bind(("127.0.0.1", 0))?;
+        let address = listener.local_addr()?;
+        let server = std::thread::spawn(move || -> Result<()> {
+            let (stream, _) = listener.accept()?;
+            let mut writer = stream.try_clone()?;
+            let mut reader = BufReader::new(stream);
+            let head = read_head(&mut reader)?.context("request head")?;
+            assert_eq!(head.content_length()?, Some(1_099_511_627_776));
+            failure(&mut writer, head.api(), 413, &too_large(1024))
+        });
+        let mut client = TcpStream::connect(address)?;
+        client.set_read_timeout(Some(Duration::from_secs(2)))?;
+        client.write_all(
+            b"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1099511627776\r\n\r\n",
+        )?;
+        client.write_all(&[0u8; 4096])?;
+        client.flush()?;
+        let mut response = String::new();
+        client.read_to_string(&mut response)?;
+        assert!(response.starts_with("HTTP/1.1 413 "), "{response}");
+        assert!(response.contains("\r\nConnection: close\r\n"), "{response}");
+        server
+            .join()
+            .map_err(|_| anyhow::anyhow!("server thread panicked"))??;
         Ok(())
     }
 }
