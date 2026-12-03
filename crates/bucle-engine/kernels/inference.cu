@@ -9,8 +9,19 @@ __device__ __forceinline__ int dot4(int a, int b, int c) {
 #if __CUDA_ARCH__ >= 610
     return __dp4a(a, b, c);
 #else
-    const char4 x = *reinterpret_cast<const char4 *>(&a), y = *reinterpret_cast<const char4 *>(&b);
-    return c + x.x * y.x + x.y * y.y + x.z * y.z + x.w * y.w;
+    int a_even, a_odd, b_even, b_odd;
+    asm("prmt.b32 %0, %1, 0, 0xA280;" : "=r"(a_even) : "r"(a));
+    asm("prmt.b32 %0, %1, 0, 0xB391;" : "=r"(a_odd) : "r"(a));
+    asm("prmt.b32 %0, %1, 0, 0xA280;" : "=r"(b_even) : "r"(b));
+    asm("prmt.b32 %0, %1, 0, 0xB391;" : "=r"(b_odd) : "r"(b));
+    asm("{\n\t.reg .s16 al, ah, bl, bh;\n\t"
+        "mov.b32 {al, ah}, %1;\n\tmov.b32 {bl, bh}, %2;\n\t"
+        "mad.wide.s16 %0, al, bl, %0;\n\tmad.wide.s16 %0, ah, bh, %0;\n\t"
+        "mov.b32 {al, ah}, %3;\n\tmov.b32 {bl, bh}, %4;\n\t"
+        "mad.wide.s16 %0, al, bl, %0;\n\tmad.wide.s16 %0, ah, bh, %0;\n}"
+        : "+r"(c)
+        : "r"(a_even), "r"(b_even), "r"(a_odd), "r"(b_odd));
+    return c;
 #endif
 }
 
