@@ -155,31 +155,53 @@ fn cgroup_v1_scope<'a>(membership: &'a str, mountinfo: &'a str) -> Option<(&'a P
             .any(|controller| controller == "memory")
             .then_some(Path::new(path))
     })?;
-    mountinfo.lines().find_map(|line| {
-        let (mount, filesystem) = line.split_once(" - ")?;
-        let mut filesystem = filesystem.split_whitespace();
-        if filesystem.next()? != "cgroup" {
+    let relative = path.strip_prefix("/").ok()?;
+    if !normal_path(relative) {
+        return None;
+    }
+    let mounts = || {
+        mountinfo.lines().filter_map(|line| {
+            let (mount, filesystem) = line.split_once(" - ")?;
+            let mut filesystem = filesystem.split_whitespace();
+            if filesystem.next()? != "cgroup" {
+                return None;
+            }
+            filesystem.next()?;
+            if !filesystem
+                .next()?
+                .split(',')
+                .any(|option| option == "memory")
+            {
+                return None;
+            }
+            let mut fields = mount.split_whitespace();
+            let root = fields.nth(3)?;
+            let mount = fields.next()?;
+            if root.contains('\\') || mount.contains('\\') {
+                return None;
+            }
+            Some((Path::new(mount), Path::new(root)))
+        })
+    };
+    let usable = |mount: &Path| mount.strip_prefix("/").is_ok_and(normal_path);
+    let matched = mounts().find_map(|(mount, root)| {
+        if !usable(mount) {
             return None;
         }
-        filesystem.next()?;
-        if !filesystem
-            .next()?
-            .split(',')
-            .any(|option| option == "memory")
-        {
-            return None;
-        }
-        let mut fields = mount.split_whitespace();
-        let root = fields.nth(3)?;
-        let mount = fields.next()?;
-        if root.contains('\\') || mount.contains('\\') {
-            return None;
-        }
-        let mount = Path::new(mount);
         let relative = path.strip_prefix(root).ok()?;
-        let mount_relative = mount.strip_prefix("/").ok()?;
-        (normal_path(relative) && normal_path(mount_relative)).then_some((mount, relative))
-    })
+        normal_path(relative).then_some((mount, relative))
+    });
+    if matched.is_some() {
+        return matched;
+    }
+    let above = |root: &Path| {
+        root.components()
+            .nth(1)
+            .is_some_and(|part| part == Component::ParentDir)
+    };
+    mounts()
+        .find(|(mount, root)| usable(mount) && (relative.as_os_str().is_empty() || above(root)))
+        .map(|(mount, _)| (mount, Path::new("")))
 }
 
 #[cfg(target_os = "linux")]
@@ -517,6 +539,57 @@ mod tests {
             cgroup_v1_scope(
                 "4:memory:/a\n",
                 "3 1 0:3 / /sys/fs/cgroup/mem\\040ory rw - cgroup cgroup rw,memory\n"
+            ),
+            None
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cgroup_v1_scope_reads_the_mount_root_in_a_private_cgroup_namespace() {
+        let membership = "4:memory:/\n0::/\n";
+        let parent_root = "3 1 0:3 /.. /sys/fs/cgroup/memory rw,nosuid - cgroup cgroup rw,memory\n";
+        assert_eq!(
+            cgroup_v1_scope(membership, parent_root),
+            Some((Path::new("/sys/fs/cgroup/memory"), Path::new("")))
+        );
+        let ancestor_root =
+            "3 1 0:3 /../.. /sys/fs/cgroup/memory rw,nosuid - cgroup cgroup rw,memory\n";
+        assert_eq!(
+            cgroup_v1_scope(membership, ancestor_root),
+            Some((Path::new("/sys/fs/cgroup/memory"), Path::new("")))
+        );
+        let host_root =
+            "3 1 0:3 /docker/abc /sys/fs/cgroup/memory rw,nosuid - cgroup cgroup rw,memory\n";
+        assert_eq!(
+            cgroup_v1_scope(membership, host_root),
+            Some((Path::new("/sys/fs/cgroup/memory"), Path::new("")))
+        );
+        let reachable_second = "\
+            3 1 0:3 /../.. /sys/fs/cgroup/memory rw - cgroup cgroup rw,memory\n\
+            4 1 0:4 / /mnt/memory rw - cgroup cgroup rw,memory\n";
+        assert_eq!(
+            cgroup_v1_scope("4:memory:/job\n", reachable_second),
+            Some((Path::new("/mnt/memory"), Path::new("job")))
+        );
+        assert_eq!(
+            cgroup_v1_scope(
+                membership,
+                "3 1 0:3 /.. /sys/fs/cgroup/mem\\040ory rw - cgroup cgroup rw,memory\n"
+            ),
+            None
+        );
+        assert_eq!(
+            cgroup_v1_scope(
+                "4:memory:/job\n",
+                "3 1 0:3 /.. /sys/fs/cgroup/memory rw - cgroup cgroup rw,memory\n"
+            ),
+            Some((Path::new("/sys/fs/cgroup/memory"), Path::new("")))
+        );
+        assert_eq!(
+            cgroup_v1_scope(
+                "4:memory:/job\n",
+                "3 1 0:3 /docker/abc /sys/fs/cgroup/memory rw - cgroup cgroup rw,memory\n"
             ),
             None
         );
