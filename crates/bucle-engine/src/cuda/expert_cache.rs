@@ -757,7 +757,7 @@ impl Policy {
         class: usize,
         keep: usize,
         removed: &mut Vec<usize>,
-    ) -> Result<()> {
+    ) -> Result<usize> {
         let slots = self
             .class_slots
             .get_mut(class)
@@ -783,7 +783,7 @@ impl Policy {
             }
         }
         slots.retain(|&slot| slot < cutoff || self.devices.get(slot) != Some(&ordinal));
-        Ok(())
+        Ok(count)
     }
 }
 
@@ -1149,6 +1149,27 @@ struct KvLoan {
     total_demand: usize,
     /// (model demand in bytes, bytes per slot), indexed by policy class.
     classes: Vec<(usize, usize)>,
+}
+
+impl KvLoan {
+    fn trim(
+        &self,
+        policy: &mut Policy,
+        ordinal: usize,
+        base: usize,
+        budget: usize,
+        spare: &mut usize,
+    ) -> Result<Vec<usize>> {
+        let mut removed = Vec::new();
+        let mut used = 0;
+        for (class, &(demand, stride)) in self.classes.iter().enumerate() {
+            let keep = budget_slots(budget, demand, stride, self.total_demand);
+            let count = policy.trim_device(ordinal, class, keep, &mut removed)?;
+            used += count * stride;
+        }
+        *spare = base.saturating_sub(used);
+        Ok(removed)
+    }
 }
 
 pub(super) struct PolicySlots {
@@ -2478,12 +2499,8 @@ impl ExpertCache {
         // tracking. Drain the target device's streams before dropping any slots.
         device.stream.synchronize()?;
         uploader.stream.synchronize()?;
-        let mut removed = Vec::new();
-        for (class, &(demand, stride)) in loan.classes.iter().enumerate() {
-            let keep = budget_slots(budget, demand, stride, loan.total_demand);
-            self.policy
-                .trim_device(ordinal, class, keep, &mut removed)?;
-        }
+        let spare = self.spare.get_mut(ordinal).context("expert spare device")?;
+        let removed = loan.trim(&mut self.policy, ordinal, base, budget, spare)?;
         for &index in &removed {
             drop(
                 self.slots
@@ -4781,6 +4798,65 @@ mod tests {
         assert_eq!(slots.base_resident_bytes, 16);
         let slots = policy_slot_counts(&[0, 16, 0], &[(40, 4)], 40, &[12, 0, 24], &[])?;
         assert_eq!(slots.counts, [[3], [4], [3]]);
+        Ok(())
+    }
+
+    #[test]
+    fn returning_kv_loan_restores_spare_for_prefill() -> Result<()> {
+        let budgets = [22, 28];
+        let classes = [(24, 4), (24, 8)];
+        let counts = policy_slot_counts(&budgets, &classes, 48, &[16, 0], &[])?.counts;
+        assert_eq!(counts, [[3, 2], [3, 1]]);
+        let loan = KvLoan {
+            base_policy_bytes: vec![Some(budgets[0]), None],
+            total_demand: 48,
+            classes: classes.to_vec(),
+        };
+        let mut slots = Vec::new();
+        let mut class_slots = vec![Vec::new(); classes.len()];
+        let mut spare = budgets;
+        for (device, counts) in counts.iter().enumerate() {
+            for ((&count, &(_, stride)), indices) in
+                counts.iter().zip(&classes).zip(&mut class_slots)
+            {
+                for _ in 0..count {
+                    indices.push(slots.len());
+                    slots.push(Some((device, stride / 2, stride / 2)));
+                    spare[device] = spare[device].saturating_sub(stride);
+                }
+            }
+        }
+        assert_eq!(spare, [0, 8]);
+        let mut policy = Policy::new(
+            [6, 3],
+            vec![Some(0), Some(1)],
+            class_slots,
+            slots
+                .iter()
+                .flatten()
+                .map(|&(device, _, _)| device)
+                .collect(),
+        );
+        let base = budgets[0];
+        for (remaining, expected_spare) in [(2, 2), (0, 6)] {
+            let removed = loan.trim(&mut policy, 0, base, base + remaining, &mut spare[0])?;
+            assert_eq!(removed.len(), 1);
+            for index in removed {
+                assert_eq!(slots[index].take().map(|(device, _, _)| device), Some(0));
+            }
+            assert_eq!(spare, [expected_spare, 8]);
+        }
+        let plan = prefill_loan_plan(
+            &policy,
+            |index| slots.get(index).copied().flatten(),
+            std::iter::empty::<Option<usize>>(),
+            8,
+            &[0, 0],
+            &spare,
+            6,
+        )?;
+        assert_eq!(plan.lent_slots(), 0);
+        assert_eq!(plan.freed, [6, 8]);
         Ok(())
     }
 
