@@ -31,7 +31,7 @@ Pascal cards with no tensor cores and no fast FP16, like the GTX 1080 and Tesla 
 
 > [!NOTE]
 > Builds have kernels for all Pascal GPUs (compute capability 6.0, 6.1 and 6.2) and PTX for newer
-> cards, but only GTX 1080s have run it so far. If you try another card,
+> cards. [Tested GPUs](#tested-gpus) lists the cards that have run it so far. If you try another card,
 > [tell us how it went](https://github.com/acidtib/bucle/issues/new?template=12_gpu_report.yml).
 
 ## Quick start
