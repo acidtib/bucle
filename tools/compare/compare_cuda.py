@@ -65,6 +65,47 @@ def file_sha256(path, memo):
     return known[key]
 
 
+PATH_OPTIONS = ("--experts", "--routes", "--dump-routes")
+
+
+def portable_command(command):
+    result = []
+    skip = False
+    for index, part in enumerate(command):
+        if skip:
+            result.append("<path>")
+            skip = False
+        elif index == 1:
+            result.append("<path>")
+        elif part in PATH_OPTIONS:
+            result.append(part)
+            skip = True
+        else:
+            result.append(part)
+    return result
+
+
+def check_oracle(label, manifest, logits, routes, provenance, dump):
+    try:
+        stored = json.loads(manifest.read_text())
+    except (OSError, json.JSONDecodeError) as error:
+        raise ValueError(f"{label}: cannot read oracle manifest {manifest}: {error}") from None
+    stored_command = stored.get("command") if isinstance(stored, dict) else None
+    if not isinstance(stored_command, list) or not all(
+            isinstance(part, str) for part in stored_command):
+        raise ValueError(f"{label}: invalid oracle manifest {manifest}")
+    if stored.get("model") != provenance["model"]:
+        raise ValueError(f"{label}: oracle model hash does not match {logits}")
+    if stored.get("experts") != provenance["experts"]:
+        raise ValueError(f"{label}: oracle experts hash does not match {logits}")
+    if portable_command(stored_command) != portable_command(provenance["command"]):
+        raise ValueError(f"{label}: oracle command does not match {logits}")
+    if logits.stat().st_size != provenance["logits"]:
+        raise ValueError(f"invalid dump length: {logits}")
+    if dump and routes.stat().st_size != provenance["routes"]:
+        raise ValueError(f"invalid route dump length: {routes}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("model", type=Path)
@@ -88,8 +129,12 @@ def main():
                         help="Prefill activation precision for CUDA runs. The gates need f32; "
                              "Bucle's default q8_0 is judged with compare_logits_quality.py.")
     parser.add_argument("--skip-unpinned", action="store_true")
-    parser.add_argument("--reuse-cpu", action="store_true",
-                        help="Reuse CPU dumps only when their manifest matches the binary, model, experts and command.")
+    reuse = parser.add_mutually_exclusive_group()
+    reuse.add_argument("--reuse-cpu", action="store_true",
+                       help="Reuse CPU dumps only when their manifest matches the binary, model, experts and command.")
+    reuse.add_argument("--accept-cpu-oracle", action="store_true",
+                       help="Accept existing CPU dumps from another machine when their manifest model, "
+                            "experts and non-path command arguments match; fail instead of regenerating.")
     args = parser.parse_args()
     gate = args.kv_format == "f32" and args.prefill_activations == "f32"
     args.out.mkdir(parents=True, exist_ok=True)
@@ -128,8 +173,12 @@ def main():
         provenance = dict(identity, command=[str(part) for part in prefix[1:]],
                           logits=rows * columns * 4,
                           routes=(len(tokens) + steps) * VISITS * TOP * 4 if dump else None)
-        reused = (args.reuse_cpu and device == "cpu" and manifest.exists()
-                  and json.loads(manifest.read_text()) == provenance)
+        if device == "cpu" and args.accept_cpu_oracle:
+            check_oracle(label, manifest, path, routes, provenance, dump)
+            reused = True
+        else:
+            reused = (args.reuse_cpu and device == "cpu" and manifest.exists()
+                      and json.loads(manifest.read_text()) == provenance)
         if args.reuse_cpu and device == "cpu" and not reused:
             print(f"{label}: no matching oracle manifest, regenerating", flush=True)
         if not reused:
