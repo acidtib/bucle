@@ -32,15 +32,29 @@ fn verify_rows_match_sequential_decode_with_the_cache_on() -> Result<()> {
     let model = Model::load(path)?;
     let devices = cudarc::driver::CudaContext::device_count()? as usize;
     let mut state = CudaState::with_expert_cache(&model, 512, false, &vec![2048; devices])?;
+    let pool = state.expert_pool();
+    ensure!(
+        devices > 0
+            && (0..devices).all(|ordinal| pool
+                .iter()
+                .any(|device| device.ordinal == ordinal && device.slots > 0)),
+        "expected resident expert slots on each visible CUDA device"
+    );
     let prompt = [
         13225, 11, 2375, 0, 198, 47, 787, 4328, 13225, 11, 2375, 0, 198, 47, 787, 4328, 220, 3923,
         40, 1092, 2375, 11, 198, 198,
     ];
     state.prefill(&prompt)?;
     // Warm the decode path and its slot table before the comparison.
-    for &id in &[198, 47, 787] {
+    let warmup = [198, 47, 787];
+    let cached_steps = state.cached_decode_steps();
+    for id in warmup {
         state.decode(id)?;
     }
+    ensure!(
+        state.cached_decode_steps() - cached_steps == warmup.len(),
+        "warmup did not use cached decode"
+    );
     state.checkpoint()?;
     for tokens in [
         &[4328, 13225][..],
@@ -50,13 +64,22 @@ fn verify_rows_match_sequential_decode_with_the_cache_on() -> Result<()> {
         let verified = state.verify(tokens)?;
         state.commit(tokens.len())?;
         state.rewind()?;
+        let cached_steps = state.cached_decode_steps();
         let decoded = tokens
             .iter()
             .map(|&id| state.decode(id))
             .collect::<Result<Vec<_>>>()?;
+        ensure!(
+            state.cached_decode_steps() - cached_steps == tokens.len(),
+            "sequential comparison did not use cached decode"
+        );
         state.rewind()?;
         ensure!(verified.len() == tokens.len(), "one verify row per token");
         for (index, (expected, actual)) in decoded.iter().zip(&verified).enumerate() {
+            ensure!(
+                expected.len() == actual.len(),
+                "verify row {index} has the wrong logit count"
+            );
             let error = relative_l2(expected, actual);
             eprintln!(
                 "{} tokens, row {index}: relative L2 {error:.3e}",
