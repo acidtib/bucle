@@ -219,13 +219,44 @@ use kv_pages::{PeerAttention, PeerSlot, Placement};
 pub use kv_plan::{KvDevice, KvLocation, KvPlan, plan_kv};
 use pool::{PeerAccess, Pool};
 pub use prefix::{InvalidPrefix, PrefixState};
-pub use profile::{DeviceCosts, HostCosts};
+pub use profile::{DeviceCosts, ExpertCosts, HostCosts};
 use timing::{ExpertTiming, Stage, Timing, VisitEvents};
 use weights::{
     Controller, KIND_F32_COLUMNS, KIND_IQ2_S, KIND_IQ2_XS, KIND_IQ2_XXS, KIND_IQ3_XXS,
     KIND_MX8_REPACKED, KIND_NL4_REPACKED, KIND_NV4_REPACKED, KIND_Q4_K, KIND_Q5_K,
     KIND_Q5_REPACKED, KIND_Q6_K, KIND_Q8_REPACKED, LayerWeights, Matrix,
 };
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExpertFormat {
+    pub format: String,
+    pub first_layer: usize,
+}
+
+pub fn expert_formats(model: &Model) -> Vec<ExpertFormat> {
+    let mut formats = Vec::<ExpertFormat>::new();
+    for (index, layer) in model.layers.iter().enumerate() {
+        if layer.experts_used == 0 {
+            continue;
+        }
+        let format = layer_expert_format(layer);
+        if !formats.iter().any(|known| known.format == format) {
+            formats.push(ExpertFormat {
+                format,
+                first_layer: index,
+            });
+        }
+    }
+    formats
+}
+
+pub(crate) fn layer_expert_format(layer: &Layer) -> String {
+    format!(
+        "{}/{}",
+        layer.gate_up.kind().name(),
+        layer.down.kind().name()
+    )
+}
 
 /// GPU storage for attention projections sourced from Q8_0. Other formats are unchanged.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1170,11 +1201,18 @@ impl<'a> CudaState<'a> {
     }
 
     pub fn apply_costs(&mut self, devices: &[DeviceCosts]) -> Result<()> {
-        profile::validate_costs(devices, self.stage.pool.len())?;
-        self.stage.pool.set_costs(devices);
+        let formats = expert_formats(self.model);
+        profile::validate_costs(devices, self.stage.pool.len(), &formats)?;
+        let layers = self
+            .model
+            .layers
+            .iter()
+            .map(layer_expert_format)
+            .collect::<Vec<_>>();
         if let Some(cache) = &mut self.stage.expert_cache {
-            cache.set_costs(devices);
+            cache.set_costs(devices, &layers)?;
         }
+        self.stage.pool.set_costs(devices);
         Ok(())
     }
 
@@ -1187,11 +1225,12 @@ impl<'a> CudaState<'a> {
     }
 
     pub fn estimated_costs(&self) -> Vec<DeviceCosts> {
+        let formats = expert_formats(self.model);
         self.stage
             .pool
             .devices()
             .enumerate()
-            .map(|(ordinal, device)| device.tuning.costs(ordinal))
+            .map(|(ordinal, device)| device.tuning.costs(ordinal, &formats))
             .collect()
     }
 

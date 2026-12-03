@@ -3,6 +3,8 @@ use std::{fs, path::Path};
 use anyhow::{Context, Result, ensure};
 use cudarc::driver::{CudaContext, sys::CUdevice_attribute};
 
+use super::ExpertFormat;
+
 const SYSFS_PCI: &str = "/sys/bus/pci/devices";
 const REFERENCE_SMS: u128 = 20;
 const REFERENCE_LANES_PER_SM: u128 = 128;
@@ -15,10 +17,16 @@ const REFERENCE_LINK_PS_PER_BYTE: u64 = 1_000u64.div_ceil(REFERENCE_LINK_BYTES_P
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct DeviceCosts {
-    pub prefill_ns_per_route: u64,
-    pub decode_ns_per_hit: u64,
+    pub experts: Vec<ExpertCosts>,
     pub upload_ps_per_byte: u64,
     pub peer_ps_per_byte: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ExpertCosts {
+    pub format: String,
+    pub prefill_ns_per_route: u64,
+    pub decode_ns_per_hit: u64,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -26,7 +34,11 @@ pub struct HostCosts {
     pub cpu_ns_per_route: u64,
 }
 
-pub(super) fn validate_costs(devices: &[DeviceCosts], count: usize) -> Result<()> {
+pub(super) fn validate_costs(
+    devices: &[DeviceCosts],
+    count: usize,
+    formats: &[ExpertFormat],
+) -> Result<()> {
     ensure!(
         devices.len() == count,
         "expected costs for {count} CUDA devices, got {}",
@@ -34,11 +46,27 @@ pub(super) fn validate_costs(devices: &[DeviceCosts], count: usize) -> Result<()
     );
     for (ordinal, costs) in devices.iter().enumerate() {
         ensure!(
-            costs.prefill_ns_per_route != 0
-                && costs.decode_ns_per_hit != 0
-                && costs.upload_ps_per_byte != 0
-                && costs.peer_ps_per_byte != Some(0),
-            "CUDA device {ordinal} costs must be nonzero"
+            costs.experts.len() == formats.len(),
+            "CUDA device {ordinal} needs costs for {} expert formats, got {}",
+            formats.len(),
+            costs.experts.len()
+        );
+        for (expert, format) in costs.experts.iter().zip(formats) {
+            ensure!(
+                expert.format == format.format,
+                "CUDA device {ordinal} expert format {} does not match the model's {}",
+                expert.format,
+                format.format
+            );
+            ensure!(
+                expert.prefill_ns_per_route != 0 && expert.decode_ns_per_hit != 0,
+                "CUDA device {ordinal} costs for expert format {} must be nonzero",
+                expert.format
+            );
+        }
+        ensure!(
+            costs.upload_ps_per_byte != 0 && costs.peer_ps_per_byte != Some(0),
+            "CUDA device {ordinal} copy costs must be nonzero"
         );
         ensure!(
             costs.peer_ps_per_byte.is_none() == (ordinal == 0),
@@ -119,18 +147,22 @@ impl Tuning {
         }
     }
 
-    pub(super) fn costs(self, ordinal: usize) -> DeviceCosts {
+    pub(super) fn costs(self, ordinal: usize, formats: &[ExpertFormat]) -> DeviceCosts {
         DeviceCosts {
-            prefill_ns_per_route: self.gpu_ns_per_route,
-            decode_ns_per_hit: self.decode_ns_per_hit,
+            experts: formats
+                .iter()
+                .map(|format| ExpertCosts {
+                    format: format.format.clone(),
+                    prefill_ns_per_route: self.gpu_ns_per_route,
+                    decode_ns_per_hit: self.decode_ns_per_hit,
+                })
+                .collect(),
             upload_ps_per_byte: self.upload_ps_per_byte,
             peer_ps_per_byte: (ordinal != 0).then_some(self.peer_ps_per_byte),
         }
     }
 
     pub(super) fn set_costs(&mut self, costs: &DeviceCosts) {
-        self.gpu_ns_per_route = costs.prefill_ns_per_route;
-        self.decode_ns_per_hit = costs.decode_ns_per_hit;
         self.upload_ps_per_byte = costs.upload_ps_per_byte;
         self.peer_ps_per_byte = costs.peer_ps_per_byte.unwrap_or_default();
     }
@@ -348,6 +380,19 @@ mod tests {
         ))
     }
 
+    fn sample_formats() -> Vec<ExpertFormat> {
+        vec![
+            ExpertFormat {
+                format: "NVFP4/NVFP4".to_owned(),
+                first_layer: 0,
+            },
+            ExpertFormat {
+                format: "Q8_0/Q8_0".to_owned(),
+                first_layer: 4,
+            },
+        ]
+    }
+
     #[cfg(unix)]
     fn write(path: PathBuf, text: &str) {
         fs::write(path, text).expect("write link capability");
@@ -371,24 +416,48 @@ mod tests {
     fn device_costs_export_and_replace_only_expert_and_copy_tuning() {
         let mut tuning = link_tuning(8_000, 8);
         let reference = tuning;
+        let formats = sample_formats();
         assert_eq!(
-            tuning.costs(0),
+            tuning.costs(0, &formats),
             DeviceCosts {
-                prefill_ns_per_route: 5_000,
-                decode_ns_per_hit: 5_000,
+                experts: vec![
+                    ExpertCosts {
+                        format: "NVFP4/NVFP4".to_owned(),
+                        prefill_ns_per_route: 5_000,
+                        decode_ns_per_hit: 5_000,
+                    },
+                    ExpertCosts {
+                        format: "Q8_0/Q8_0".to_owned(),
+                        prefill_ns_per_route: 5_000,
+                        decode_ns_per_hit: 5_000,
+                    },
+                ],
                 upload_ps_per_byte: 167,
                 peer_ps_per_byte: None,
             }
         );
-        assert_eq!(tuning.costs(1).peer_ps_per_byte, Some(167));
+        assert_eq!(tuning.costs(1, &formats).peer_ps_per_byte, Some(167));
         let updated = DeviceCosts {
-            prefill_ns_per_route: 123,
-            decode_ns_per_hit: 456,
+            experts: vec![
+                ExpertCosts {
+                    format: "NVFP4/NVFP4".to_owned(),
+                    prefill_ns_per_route: 123,
+                    decode_ns_per_hit: 456,
+                },
+                ExpertCosts {
+                    format: "Q8_0/Q8_0".to_owned(),
+                    prefill_ns_per_route: 234,
+                    decode_ns_per_hit: 567,
+                },
+            ],
             upload_ps_per_byte: 7,
             peer_ps_per_byte: Some(89),
         };
         tuning.set_costs(&updated);
-        assert_eq!(tuning.costs(1), updated);
+        assert_eq!(tuning.gpu_ns_per_route, reference.gpu_ns_per_route);
+        assert_eq!(tuning.decode_ns_per_hit, reference.decode_ns_per_hit);
+        assert_eq!(tuning.upload_ps_per_byte, 7);
+        assert_eq!(tuning.peer_ps_per_byte, 89);
         assert_eq!(
             tuning.full_prefill_pair_budget,
             reference.full_prefill_pair_budget
@@ -405,17 +474,44 @@ mod tests {
 
     #[test]
     fn device_cost_validation_rejects_missing_and_zero_costs() {
-        let primary = Tuning::reference().costs(0);
-        let peer = Tuning::reference().costs(1);
-        assert!(validate_costs(&[primary.clone(), peer.clone()], 2).is_ok());
-        assert!(validate_costs(std::slice::from_ref(&primary), 2).is_err());
+        let formats = sample_formats();
+        let primary = Tuning::reference().costs(0, &formats);
+        let peer = Tuning::reference().costs(1, &formats);
+        assert!(validate_costs(&[primary.clone(), peer.clone()], 2, &formats).is_ok());
+        assert!(validate_costs(std::slice::from_ref(&primary), 2, &formats).is_err());
         for costs in [
             DeviceCosts {
-                prefill_ns_per_route: 0,
+                experts: Vec::new(),
                 ..peer.clone()
             },
             DeviceCosts {
-                decode_ns_per_hit: 0,
+                experts: vec![
+                    ExpertCosts {
+                        format: "Q8_0/Q8_0".to_owned(),
+                        ..peer.experts[0].clone()
+                    },
+                    peer.experts[1].clone(),
+                ],
+                ..peer.clone()
+            },
+            DeviceCosts {
+                experts: vec![
+                    ExpertCosts {
+                        prefill_ns_per_route: 0,
+                        ..peer.experts[0].clone()
+                    },
+                    peer.experts[1].clone(),
+                ],
+                ..peer.clone()
+            },
+            DeviceCosts {
+                experts: vec![
+                    peer.experts[0].clone(),
+                    ExpertCosts {
+                        decode_ns_per_hit: 0,
+                        ..peer.experts[1].clone()
+                    },
+                ],
                 ..peer.clone()
             },
             DeviceCosts {
@@ -431,9 +527,9 @@ mod tests {
                 ..peer.clone()
             },
         ] {
-            assert!(validate_costs(&[primary.clone(), costs], 2).is_err());
+            assert!(validate_costs(&[primary.clone(), costs], 2, &formats).is_err());
         }
-        assert!(validate_costs(&[peer], 1).is_err());
+        assert!(validate_costs(&[peer], 1, &formats).is_err());
     }
 
     #[test]

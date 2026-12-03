@@ -9,7 +9,7 @@ use clap::{Args, ValueEnum};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 const EXTENSION: &str = "json";
 const KEY_DOMAIN: &[u8] = b"BUCLE-DEVICE-COSTS-1";
 pub(crate) const FREE_VRAM_TOLERANCE: u64 = 512 << 20;
@@ -86,11 +86,17 @@ pub struct DeviceReading {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct StoredCosts {
-    prefill_ns_per_route: u64,
-    decode_ns_per_hit: u64,
+    experts: Vec<StoredExpertCosts>,
     upload_ps_per_byte: u64,
     #[serde(default)]
     peer_ps_per_byte: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct StoredExpertCosts {
+    format: String,
+    prefill_ns_per_route: u64,
+    decode_ns_per_hit: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -128,11 +134,28 @@ impl StoredProfile {
         for (ordinal, device) in self.devices.iter().enumerate() {
             let costs = &device.costs;
             ensure!(
-                costs.prefill_ns_per_route != 0
-                    && costs.decode_ns_per_hit != 0
-                    && costs.upload_ps_per_byte != 0
-                    && costs.peer_ps_per_byte != Some(0),
-                "CUDA device {ordinal} costs must be nonzero"
+                !costs.experts.is_empty(),
+                "CUDA device {ordinal} has no expert format costs"
+            );
+            for (index, expert) in costs.experts.iter().enumerate() {
+                ensure!(
+                    expert.prefill_ns_per_route != 0 && expert.decode_ns_per_hit != 0,
+                    "CUDA device {ordinal} costs for expert format {} must be nonzero",
+                    expert.format
+                );
+                ensure!(
+                    !costs
+                        .experts
+                        .iter()
+                        .take(index)
+                        .any(|known| known.format == expert.format),
+                    "CUDA device {ordinal} repeats expert format {}",
+                    expert.format
+                );
+            }
+            ensure!(
+                costs.upload_ps_per_byte != 0 && costs.peer_ps_per_byte != Some(0),
+                "CUDA device {ordinal} copy costs must be nonzero"
             );
             ensure!(
                 costs.peer_ps_per_byte.is_none() == (ordinal == 0),
@@ -375,8 +398,15 @@ fn stored_profile(
             .zip(&free_vram)
             .map(|(costs, &free_vram)| StoredDevice {
                 costs: StoredCosts {
-                    prefill_ns_per_route: costs.prefill_ns_per_route,
-                    decode_ns_per_hit: costs.decode_ns_per_hit,
+                    experts: costs
+                        .experts
+                        .iter()
+                        .map(|expert| StoredExpertCosts {
+                            format: expert.format.clone(),
+                            prefill_ns_per_route: expert.prefill_ns_per_route,
+                            decode_ns_per_hit: expert.decode_ns_per_hit,
+                        })
+                        .collect(),
                     upload_ps_per_byte: costs.upload_ps_per_byte,
                     peer_ps_per_byte: costs.peer_ps_per_byte,
                 },
@@ -395,8 +425,16 @@ fn stored_costs(profile: &StoredProfile) -> Vec<bucle_engine::DeviceCosts> {
         .devices
         .iter()
         .map(|device| bucle_engine::DeviceCosts {
-            prefill_ns_per_route: device.costs.prefill_ns_per_route,
-            decode_ns_per_hit: device.costs.decode_ns_per_hit,
+            experts: device
+                .costs
+                .experts
+                .iter()
+                .map(|expert| bucle_engine::ExpertCosts {
+                    format: expert.format.clone(),
+                    prefill_ns_per_route: expert.prefill_ns_per_route,
+                    decode_ns_per_hit: expert.decode_ns_per_hit,
+                })
+                .collect(),
             upload_ps_per_byte: device.costs.upload_ps_per_byte,
             peer_ps_per_byte: device.costs.peer_ps_per_byte,
         })
@@ -417,12 +455,14 @@ fn print_line(
 ) {
     let mut segments = Vec::with_capacity(devices.len() + 1);
     for (ordinal, costs) in devices.iter().enumerate() {
-        let mut segment = format!(
-            "GPU {ordinal} prefill {} ns/route, decode {} ns/hit, upload {}",
-            costs.prefill_ns_per_route,
-            costs.decode_ns_per_hit,
-            bandwidth(costs.upload_ps_per_byte)
-        );
+        let mut segment = format!("GPU {ordinal}");
+        for expert in &costs.experts {
+            segment.push_str(&format!(
+                " {} prefill {} ns/route, decode {} ns/hit,",
+                expert.format, expert.prefill_ns_per_route, expert.decode_ns_per_hit
+            ));
+        }
+        segment.push_str(&format!(" upload {}", bandwidth(costs.upload_ps_per_byte)));
         if let Some(peer) = costs.peer_ps_per_byte {
             segment.push_str(&format!(", peer {}", bandwidth(peer)));
         }
@@ -619,14 +659,28 @@ mod tests {
         }
     }
 
+    fn sample_experts(prefill: u64, decode: u64) -> Vec<StoredExpertCosts> {
+        vec![
+            StoredExpertCosts {
+                format: "NVFP4/NVFP4".to_owned(),
+                prefill_ns_per_route: prefill,
+                decode_ns_per_hit: decode,
+            },
+            StoredExpertCosts {
+                format: "Q8_0/Q8_0".to_owned(),
+                prefill_ns_per_route: prefill + 100,
+                decode_ns_per_hit: decode + 100,
+            },
+        ]
+    }
+
     fn sample_profile(prefill: u64, free_vram: [u64; 2]) -> StoredProfile {
         StoredProfile {
             version: VERSION,
             devices: vec![
                 StoredDevice {
                     costs: StoredCosts {
-                        prefill_ns_per_route: prefill,
-                        decode_ns_per_hit: 41_000,
+                        experts: sample_experts(prefill, 41_000),
                         upload_ps_per_byte: 164,
                         peer_ps_per_byte: None,
                     },
@@ -634,8 +688,7 @@ mod tests {
                 },
                 StoredDevice {
                     costs: StoredCosts {
-                        prefill_ns_per_route: prefill + 32,
-                        decode_ns_per_hit: 40_800,
+                        experts: sample_experts(prefill + 32, 40_800),
                         upload_ps_per_byte: 167,
                         peer_ps_per_byte: Some(192),
                     },
@@ -786,12 +839,12 @@ mod tests {
         assert!(select_profile(DeviceCostsMode::Auto, true, &path, 2, &readings).is_none());
 
         let mut wrong = sample_profile(4_870, [4 << 30, 3 << 30]);
-        wrong.version = 2;
+        wrong.version = 3;
         write_profile(&path, &wrong).expect("write wrong version");
         assert!(select_profile(DeviceCostsMode::Auto, true, &path, 2, &readings).is_none());
 
         let mut zero = sample_profile(4_870, [4 << 30, 3 << 30]);
-        zero.devices[0].costs.prefill_ns_per_route = 0;
+        zero.devices[0].costs.experts[0].prefill_ns_per_route = 0;
         write_profile(&path, &zero).expect("write zero cost");
         assert!(select_profile(DeviceCostsMode::Auto, true, &path, 2, &readings).is_none());
 
@@ -863,16 +916,39 @@ mod tests {
         let value: serde_json::Value = serde_json::from_slice(&text).expect("parse JSON value");
         assert_eq!(
             value.get("version").and_then(serde_json::Value::as_u64),
-            Some(1)
+            Some(2)
         );
         assert!(
             value
                 .get("devices")
                 .and_then(serde_json::Value::as_array)
-                .is_some_and(|devices| devices
-                    .iter()
-                    .all(|device| device.get("free_vram").is_some()))
+                .is_some_and(|devices| devices.iter().all(|device| {
+                    device.get("free_vram").is_some()
+                        && device
+                            .get("experts")
+                            .and_then(serde_json::Value::as_array)
+                            .is_some_and(|experts| experts.len() == 2)
+                }))
         );
+    }
+
+    #[test]
+    fn expert_format_lists_must_be_present_distinct_and_nonzero() {
+        let valid = sample_profile(4_870, [4 << 30, 3 << 30]);
+        valid.validate(2).expect("two expert formats are valid");
+        assert_eq!(valid.devices[0].costs.experts.len(), 2);
+
+        let mut empty = sample_profile(4_870, [4 << 30, 3 << 30]);
+        empty.devices[0].costs.experts.clear();
+        assert!(empty.validate(2).is_err());
+
+        let mut duplicate = sample_profile(4_870, [4 << 30, 3 << 30]);
+        duplicate.devices[1].costs.experts[1].format = "NVFP4/NVFP4".to_owned();
+        assert!(duplicate.validate(2).is_err());
+
+        let mut zero = sample_profile(4_870, [4 << 30, 3 << 30]);
+        zero.devices[0].costs.experts[1].decode_ns_per_hit = 0;
+        assert!(zero.validate(2).is_err());
     }
 
     #[test]
@@ -885,7 +961,7 @@ mod tests {
         assert!(load_profile(&path, 2).is_none());
 
         let mut wrong = sample_profile(4_870, [4 << 30, 3 << 30]);
-        wrong.version = 2;
+        wrong.version = 3;
         fs::write(
             &path,
             serde_json::to_vec(&wrong).expect("serialize profile"),
@@ -894,7 +970,7 @@ mod tests {
         assert!(load_profile(&path, 2).is_none());
 
         let mut zero = sample_profile(4_870, [4 << 30, 3 << 30]);
-        zero.devices[1].costs.decode_ns_per_hit = 0;
+        zero.devices[1].costs.experts[1].decode_ns_per_hit = 0;
         fs::write(&path, serde_json::to_vec(&zero).expect("serialize profile"))
             .expect("write zero cost");
         assert!(load_profile(&path, 2).is_none());

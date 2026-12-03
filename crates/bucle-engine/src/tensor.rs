@@ -107,6 +107,33 @@ fn e8m0_half(byte: u8) -> f32 {
 }
 
 impl Kind {
+    #[cfg(feature = "cuda")]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::F32 => "F32",
+            Self::F16 => "F16",
+            Self::BF16 => "BF16",
+            Self::Q8 => "Q8_0",
+            Self::Q3K => "Q3_K",
+            Self::Q4K => "Q4_K",
+            Self::Q5K => "Q5_K",
+            Self::Q6K => "Q6_K",
+            Self::Iq2Xxs => "IQ2_XXS",
+            Self::Iq2Xs => "IQ2_XS",
+            Self::Iq3Xxs => "IQ3_XXS",
+            Self::Iq3S => "IQ3_S",
+            Self::Iq2S => "IQ2_S",
+            Self::Iq1S => "IQ1_S",
+            Self::Iq4Nl => "IQ4_NL",
+            Self::Iq4Xs => "IQ4_XS",
+            Self::Nv4 => "NVFP4_NATIVE",
+            Self::Mx8 => "MXFP8",
+            Self::GgmlNv4 => "NVFP4",
+            Self::Mxfp4 => "MXFP4",
+            Self::Q2 => "Q2_0",
+        }
+    }
+
     pub(crate) fn dense_cuda_f32(self) -> bool {
         matches!(
             self,
