@@ -84,8 +84,10 @@ The core design rule: **store weights by physical layer, store inference state b
 - Push the branch and open the pull request without asking once its gates pass. Fill in
   `.github/pull_request_template.md`: what changed, how it was checked (gates, quality and bench
   numbers) and `Closes #N` for each issue it fixes.
-- The maintainer reviews and merges. Do not merge your own pull requests. Address review comments
-  with new commits on the same branch.
+- Review your diff, then squash-merge the pull request once CI passes, and for forward-pass changes
+  once the gates and measurements above are in it. Merge stacked pull requests base first, and
+  retarget the next one to `main` before deleting the base branch. Address review comments with
+  new commits on the same branch.
 - Make quality trade-offs (a lower KV or dense precision, skipping experts) on your own judgment when
   they serve the mission. Measure the quality cost against the reference, record it in the pull
   request, and keep lossy options opt-in until the numbers justify a default.
