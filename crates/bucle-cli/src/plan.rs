@@ -10,7 +10,7 @@ use cudarc::driver::CudaContext;
 
 use crate::{
     hub,
-    startup::{MIB, available_bytes, fixed_bytes},
+    startup::{MIB, available_bytes, check_primary_vram, first_page_bytes, fixed_bytes},
 };
 
 const GIB: f64 = (1u64 << 30) as f64;
@@ -136,6 +136,8 @@ impl Pool {
             .checked_mul(LARGE_CHUNK_GROWTH)
             .context("sliding-window ring too large")?;
         let fixed = fixed_bytes(layout.dense_bytes(), false, ring_bytes, 0)?;
+        let bytes_per_token = usize::try_from(layout.kv_bytes_per_token)
+            .context("K/V row too large for this platform")?;
         let probes = crate::gpus::probe_all()?;
         let gpu_bytes = probes
             .iter()
@@ -145,15 +147,17 @@ impl Pool {
                 let (free, total) = device
                     .mem_get_info()
                     .with_context(|| format!("read VRAM on CUDA device {}", probe.ordinal))?;
+                let available = available_bytes(probe.ordinal, free, total, fixed, probe.display);
                 let first_page = if probe.ordinal == 0 {
-                    INITIAL_KV_TOKENS as u64 * layout.kv_bytes_per_token
+                    let page =
+                        first_page_bytes(None, INITIAL_KV_TOKENS, available, bytes_per_token)?;
+                    check_primary_vram(&probe.name, probe.total_bytes, fixed, probe.display, page)?;
+                    page
                 } else {
                     0
                 };
-                Ok(
-                    (available_bytes(probe.ordinal, free, total, fixed, probe.display) as u64)
-                        .saturating_sub(first_page),
-                )
+                u64::try_from(available.saturating_sub(first_page))
+                    .context("GPU budget too large for this platform")
             })
             .collect::<Result<_>>()?;
         Ok(Self {
