@@ -60,7 +60,12 @@ enum Command {
         /// lookup and verify them in one pass (CUDA only). With exact routing and the
         /// expert cache off, output equals plain greedy. With the cache on, speculation
         /// changes which device computes an expert, which can break near-ties differently.
-        #[arg(long, default_value_t = 0)]
+        #[arg(
+            long,
+            default_value_t = 0,
+            value_parser = clap::builder::RangedU64ValueParser::<usize>::new()
+                .range(0..=DraftDepth::MAX_DEPTH as u64)
+        )]
         speculate: usize,
         /// DSpark drafter GGUF for --speculate (prompt lookup without it).
         #[arg(long)]
@@ -733,6 +738,25 @@ fn run(command: &Command, input: &Input, state: &mut impl Inference) -> Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejects_speculate_beyond_verify_limit() {
+        let parse = |speculate: &str| {
+            Cli::try_parse_from([
+                "bucle",
+                "bench",
+                "model.gguf",
+                "--tokens",
+                "1",
+                "--speculate",
+                speculate,
+            ])
+        };
+        let max = DraftDepth::MAX_DEPTH.to_string();
+        let over = (DraftDepth::MAX_DEPTH + 1).to_string();
+        assert!(parse(&max).is_ok());
+        assert!(parse(&over).is_err());
+    }
 
     #[test]
     fn reads_prompt_token_file() {
