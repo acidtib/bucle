@@ -12,6 +12,7 @@ use sha2::{Digest, Sha256};
 const VERSION: u32 = 2;
 const EXTENSION: &str = "json";
 const KEY_DOMAIN: &[u8] = b"BUCLE-DEVICE-COSTS-1";
+const PREFIX_COSTS_DOMAIN: &[u8] = b"BUCLE-PREFIX-DEVICE-COSTS-1";
 pub(crate) const FREE_VRAM_TOLERANCE: u64 = 512 << 20;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -85,7 +86,7 @@ pub struct DeviceReading {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-struct StoredCosts {
+pub(crate) struct StoredCosts {
     experts: Vec<StoredExpertCosts>,
     upload_ps_per_byte: u64,
     #[serde(default)]
@@ -214,6 +215,27 @@ fn identity_key(
 
 fn hex(digest: &[u8; 32]) -> String {
     digest.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+pub(crate) fn costs_identity(costs: &[StoredCosts]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(PREFIX_COSTS_DOMAIN);
+    hasher.update((costs.len() as u64).to_le_bytes());
+    for costs in costs {
+        hasher.update((costs.experts.len() as u64).to_le_bytes());
+        for expert in &costs.experts {
+            hasher.update((expert.format.len() as u64).to_le_bytes());
+            hasher.update(expert.format.as_bytes());
+            hasher.update(expert.prefill_ns_per_route.to_le_bytes());
+            hasher.update(expert.decode_ns_per_hit.to_le_bytes());
+        }
+        hasher.update(costs.upload_ps_per_byte.to_le_bytes());
+        let peer = costs.peer_ps_per_byte;
+        hasher.update([u8::from(peer.is_some())]);
+        hasher.update(peer.unwrap_or_default().to_le_bytes());
+    }
+    let digest: [u8; 32] = hasher.finalize().into();
+    hex(&digest)
 }
 
 fn load_profile(path: &Path, devices: usize) -> Option<StoredProfile> {
@@ -374,6 +396,26 @@ fn key_from(files: &[&Path], readings: &[DeviceReading], peer_routes: &[bool]) -
 }
 
 #[cfg(feature = "cuda")]
+fn stored_costs_of(devices: &[bucle_engine::DeviceCosts]) -> Vec<StoredCosts> {
+    devices
+        .iter()
+        .map(|costs| StoredCosts {
+            experts: costs
+                .experts
+                .iter()
+                .map(|expert| StoredExpertCosts {
+                    format: expert.format.clone(),
+                    prefill_ns_per_route: expert.prefill_ns_per_route,
+                    decode_ns_per_hit: expert.decode_ns_per_hit,
+                })
+                .collect(),
+            upload_ps_per_byte: costs.upload_ps_per_byte,
+            peer_ps_per_byte: costs.peer_ps_per_byte,
+        })
+        .collect()
+}
+
+#[cfg(feature = "cuda")]
 fn stored_profile(
     readings: Option<&[DeviceReading]>,
     devices: &[bucle_engine::DeviceCosts],
@@ -393,25 +435,10 @@ fn stored_profile(
     };
     Ok(StoredProfile {
         version: VERSION,
-        devices: devices
-            .iter()
-            .zip(&free_vram)
-            .map(|(costs, &free_vram)| StoredDevice {
-                costs: StoredCosts {
-                    experts: costs
-                        .experts
-                        .iter()
-                        .map(|expert| StoredExpertCosts {
-                            format: expert.format.clone(),
-                            prefill_ns_per_route: expert.prefill_ns_per_route,
-                            decode_ns_per_hit: expert.decode_ns_per_hit,
-                        })
-                        .collect(),
-                    upload_ps_per_byte: costs.upload_ps_per_byte,
-                    peer_ps_per_byte: costs.peer_ps_per_byte,
-                },
-                free_vram,
-            })
+        devices: stored_costs_of(devices)
+            .into_iter()
+            .zip(free_vram)
+            .map(|(costs, free_vram)| StoredDevice { costs, free_vram })
             .collect(),
         host: StoredHost {
             cpu_ns_per_route: host.cpu_ns_per_route,
@@ -507,9 +534,20 @@ pub fn resolve(
     files: &[&Path],
     readings: Option<&[DeviceReading]>,
 ) {
+    resolve_applied(args, state, model, files, readings);
+}
+
+#[cfg(feature = "cuda")]
+pub(crate) fn resolve_applied(
+    args: &DeviceCostsArgs,
+    state: &mut bucle_engine::cuda::CudaState<'_>,
+    model: &bucle_engine::Model,
+    files: &[&Path],
+    readings: Option<&[DeviceReading]>,
+) -> Vec<StoredCosts> {
     if args.mode == DeviceCostsMode::Estimate {
         print_estimated(state);
-        return;
+        return stored_costs_of(&state.estimated_costs());
     }
     let pinned = args.file.as_deref();
     let target = match pinned {
@@ -545,7 +583,7 @@ pub fn resolve(
                         cpu_ns_per_route: profile.host.cpu_ns_per_route,
                     };
                     print_line(source, &devices, Some(&host));
-                    return;
+                    return stored_costs_of(&devices);
                 }
                 Err(error) => {
                     eprintln!(
@@ -565,7 +603,7 @@ pub fn resolve(
                     "warning: could not apply measured device costs: {error:#}; using estimates"
                 );
                 print_estimated(state);
-                return;
+                return stored_costs_of(&state.estimated_costs());
             }
             let saved = match &target {
                 Some(path) => match stored_profile(readings, &devices, &host)
@@ -588,10 +626,12 @@ pub fn resolve(
                 format!("measured in {elapsed:.1} s")
             };
             print_line(&source, &devices, Some(&host));
+            stored_costs_of(&devices)
         }
         Err(error) => {
             eprintln!("warning: could not measure device costs: {error:#}; using estimates");
             print_estimated(state);
+            stored_costs_of(&state.estimated_costs())
         }
     }
 }
@@ -983,6 +1023,39 @@ mod tests {
         .expect("write valid profile");
         assert!(load_profile(&path, 1).is_none());
         assert_eq!(load_profile(&path, 2), Some(valid));
+    }
+
+    #[test]
+    fn device_cost_profiles_change_the_prefix_identity() {
+        let profile = sample_profile(4_870, [4 << 30, 3 << 30]);
+        let costs = |profile: &StoredProfile| -> Vec<StoredCosts> {
+            profile
+                .devices
+                .iter()
+                .map(|device| device.costs.clone())
+                .collect()
+        };
+        let base = costs(&profile);
+        assert_eq!(
+            costs_identity(&base),
+            costs_identity(&costs(&profile.clone()))
+        );
+
+        let mut prefill = profile.clone();
+        prefill.devices[0].costs.experts[0].prefill_ns_per_route += 1;
+        let mut decode = profile.clone();
+        decode.devices[1].costs.experts[1].decode_ns_per_hit += 1;
+        let mut upload = profile.clone();
+        upload.devices[0].costs.upload_ps_per_byte += 1;
+        let mut peer = profile.clone();
+        peer.devices[1].costs.peer_ps_per_byte = Some(1_000);
+        let mut format = profile.clone();
+        format.devices[0].costs.experts[0].format = "Q4_0/Q4_0".to_owned();
+        let mut missing = profile.clone();
+        missing.devices.pop();
+        for variant in [prefill, decode, upload, peer, format, missing] {
+            assert_ne!(costs_identity(&base), costs_identity(&costs(&variant)));
+        }
     }
 
     #[test]
