@@ -217,7 +217,7 @@ use expert_cache::{
 use experts::{ExpertWeights, ExpertWork};
 use kv_pages::{PeerAttention, PeerSlot, Placement};
 pub use kv_plan::{KvDevice, KvLocation, KvPlan, plan_kv};
-use pool::Pool;
+use pool::{PeerAccess, Pool};
 pub use prefix::{InvalidPrefix, PrefixState};
 pub use profile::{DeviceCosts, HostCosts};
 use timing::{ExpertTiming, Stage, Timing, VisitEvents};
@@ -1176,6 +1176,14 @@ impl<'a> CudaState<'a> {
             cache.set_costs(devices);
         }
         Ok(())
+    }
+
+    pub fn peer_routes(&self) -> Vec<bool> {
+        self.stage
+            .pool
+            .decode_peers()
+            .map(|(_, _, access)| matches!(access, PeerAccess::Direct))
+            .collect()
     }
 
     pub fn estimated_costs(&self) -> Vec<DeviceCosts> {

@@ -476,6 +476,7 @@ fn main() -> Result<()> {
             format,
             attention,
         )?;
+        let readings = input.device_costs.read_before_build();
         let mut state = plan.build(&model, benchmark, format, attention, prefill_activations)?;
         state.set_tail_skip(input.tail_skip)?;
         state.set_loopcd(input.loopcd)?;
@@ -494,7 +495,13 @@ fn main() -> Result<()> {
                 _ => None,
             })
             .collect();
-        bucle_cli::resolve_device_costs(&input.device_costs, &mut state, &model, &files);
+        bucle_cli::resolve_device_costs(
+            &input.device_costs,
+            &mut state,
+            &model,
+            &files,
+            readings.as_deref(),
+        );
         bucle_cli::print_expert_pool(&state, &model, attention, prefill_activations)?;
         return run(&command, input, &mut state);
     }

@@ -166,6 +166,7 @@ pub(crate) fn with_session(
         format,
         args.attn_format,
     )?;
+    let readings = args.device_costs.read_before_build();
     let context = plan.kv.limit;
     let placement = format!(
         "experts {:?} loan {:?}",
@@ -200,7 +201,13 @@ pub(crate) fn with_session(
             );
         }
     }
-    device_costs::resolve(&args.device_costs, &mut state, &model, &files);
+    device_costs::resolve(
+        &args.device_costs,
+        &mut state,
+        &model,
+        &files,
+        readings.as_deref(),
+    );
     print_expert_pool(&state, &model, args.attn_format, args.prefill_activations)?;
     let mut session = Session::new(state, tokenizer, template, context, draft.is_some());
     if !prefix_args.no_prefix_cache && prefix_args.prefix_cache_mib == 0 {

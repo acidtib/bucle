@@ -1,5 +1,4 @@
 use std::{
-    ffi::OsStr,
     fs,
     io::ErrorKind,
     path::{Path, PathBuf},
@@ -36,11 +35,40 @@ pub struct DeviceCostsArgs {
     #[arg(
         long = "device-costs-dir",
         value_name = "DIR",
+        conflicts_with = "file",
         help = "Directory for stored device cost profiles. By default \
                 `$XDG_CACHE_HOME/bucle/devices` (`~/.cache/bucle/devices`), or \
                 `%LOCALAPPDATA%\\bucle\\devices` on Windows."
     )]
     pub(crate) dir: Option<PathBuf>,
+    #[arg(
+        long = "device-costs-file",
+        value_name = "FILE",
+        conflicts_with = "dir",
+        help = "Use FILE as this run's device cost profile, without a key or free VRAM check. \
+                A valid file is reused as pinned costs; a missing or invalid one is measured and \
+                written there."
+    )]
+    pub(crate) file: Option<PathBuf>,
+}
+
+impl DeviceCostsArgs {
+    #[cfg(feature = "cuda")]
+    pub fn read_before_build(&self) -> Option<Vec<DeviceReading>> {
+        if self.mode == DeviceCostsMode::Estimate {
+            return None;
+        }
+        match read_devices() {
+            Ok(readings) => Some(readings),
+            Err(error) => {
+                eprintln!(
+                    "warning: could not read the CUDA device profile: {error:#}; measuring \
+                     without a saved profile"
+                );
+                None
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -50,9 +78,8 @@ struct DeviceDescriptor {
     total_vram: u64,
 }
 
-#[cfg(feature = "cuda")]
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct DeviceReading {
+pub struct DeviceReading {
     descriptor: DeviceDescriptor,
     free_vram: u64,
 }
@@ -137,7 +164,7 @@ fn identity_key(
     files: &[[u8; 32]],
     devices: &[DeviceDescriptor],
     driver: u32,
-    peer: Option<&OsStr>,
+    peer_routes: &[bool],
 ) -> [u8; 32] {
     let mut hasher = Sha256::new();
     hasher.update(KEY_DOMAIN);
@@ -155,14 +182,9 @@ fn identity_key(
         hasher.update(device.total_vram.to_le_bytes());
     }
     hasher.update(driver.to_le_bytes());
-    match peer {
-        Some(value) => {
-            let bytes = value.as_encoded_bytes();
-            hasher.update([1]);
-            hasher.update((bytes.len() as u64).to_le_bytes());
-            hasher.update(bytes);
-        }
-        None => hasher.update([0]),
+    hasher.update((peer_routes.len() as u64).to_le_bytes());
+    for &direct in peer_routes {
+        hasher.update([u8::from(direct)]);
     }
     hasher.finalize().into()
 }
@@ -292,6 +314,7 @@ fn profile_path(
     args: &DeviceCostsArgs,
     files: &[&Path],
     readings: &[DeviceReading],
+    peer_routes: &[bool],
 ) -> Result<PathBuf> {
     let dir = match &args.dir {
         Some(dir) => dir.clone(),
@@ -299,12 +322,12 @@ fn profile_path(
             .context("set --device-costs-dir, XDG_CACHE_HOME or HOME for saved device costs")?
             .join("devices"),
     };
-    let digest = key_from(files, readings)?;
+    let digest = key_from(files, readings, peer_routes)?;
     Ok(dir.join(format!("{}.{EXTENSION}", hex(&digest))))
 }
 
 #[cfg(feature = "cuda")]
-fn key_from(files: &[&Path], readings: &[DeviceReading]) -> Result<[u8; 32]> {
+fn key_from(files: &[&Path], readings: &[DeviceReading], peer_routes: &[bool]) -> Result<[u8; 32]> {
     let binary = crate::prefix_cache::binary_hash()?;
     let hashes = files
         .iter()
@@ -323,35 +346,41 @@ fn key_from(files: &[&Path], readings: &[DeviceReading]) -> Result<[u8; 32]> {
         &hashes,
         &devices,
         driver_version()?,
-        std::env::var_os("BUCLE_PEER_ACCESS").as_deref(),
+        peer_routes,
     ))
 }
 
 #[cfg(feature = "cuda")]
 fn stored_profile(
-    readings: &[DeviceReading],
+    readings: Option<&[DeviceReading]>,
     devices: &[bucle_engine::DeviceCosts],
     host: &bucle_engine::HostCosts,
 ) -> Result<StoredProfile> {
-    ensure!(
-        readings.len() == devices.len(),
-        "measured {} CUDA devices but read {}",
-        devices.len(),
-        readings.len()
-    );
+    let free_vram: Vec<u64> = match readings {
+        Some(readings) => {
+            ensure!(
+                readings.len() == devices.len(),
+                "measured {} CUDA devices but read {}",
+                devices.len(),
+                readings.len()
+            );
+            readings.iter().map(|reading| reading.free_vram).collect()
+        }
+        None => vec![0; devices.len()],
+    };
     Ok(StoredProfile {
         version: VERSION,
         devices: devices
             .iter()
-            .zip(readings)
-            .map(|(costs, reading)| StoredDevice {
+            .zip(&free_vram)
+            .map(|(costs, &free_vram)| StoredDevice {
                 costs: StoredCosts {
                     prefill_ns_per_route: costs.prefill_ns_per_route,
                     decode_ns_per_hit: costs.decode_ns_per_hit,
                     upload_ps_per_byte: costs.upload_ps_per_byte,
                     peer_ps_per_byte: costs.peer_ps_per_byte,
                 },
-                free_vram: reading.free_vram,
+                free_vram,
             })
             .collect(),
         host: StoredHost {
@@ -410,60 +439,78 @@ fn print_estimated(state: &bucle_engine::cuda::CudaState<'_>) {
     print_line("estimated", &state.estimated_costs(), None);
 }
 
+fn select_profile(
+    mode: DeviceCostsMode,
+    pinned: bool,
+    path: &Path,
+    devices: usize,
+    readings: &[DeviceReading],
+) -> Option<StoredProfile> {
+    if mode == DeviceCostsMode::Measure {
+        return None;
+    }
+    let profile = load_profile(path, devices)?;
+    if !pinned {
+        let free_vram: Vec<u64> = readings.iter().map(|reading| reading.free_vram).collect();
+        if !profile.matches_free_vram(&free_vram) {
+            return None;
+        }
+    }
+    Some(profile)
+}
+
 #[cfg(feature = "cuda")]
 pub fn resolve(
     args: &DeviceCostsArgs,
     state: &mut bucle_engine::cuda::CudaState<'_>,
     model: &bucle_engine::Model,
     files: &[&Path],
+    readings: Option<&[DeviceReading]>,
 ) {
     if args.mode == DeviceCostsMode::Estimate {
         print_estimated(state);
         return;
     }
-    let readings = match read_devices() {
-        Ok(readings) => Some(readings),
-        Err(error) => {
-            eprintln!(
-                "warning: could not read the CUDA device profile: {error:#}; measuring without \
-                 a saved profile"
-            );
-            None
-        }
-    };
-    let target = match &readings {
-        Some(readings) => match profile_path(args, files, readings) {
-            Ok(path) => Some(path),
-            Err(error) => {
-                eprintln!(
-                    "warning: could not resolve the device cost profile: {error:#}; measuring \
-                     without a saved profile"
-                );
-                None
+    let pinned = args.file.as_deref();
+    let target = match pinned {
+        Some(path) => Some(path.to_path_buf()),
+        None => match readings {
+            Some(readings) => {
+                let peer_routes = state.peer_routes();
+                match profile_path(args, files, readings, &peer_routes) {
+                    Ok(path) => Some(path),
+                    Err(error) => {
+                        eprintln!(
+                            "warning: could not resolve the device cost profile: {error:#}; \
+                             measuring without a saved profile"
+                        );
+                        None
+                    }
+                }
             }
+            None => None,
         },
-        None => None,
     };
-    if args.mode == DeviceCostsMode::Auto
-        && let (Some(readings), Some(path)) = (&readings, &target)
-    {
-        let current: Vec<u64> = readings.iter().map(|reading| reading.free_vram).collect();
-        if path.exists()
-            && let Some(profile) = load_profile(path, readings.len())
-            && profile.matches_free_vram(&current)
+    let device_count = state.estimated_costs().len();
+    if let Some(path) = &target {
+        let readings = readings.unwrap_or_default();
+        if let Some(profile) =
+            select_profile(args.mode, pinned.is_some(), path, device_count, readings)
         {
             let devices = stored_costs(&profile);
+            let source = if pinned.is_some() { "pinned" } else { "stored" };
             match state.apply_costs(&devices) {
                 Ok(()) => {
                     let host = bucle_engine::HostCosts {
                         cpu_ns_per_route: profile.host.cpu_ns_per_route,
                     };
-                    print_line("stored", &devices, Some(&host));
+                    print_line(source, &devices, Some(&host));
                     return;
                 }
                 Err(error) => {
                     eprintln!(
-                        "warning: could not apply stored device costs: {error:#}; measuring again"
+                        "warning: could not apply {source} device costs: {error:#}; measuring \
+                         again"
                     );
                 }
             }
@@ -480,22 +527,20 @@ pub fn resolve(
                 print_estimated(state);
                 return;
             }
-            let saved = match (&target, &readings) {
-                (Some(path), Some(readings)) => {
-                    match stored_profile(readings, &devices, &host)
-                        .and_then(|profile| write_profile(path, &profile))
-                    {
-                        Ok(()) => true,
-                        Err(error) => {
-                            eprintln!(
-                                "warning: could not save device costs to {}: {error:#}",
-                                path.display()
-                            );
-                            false
-                        }
+            let saved = match &target {
+                Some(path) => match stored_profile(readings, &devices, &host)
+                    .and_then(|profile| write_profile(path, &profile))
+                {
+                    Ok(()) => true,
+                    Err(error) => {
+                        eprintln!(
+                            "warning: could not save device costs to {}: {error:#}",
+                            path.display()
+                        );
+                        false
                     }
-                }
-                _ => false,
+                },
+                None => false,
             };
             let source = if saved {
                 format!("measured in {elapsed:.1} s, saved")
@@ -567,6 +612,13 @@ mod tests {
         }
     }
 
+    fn reading(free_vram: u64) -> DeviceReading {
+        DeviceReading {
+            descriptor: descriptor("GTX 1080", "00000000:01:00.0", 8 << 30),
+            free_vram,
+        }
+    }
+
     fn sample_profile(prefill: u64, free_vram: [u64; 2]) -> StoredProfile {
         StoredProfile {
             version: VERSION,
@@ -616,6 +668,7 @@ mod tests {
         let default = TestCli::parse_from(["bucle"]);
         assert_eq!(default.costs.mode, DeviceCostsMode::Auto);
         assert!(default.costs.dir.is_none());
+        assert!(default.costs.file.is_none());
 
         let measure = TestCli::parse_from([
             "bucle",
@@ -627,7 +680,30 @@ mod tests {
         assert_eq!(measure.costs.mode, DeviceCostsMode::Measure);
         assert_eq!(measure.costs.dir.as_deref(), Some(Path::new("costs")));
 
-        let estimate = TestCli::parse_from(["bucle", "--device-costs", "estimate"]);
+        let pinned = TestCli::parse_from(["bucle", "--device-costs-file", "profile.json"]);
+        assert_eq!(
+            pinned.costs.file.as_deref(),
+            Some(Path::new("profile.json"))
+        );
+        assert!(pinned.costs.dir.is_none());
+        assert!(
+            TestCli::try_parse_from([
+                "bucle",
+                "--device-costs-dir",
+                "costs",
+                "--device-costs-file",
+                "profile.json",
+            ])
+            .is_err()
+        );
+
+        let estimate = TestCli::parse_from([
+            "bucle",
+            "--device-costs",
+            "estimate",
+            "--device-costs-file",
+            "profile.json",
+        ]);
         assert_eq!(estimate.costs.mode, DeviceCostsMode::Estimate);
         assert!(TestCli::try_parse_from(["bucle", "--device-costs", "nope"]).is_err());
     }
@@ -637,41 +713,118 @@ mod tests {
         let binary = [1u8; 32];
         let files = [[2u8; 32]];
         let devices = [descriptor("GTX 1080", "00000000:01:00.0", 8 << 30)];
-        let peer = Some(OsStr::new("auto"));
-        let base = identity_key(&binary, &files, &devices, 12_090, peer);
-        assert_eq!(base, identity_key(&binary, &files, &devices, 12_090, peer));
+        let routes = [true];
+        let base = identity_key(&binary, &files, &devices, 12_090, &routes);
+        assert_eq!(
+            base,
+            identity_key(&binary, &files, &devices, 12_090, &routes)
+        );
         let cases = [
-            identity_key(&[9u8; 32], &files, &devices, 12_090, peer),
-            identity_key(&binary, &[[3u8; 32]], &devices, 12_090, peer),
-            identity_key(&binary, &[[2u8; 32], [4u8; 32]], &devices, 12_090, peer),
+            identity_key(&[9u8; 32], &files, &devices, 12_090, &routes),
+            identity_key(&binary, &[[3u8; 32]], &devices, 12_090, &routes),
+            identity_key(&binary, &[[2u8; 32], [4u8; 32]], &devices, 12_090, &routes),
             identity_key(
                 &binary,
                 &files,
                 &[descriptor("GTX 1080 Ti", "00000000:01:00.0", 8 << 30)],
                 12_090,
-                peer,
+                &routes,
             ),
             identity_key(
                 &binary,
                 &files,
                 &[descriptor("GTX 1080", "00000000:02:00.0", 8 << 30)],
                 12_090,
-                peer,
+                &routes,
             ),
             identity_key(
                 &binary,
                 &files,
                 &[descriptor("GTX 1080", "00000000:01:00.0", 11 << 30)],
                 12_090,
-                peer,
+                &routes,
             ),
-            identity_key(&binary, &files, &devices, 12_100, peer),
-            identity_key(&binary, &files, &devices, 12_090, Some(OsStr::new("host"))),
-            identity_key(&binary, &files, &devices, 12_090, None),
+            identity_key(&binary, &files, &devices, 12_100, &routes),
+            identity_key(&binary, &files, &devices, 12_090, &[false]),
+            identity_key(&binary, &files, &devices, 12_090, &[true, false]),
+            identity_key(&binary, &files, &devices, 12_090, &[]),
         ];
         for candidate in cases {
             assert_ne!(candidate, base);
         }
+    }
+
+    #[test]
+    fn pinned_profile_is_used_when_valid_and_ignores_free_vram() {
+        let dir = TempDir::new("pinned-valid");
+        let path = dir.path().join("profile.json");
+        let profile = sample_profile(4_870, [1 << 30, 1 << 30]);
+        write_profile(&path, &profile).expect("write pinned profile");
+        let readings = [reading(8 << 30), reading(8 << 30)];
+        assert_eq!(
+            select_profile(DeviceCostsMode::Auto, true, &path, 2, &readings),
+            Some(profile.clone())
+        );
+        assert_eq!(
+            select_profile(DeviceCostsMode::Auto, false, &path, 2, &readings),
+            None
+        );
+        assert_eq!(
+            select_profile(DeviceCostsMode::Measure, true, &path, 2, &readings),
+            None
+        );
+    }
+
+    #[test]
+    fn missing_or_invalid_pinned_profiles_are_measured_again() {
+        let dir = TempDir::new("pinned-invalid");
+        let path = dir.path().join("profile.json");
+        let readings = [reading(4 << 30), reading(3 << 30)];
+        assert!(select_profile(DeviceCostsMode::Auto, true, &path, 2, &readings).is_none());
+
+        fs::write(&path, b"{not json").expect("write corrupt profile");
+        assert!(select_profile(DeviceCostsMode::Auto, true, &path, 2, &readings).is_none());
+
+        let mut wrong = sample_profile(4_870, [4 << 30, 3 << 30]);
+        wrong.version = 2;
+        write_profile(&path, &wrong).expect("write wrong version");
+        assert!(select_profile(DeviceCostsMode::Auto, true, &path, 2, &readings).is_none());
+
+        let mut zero = sample_profile(4_870, [4 << 30, 3 << 30]);
+        zero.devices[0].costs.prefill_ns_per_route = 0;
+        write_profile(&path, &zero).expect("write zero cost");
+        assert!(select_profile(DeviceCostsMode::Auto, true, &path, 2, &readings).is_none());
+
+        let valid = sample_profile(4_870, [4 << 30, 3 << 30]);
+        write_profile(&path, &valid).expect("write valid profile");
+        assert_eq!(
+            select_profile(DeviceCostsMode::Auto, true, &path, 2, &readings),
+            Some(valid)
+        );
+    }
+
+    #[test]
+    fn auto_profile_uses_the_free_vram_readings_it_is_given() {
+        let dir = TempDir::new("auto-readings");
+        let path = dir.path().join("profile.json");
+        let stored = [4 << 30, 3 << 30];
+        let profile = sample_profile(4_870, stored);
+        write_profile(&path, &profile).expect("write profile");
+        let matching = [reading(stored[0]), reading(stored[1])];
+        assert_eq!(
+            select_profile(DeviceCostsMode::Auto, false, &path, 2, &matching),
+            Some(profile.clone())
+        );
+        let near = [reading(stored[0] + FREE_VRAM_TOLERANCE), reading(stored[1])];
+        assert_eq!(
+            select_profile(DeviceCostsMode::Auto, false, &path, 2, &near),
+            Some(profile)
+        );
+        let moved = [
+            reading(stored[0] + FREE_VRAM_TOLERANCE + 1),
+            reading(stored[1]),
+        ];
+        assert!(select_profile(DeviceCostsMode::Auto, false, &path, 2, &moved).is_none());
     }
 
     #[test]
