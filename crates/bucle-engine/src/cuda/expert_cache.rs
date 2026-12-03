@@ -24,6 +24,7 @@ use super::{
     experts::{ExpertWork, GpuRows, Group},
     host_memory::{GIB, HostMemory, plan_mirror},
     kv_pages::Placement,
+    layer_expert_format,
     pool::{PeerAccess, Pool},
     profile::{DeviceCosts, Tuning},
     weights::{KIND_Q8_REPACKED, Matrix, repack_expert_part, repackable, repacked_len},
@@ -1146,11 +1147,11 @@ struct KvLoan {
     classes: Vec<(usize, usize)>,
 }
 
-struct PolicySlots {
+pub(super) struct PolicySlots {
     counts: Vec<Vec<usize>>,
     base_resident_bytes: u64,
     spare: Vec<usize>,
-    balanced: bool,
+    pub(super) balanced: bool,
 }
 
 fn budget_slots(budget: usize, demand: usize, stride: usize, total: usize) -> usize {
@@ -1170,20 +1171,17 @@ fn balanced_budgets(
         return None;
     }
     let demand = total_demand as u128;
-    let shares = |level: u128| -> Vec<usize> {
+    let share = |level: u128, (&budget, &(fixed, experts)): (&usize, &(u128, u128))| {
+        let share = level.saturating_sub(fixed).saturating_mul(demand) / experts.max(1);
+        usize::try_from(share).map_or(budget, |share| share.min(budget))
+    };
+    let covers = |level: u128| {
         budgets
             .iter()
             .zip(loads)
-            .map(|(&budget, &(fixed, experts))| {
-                let share = level.saturating_sub(fixed).saturating_mul(demand) / experts.max(1);
-                usize::try_from(share).map_or(budget, |share| share.min(budget))
+            .try_fold(0usize, |total, device| {
+                total.checked_add(share(level, device))
             })
-            .collect()
-    };
-    let covers = |level: u128| {
-        shares(level)
-            .iter()
-            .try_fold(0usize, |total, &share| total.checked_add(share))
             .is_none_or(|total| total >= total_demand)
     };
     let mut high = loads
@@ -1199,7 +1197,11 @@ fn balanced_budgets(
             low = middle + 1;
         }
     }
-    let mut shares = shares(high);
+    let mut shares: Vec<_> = budgets
+        .iter()
+        .zip(loads)
+        .map(|device| share(high, device))
+        .collect();
     *shares.first_mut()? = *budgets.first()?;
     Some(shares)
 }
@@ -1210,6 +1212,7 @@ fn expert_balance_loads(
     sliding_visits: u128,
     full_visits: u128,
     routes_per_token: u128,
+    measured_expert_loads: &[u128],
 ) -> Vec<(u128, u128)> {
     let full_pages = placement.host_indices().len()
         + (0..tunings.len())
@@ -1227,10 +1230,56 @@ fn expert_balance_loads(
                 fixed += (sliding_visits + full_visits) * tuning.dense_ns_per_token_visit as u128
                     + sliding_visits * attention;
             }
-            let experts = routes_per_token * u128::from(tuning.gpu_ns_per_route);
+            let experts = measured_expert_loads
+                .get(index)
+                .copied()
+                .unwrap_or_else(|| routes_per_token * u128::from(tuning.gpu_ns_per_route));
             (fixed, experts)
         })
         .collect()
+}
+
+fn measured_expert_load(
+    costs: &DeviceCosts,
+    format_demand: &HashMap<String, usize>,
+    total_demand: usize,
+    routes_per_token: u128,
+) -> u128 {
+    let weighted: u128 = costs
+        .experts
+        .iter()
+        .filter_map(|expert| {
+            format_demand
+                .get(&expert.format)
+                .map(|&demand| demand as u128 * u128::from(expert.decode_ns_per_hit))
+        })
+        .sum();
+    let demand = total_demand as u128;
+    match (weighted.checked_div(demand), weighted.checked_rem(demand)) {
+        (Some(whole), Some(part)) => whole * routes_per_token + part * routes_per_token / demand,
+        _ => 0,
+    }
+}
+
+fn scaled_expert_loads(estimated: &[u128], measured: &[u128]) -> Vec<u128> {
+    let estimated_total: u128 = estimated.iter().sum();
+    let measured_total: u128 = measured.iter().sum();
+    if measured.len() != estimated.len()
+        || measured.contains(&0)
+        || estimated.contains(&0)
+        || measured_total == 0
+    {
+        return estimated.to_vec();
+    }
+    let scaled: Vec<_> = measured
+        .iter()
+        .map(|&measured| measured.saturating_mul(estimated_total) / measured_total)
+        .collect();
+    let close = scaled
+        .iter()
+        .zip(estimated)
+        .all(|(&scaled, &estimated)| scaled.abs_diff(estimated).saturating_mul(20) <= estimated);
+    if close { estimated.to_vec() } else { scaled }
 }
 
 fn slot_bytes(counts: &[usize], classes: &[(usize, usize)]) -> usize {
@@ -1547,34 +1596,37 @@ impl ExpertCache {
         // their counts survive.
         self.policy.epoch = position / AGE_INTERVAL;
     }
+}
 
+pub(super) struct ExpertCachePlan {
+    budgets: Vec<usize>,
+    loans: Vec<usize>,
+    policy_budgets: Vec<usize>,
+    reserved_host_kv: u64,
+    experts_per_layer: Vec<usize>,
+    sizes: Vec<(usize, usize)>,
+    formats: Vec<(usize, usize)>,
+    layer_bytes: Vec<usize>,
+    class_sizes: Vec<(usize, usize)>,
+    format_demand: HashMap<String, usize>,
+    total_demand: usize,
+    staging_device: Option<usize>,
+    staging_count: usize,
+    staging_shape: (usize, usize),
+    scratch: usize,
+    sliding_visits: u128,
+    full_visits: u128,
+    routes_per_token: u128,
+}
+
+impl ExpertCachePlan {
     /// Base budgets and unallocated K/V loans, in bytes and CUDA ordinal order.
     pub(super) fn new(
-        pool: &Pool,
         model: &Model,
         budgets: &[usize],
         loans: &[usize],
         reserved_host_kv: u64,
-        placement: &Placement,
     ) -> Result<Self> {
-        ensure!(
-            budgets.len() == loans.len() && budgets.len() == 1 + pool.peers().len(),
-            "expert cache budgets and K/V loans must match the CUDA device count"
-        );
-        let tunings = (0..budgets.len())
-            .map(|ordinal| {
-                pool.get(ordinal)
-                    .map(|device| device.tuning)
-                    .with_context(|| {
-                        format!("missing CUDA device {ordinal} for expert cache tuning")
-                    })
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let route_ns = tunings
-            .iter()
-            .map(|tuning| vec![tuning.gpu_ns_per_route; model.layers.len()])
-            .collect();
-        let device = pool.primary();
         let mut experts_per_layer = Vec::new();
         let mut sizes = Vec::new();
         let mut scratch = 0;
@@ -1664,10 +1716,10 @@ impl ExpertCache {
         })?;
         ensure!(total_demand > 0, "model has no expert weights");
 
-        let mut slots = Vec::new();
-        let mut staged = Vec::new();
-        let mut format_slots = vec![Vec::new(); formats.len()];
-        let mut uploaders = (0..budgets.len()).map(|_| None).collect::<Vec<_>>();
+        let mut format_demand = HashMap::new();
+        for (layer, &bytes) in model.layers.iter().zip(&layer_bytes) {
+            *format_demand.entry(layer_expert_format(layer)).or_insert(0) += bytes;
+        }
         let (largest_gate, largest_down) = formats
             .iter()
             .fold((0, 0), |(gate, down), &(g, d)| (gate.max(g), down.max(d)));
@@ -1717,28 +1769,133 @@ impl ExpertCache {
                         routes + layer.experts_used as u128,
                     ))
                 })?;
+        Ok(Self {
+            budgets: budgets.to_vec(),
+            loans: loans.to_vec(),
+            policy_budgets,
+            reserved_host_kv,
+            experts_per_layer,
+            sizes,
+            formats,
+            layer_bytes,
+            class_sizes,
+            format_demand,
+            total_demand,
+            staging_device,
+            staging_count,
+            staging_shape: (largest_gate, largest_down),
+            scratch,
+            sliding_visits,
+            full_visits: token_visits - sliding_visits,
+            routes_per_token,
+        })
+    }
+
+    pub(super) fn policy(
+        &self,
+        pool: &Pool,
+        placement: &Placement,
+        devices: &[DeviceCosts],
+    ) -> Result<PolicySlots> {
+        let tunings: Vec<_> = pool.devices().map(|device| device.tuning).collect();
+        let estimated: Vec<_> = tunings
+            .iter()
+            .map(|tuning| self.routes_per_token * u128::from(tuning.gpu_ns_per_route))
+            .collect();
+        let measured: Vec<_> = devices
+            .iter()
+            .map(|costs| {
+                measured_expert_load(
+                    costs,
+                    &self.format_demand,
+                    self.total_demand,
+                    self.routes_per_token,
+                )
+            })
+            .collect();
+        let expert_loads = if measured.is_empty() {
+            Vec::new()
+        } else {
+            scaled_expert_loads(&estimated, &measured)
+        };
         let loads = expert_balance_loads(
             &tunings,
             placement,
-            sliding_visits,
-            token_visits - sliding_visits,
-            routes_per_token,
+            self.sliding_visits,
+            self.full_visits,
+            self.routes_per_token,
+            &expert_loads,
         );
+        policy_slot_counts(
+            &self.policy_budgets,
+            &self.class_sizes,
+            self.total_demand,
+            &self.loans,
+            &loads,
+        )
+    }
+}
+
+impl PolicySlots {
+    pub(super) fn should_replace(&self, current: Option<&Self>) -> bool {
+        self.balanced && current.is_none_or(|current| self.counts != current.counts)
+    }
+}
+
+impl ExpertCache {
+    pub(super) fn new(
+        pool: &Pool,
+        model: &Model,
+        plan: &ExpertCachePlan,
+        policy: &PolicySlots,
+    ) -> Result<Self> {
+        let ExpertCachePlan {
+            budgets,
+            loans,
+            policy_budgets,
+            reserved_host_kv,
+            experts_per_layer,
+            sizes,
+            formats,
+            layer_bytes,
+            class_sizes,
+            total_demand,
+            staging_device,
+            staging_count,
+            staging_shape: (largest_gate, largest_down),
+            scratch,
+            ..
+        } = plan;
         let PolicySlots {
             counts,
             base_resident_bytes,
             spare,
             balanced,
-        } = policy_slot_counts(&policy_budgets, &class_sizes, total_demand, loans, &loads)?;
-        for (index, counts) in counts.into_iter().enumerate() {
-            let has_staging = Some(index) == staging_device && staging_count != 0;
+        } = policy;
+        let tunings: Vec<_> = pool.devices().map(|device| device.tuning).collect();
+        ensure!(
+            budgets.len() == loans.len() && budgets.len() == tunings.len(),
+            "expert cache budgets and K/V loans must match the CUDA device count"
+        );
+        let route_ns = tunings
+            .iter()
+            .map(|tuning| vec![tuning.gpu_ns_per_route; model.layers.len()])
+            .collect();
+        let device = pool.primary();
+        let mut slots = Vec::new();
+        let mut staged = Vec::new();
+        let mut format_slots = vec![Vec::new(); formats.len()];
+        let mut uploaders = (0..budgets.len()).map(|_| None).collect::<Vec<_>>();
+        let staging_stride = largest_gate + largest_down;
+        for (index, counts) in counts.iter().enumerate() {
+            let has_staging = Some(index) == *staging_device && *staging_count != 0;
             if !has_staging && counts.iter().all(|&count| count == 0) {
                 continue;
             }
             let target = pool.get(index).context("missing expert cache device")?;
             let mut bytes: usize = counts
                 .iter()
-                .zip(&formats)
+                .zip(formats)
                 .map(|(count, (gate, down))| count * (gate + down))
                 .sum();
             if has_staging {
@@ -1753,7 +1910,7 @@ impl ExpertCache {
                 free.saturating_sub(reserve) / MIB
             );
             for ((&count, &(gate_bytes, down_bytes)), class) in
-                counts.iter().zip(&formats).zip(&mut format_slots)
+                counts.iter().zip(formats).zip(&mut format_slots)
             {
                 for _ in 0..count {
                     class.push(slots.len());
@@ -1786,9 +1943,9 @@ impl ExpertCache {
             *uploaders.get_mut(index).context("expert cache device")? = Some(uploader);
         }
         // Staging slots use the same index space, after the policy slots.
-        if let Some(index) = staging_device {
+        if let Some(index) = *staging_device {
             let target = pool.get(index).context("missing expert staging device")?;
-            for _ in 0..staging_count {
+            for _ in 0..*staging_count {
                 staged.push(slots.len());
                 let matrix = |bytes| -> Result<Matrix> {
                     Ok(Matrix {
@@ -1802,8 +1959,8 @@ impl ExpertCache {
                 };
                 slots.push(Some(Slot {
                     device: index,
-                    gate_up: matrix(largest_gate)?,
-                    down: matrix(largest_down)?,
+                    gate_up: matrix(*largest_gate)?,
+                    down: matrix(*largest_down)?,
                     content: None,
                     ready: None,
                     uploaded_token: 0,
@@ -1821,7 +1978,7 @@ impl ExpertCache {
                     .get_mut(index)
                     .context("expert cache format")? = Some(class_slots.len());
                 class_slots.push(slots);
-                loan_classes.push(size);
+                loan_classes.push(*size);
             }
         }
         ensure!(
@@ -1876,15 +2033,15 @@ impl ExpertCache {
         }
         let plan = plan_mirror(
             memory,
-            file_bytes.saturating_sub(base_resident_bytes),
+            file_bytes.saturating_sub(*base_resident_bytes),
             // Initial host pages are already pinned and not available.
             // Reserve the rest here so the mirror cannot claim them.
-            reserved_host_kv,
+            *reserved_host_kv,
             classes
                 .iter()
                 .zip(layer_bytes)
                 .zip(visits)
-                .map(|((class, bytes), visits)| (class.map(|_| bytes as u64), visits)),
+                .map(|((class, &bytes), visits)| (class.map(|_| bytes as u64), visits)),
         );
         let budget_mib = plan.budget / MIB as u64;
         let (mirror, summary) = if plan.mirrored == 0 {
@@ -1897,7 +2054,7 @@ impl ExpertCache {
                 classes
                     .iter()
                     .zip(experts_per_layer.iter().copied())
-                    .zip(sizes)
+                    .zip(sizes.iter().copied())
                     .zip(plan.layers)
                     .map(|(((&class, count), size), selected)| {
                         (class.filter(|_| selected), count, size)
@@ -1942,8 +2099,8 @@ impl ExpertCache {
                 uploader.staging = (0..STAGING_BUFFERS)
                     .map(|_| {
                         Ok(Staging {
-                            gate_up: target.pinned(largest_gate)?,
-                            down: target.pinned(largest_down)?,
+                            gate_up: target.pinned(*largest_gate)?,
+                            down: target.pinned(*largest_down)?,
                             uploaded: None,
                         })
                     })
@@ -1954,7 +2111,7 @@ impl ExpertCache {
             "Pinned expert mirror: {summary} (host RAM {:.1} GiB, {:.1} GiB available, {:.1} GiB of the model file read by the CPU){}",
             memory.total as f64 / GIB as f64,
             memory.available as f64 / GIB as f64,
-            file_bytes.saturating_sub(base_resident_bytes) as f64 / GIB as f64,
+            file_bytes.saturating_sub(*base_resident_bytes) as f64 / GIB as f64,
             if use_staging {
                 "; using upload staging buffers"
             } else {
@@ -1968,20 +2125,25 @@ impl ExpertCache {
             .map(|slot| slot.device)
             .collect();
         let mut cache = Self {
-            policy: Policy::new(experts_per_layer, classes, class_slots, devices),
+            policy: Policy::new(
+                experts_per_layer.iter().copied(),
+                classes,
+                class_slots,
+                devices,
+            ),
             slots,
-            kv_loan: (!balanced && loans.iter().any(|&loan| loan != 0)).then(|| KvLoan {
+            kv_loan: (!*balanced && loans.iter().any(|&loan| loan != 0)).then(|| KvLoan {
                 base_policy_bytes: policy_budgets
-                    .into_iter()
+                    .iter()
                     .zip(loans)
-                    .map(|(base, &loan)| (loan != 0).then_some(base))
+                    .map(|(&base, &loan)| (loan != 0).then_some(base))
                     .collect(),
-                total_demand,
+                total_demand: *total_demand,
                 classes: loan_classes,
             }),
             staged_keys: vec![None; staged.len()],
             staged,
-            staging_shape: (largest_gate, largest_down),
+            staging_shape: (*largest_gate, *largest_down),
             prefill_rings: None,
             refill_queue: VecDeque::new(),
             stage_clock: 0,
@@ -1992,7 +2154,7 @@ impl ExpertCache {
             tunings,
             route_ns,
             stats: CacheStats::new(budgets.len(), top),
-            spare,
+            spare: spare.clone(),
         };
         // Preload the cache at start: a chat prefill that reuses the prompt's experts
         // misses 32% of its routes on an empty cache, and those misses run on the
@@ -4480,14 +4642,78 @@ mod tests {
         }; 2];
         let no_peer_pages = Placement::new(&[Gpu(0), Host, Host, Host], 4, 2)?;
         let peer_pages = Placement::new(&[Gpu(0), Gpu(1), Host, Host], 4, 2)?;
-        let loads_without = expert_balance_loads(&tunings, &no_peer_pages, 2, 4, 20);
-        let loads_with = expert_balance_loads(&tunings, &peer_pages, 2, 4, 20);
+        let loads_without = expert_balance_loads(&tunings, &no_peer_pages, 2, 4, 20, &[]);
+        let loads_with = expert_balance_loads(&tunings, &peer_pages, 2, 4, 20, &[]);
         assert_eq!(loads_without, [(120, 200), (0, 200)]);
         assert_eq!(loads_with, [(120, 200), (20, 200)]);
         let slots = |loads| policy_slot_counts(&[100, 100], &[(100, 1)], 100, &[0, 0], loads);
         assert_eq!(slots(&loads_without)?.counts, [[20], [80]]);
         assert_eq!(slots(&loads_with)?.counts, [[25], [75]]);
         Ok(())
+    }
+
+    #[test]
+    fn balanced_slot_counts_follow_measured_decode_costs() -> Result<()> {
+        let tunings = [Tuning::reference(); 2];
+        let placement = Placement::new(&[super::super::KvLocation::Gpu(0)], 1, 2)?;
+        let demand = HashMap::from([("Q8_0/Q8_0".to_owned(), 100)]);
+        let formats = [super::super::ExpertFormat {
+            format: "Q8_0/Q8_0".to_owned(),
+            first_layer: 0,
+        }];
+        let mut profiles = [tunings[0].costs(0, &formats), tunings[1].costs(1, &formats)];
+        let slots = |measured: &[u128]| {
+            let loads = expert_balance_loads(&tunings, &placement, 0, 0, 20, measured);
+            policy_slot_counts(&[100, 100], &[(100, 1)], 100, &[0, 0], &loads)
+        };
+        let measured = |profiles: &[DeviceCosts]| {
+            profiles
+                .iter()
+                .map(|costs| measured_expert_load(costs, &demand, 100, 20))
+                .collect::<Vec<_>>()
+        };
+        let estimated = slots(&[])?;
+        assert_eq!(estimated.counts, [[50], [50]]);
+
+        let identical = slots(&measured(&profiles))?;
+        assert!(identical.balanced);
+        assert_eq!(identical.counts, estimated.counts);
+        assert!(!identical.should_replace(Some(&estimated)));
+        assert!(identical.should_replace(None));
+
+        profiles[1].experts[0].decode_ns_per_hit *= 2;
+        let slower_peer = slots(&measured(&profiles))?;
+        assert_eq!(slower_peer.counts, [[67], [33]]);
+        assert!(slower_peer.should_replace(Some(&estimated)));
+        assert!(!slower_peer.should_replace(Some(&slower_peer)));
+        Ok(())
+    }
+
+    #[test]
+    fn scaled_expert_loads_keep_the_estimated_scale() {
+        assert_eq!(scaled_expert_loads(&[100, 100], &[700, 1400]), [66, 133]);
+        assert_eq!(scaled_expert_loads(&[100, 100], &[700, 720]), [100, 100]);
+        assert_eq!(scaled_expert_loads(&[100, 100], &[700, 0]), [100, 100]);
+        assert_eq!(scaled_expert_loads(&[100, 100], &[700]), [100, 100]);
+    }
+
+    #[test]
+    fn measured_expert_load_weights_decode_costs_by_format_demand() {
+        let formats = [
+            super::super::ExpertFormat {
+                format: "Q8_0/Q8_0".to_owned(),
+                first_layer: 0,
+            },
+            super::super::ExpertFormat {
+                format: "Q5_K/Q8_0".to_owned(),
+                first_layer: 1,
+            },
+        ];
+        let mut costs = Tuning::reference().costs(0, &formats);
+        costs.experts[0].decode_ns_per_hit = 10;
+        costs.experts[1].decode_ns_per_hit = 15;
+        let demand = HashMap::from([("Q5_K/Q8_0".to_owned(), 20), ("Q8_0/Q8_0".to_owned(), 60)]);
+        assert_eq!(measured_expert_load(&costs, &demand, 80, 4), 45);
     }
 
     #[test]
