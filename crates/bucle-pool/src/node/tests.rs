@@ -1,3 +1,11 @@
+use std::sync::Mutex;
+
+use ed25519_dalek::SigningKey;
+use ed25519_dalek::pkcs8::EncodePrivateKey;
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
+use rustls::{DigitallySignedStruct, SignatureScheme};
+
 use super::*;
 use crate::{JoinRequest, NodeIdentity, OwnerState, PoolId, generate_nonce};
 
@@ -273,4 +281,156 @@ fn discovery_hints_do_not_create_peers_or_override_recorded_addresses() {
     assert_eq!(dial_address(peer, Instant::now()), Some(recorded));
     peer.recorded_addr = None;
     assert_eq!(dial_address(peer, Instant::now()), Some(hint.addr));
+}
+
+#[derive(Debug)]
+struct StallingVerifier {
+    entered: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+    release: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+}
+
+impl ServerCertVerifier for StallingVerifier {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> std::result::Result<ServerCertVerified, rustls::Error> {
+        if let Some(entered) = self.entered.lock().unwrap().take() {
+            entered.send(()).ok();
+        }
+        if let Some(release) = self.release.lock().unwrap().take() {
+            release.recv_timeout(Duration::from_secs(10)).ok();
+        }
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _message: &[u8],
+        _certificate: &CertificateDer<'_>,
+        _dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+        Ok(HandshakeSignatureValid::assertion())
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        _message: &[u8],
+        _certificate: &CertificateDer<'_>,
+        _dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+        Ok(HandshakeSignatureValid::assertion())
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        vec![SignatureScheme::ED25519]
+    }
+}
+
+struct Release(std::sync::mpsc::Sender<()>);
+
+impl Drop for Release {
+    fn drop(&mut self) {
+        self.0.send(()).ok();
+    }
+}
+
+fn stalling_endpoint(
+    identity: &NodeIdentity,
+    entered: std::sync::mpsc::Sender<()>,
+    release: std::sync::mpsc::Receiver<()>,
+) -> quinn::Endpoint {
+    let encoded = SigningKey::from_bytes(identity.secret())
+        .to_pkcs8_der()
+        .unwrap();
+    let key = PrivatePkcs8KeyDer::from(encoded.as_bytes().to_vec());
+    let pair = rcgen::KeyPair::from_pkcs8_der_and_sign_algo(&key, &rcgen::PKCS_ED25519).unwrap();
+    let certificate = rcgen::CertificateParams::default()
+        .self_signed(&pair)
+        .unwrap();
+    let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_protocol_versions(&[&rustls::version::TLS13])
+    .unwrap()
+    .dangerous()
+    .with_custom_certificate_verifier(Arc::new(StallingVerifier {
+        entered: Mutex::new(Some(entered)),
+        release: Mutex::new(Some(release)),
+    }))
+    .with_client_auth_cert(vec![certificate.der().clone()], key.clone_key().into())
+    .unwrap();
+    config.alpn_protocols = vec![b"bucle-pool/1".to_vec()];
+    config.enable_sni = false;
+    let config = quinn::crypto::rustls::QuicClientConfig::try_from(config).unwrap();
+    let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(config)));
+    endpoint
+}
+
+fn run_stalling_client(
+    identity: NodeIdentity,
+    addr: SocketAddr,
+    entered: std::sync::mpsc::Sender<()>,
+    release: std::sync::mpsc::Receiver<()>,
+) {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async move {
+        let endpoint = stalling_endpoint(&identity, entered, release);
+        endpoint
+            .connect(addr, "bucle-pool.invalid")
+            .unwrap()
+            .await
+            .ok();
+    });
+}
+
+#[tokio::test]
+async fn stalled_handshake_does_not_block_other_links() {
+    let owner_id = NodeIdentity::generate().unwrap();
+    let member_id = NodeIdentity::generate().unwrap();
+    let mut owner = OwnerState::create(&owner_id, "owner", Vec::new(), "127.0.0.1:7741").unwrap();
+    let token = owner.issue_token(0, 10, 1).unwrap();
+    let nonce = generate_nonce().unwrap();
+    let request = JoinRequest::new(&token, nonce, &member_id, "member", Vec::new()).unwrap();
+    owner.admit(&request, &nonce, 0).unwrap();
+    let held = owner.membership().clone();
+    let loopback = "127.0.0.1:0".parse().unwrap();
+    let owner_ep = Arc::new(LinkEndpoint::bind(loopback, &owner_id, held.clone()).unwrap());
+    let member_ep = LinkEndpoint::bind(loopback, &member_id, held).unwrap();
+    let owner_addr = owner_ep.local_addr().unwrap();
+    let member = member_id.id();
+    let (send, mut events) = mpsc::channel(4);
+    let accept = tokio::spawn(accept_links(owner_ep, send));
+
+    let (entered, entered_rx) = std::sync::mpsc::channel();
+    let (release, release_rx) = std::sync::mpsc::channel();
+    let release = Release(release);
+    let client =
+        std::thread::spawn(move || run_stalling_client(member_id, owner_addr, entered, release_rx));
+    tokio::task::spawn_blocking(move || entered_rx.recv_timeout(Duration::from_secs(5)))
+        .await
+        .unwrap()
+        .unwrap();
+
+    let dial = tokio::spawn(async move { member_ep.connect(owner_addr, owner_id.id()).await });
+    let event = timeout(Duration::from_secs(2), events.recv())
+        .await
+        .expect("a stalled handshake blocked another link")
+        .unwrap();
+    let Event::Accepted(link) = event else {
+        panic!("expected an accepted link");
+    };
+    assert_eq!(link.peer(), member);
+    assert!(link.is_open());
+    assert!(dial.await.unwrap().is_ok());
+    accept.abort();
+    drop(release);
+    client.join().unwrap();
 }

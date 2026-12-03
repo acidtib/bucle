@@ -3,7 +3,8 @@
 use std::borrow::Cow;
 use std::io::{self, BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -17,6 +18,12 @@ use crate::{
 
 const LINE_LIMIT: usize = 64 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_ACTIVE_CONNECTIONS: usize = 32;
+const ACCEPT_RETRY: Duration = Duration::from_millis(50);
+#[cfg(unix)]
+const ENFILE: i32 = 23;
+#[cfg(unix)]
+const EMFILE: i32 = 24;
 
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
@@ -58,20 +65,56 @@ pub fn serve_until(
     shutdown: &AtomicBool,
     on_event: impl Fn(&str) + Sync,
 ) -> Result<()> {
+    serve_with(
+        listener,
+        dir,
+        shutdown,
+        on_event,
+        MAX_ACTIVE_CONNECTIONS,
+        |listener: &TcpListener| listener.accept(),
+    )
+}
+
+pub(crate) fn serve_with(
+    listener: TcpListener,
+    dir: PoolDir,
+    shutdown: &AtomicBool,
+    on_event: impl Fn(&str) + Sync,
+    max_connections: usize,
+    mut accept: impl FnMut(&TcpListener) -> io::Result<(TcpStream, SocketAddr)>,
+) -> Result<()> {
     thread::scope(|scope| {
+        let active = Arc::new(AtomicUsize::new(0));
         while !shutdown.load(Ordering::Acquire) {
-            let (stream, peer) = match listener.accept() {
+            let (stream, peer) = match accept(&listener) {
                 Ok(connection) => connection,
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) if retry_accept(&error) => {
+                    if shutdown.load(Ordering::Acquire) {
+                        break;
+                    }
+                    thread::sleep(ACCEPT_RETRY);
+                    continue;
+                }
                 Err(source) => return Err(network("accept pool connection", source)),
             };
             if shutdown.load(Ordering::Acquire) {
                 break;
             }
+            if active.load(Ordering::Acquire) >= max_connections {
+                on_event(&format!(
+                    "refused {peer}: too many pending pool connections"
+                ));
+                continue;
+            }
+            active.fetch_add(1, Ordering::AcqRel);
+            let worker_active = active.clone();
             let dir = &dir;
             let on_event = &on_event;
-            thread::Builder::new()
+            let spawned = thread::Builder::new()
+                .name("pool-connection".into())
                 .spawn_scoped(scope, move || {
+                    let _active = ActiveConnection(worker_active);
                     let mut wire = Wire::new(stream, TIMEOUT);
                     match handle(&mut wire, dir) {
                         Ok((signed, event)) => {
@@ -94,11 +137,49 @@ pub fn serve_until(
                             }
                         }
                     }
-                })
-                .map_err(|source| network("start pool connection thread", source))?;
+                });
+            if let Err(source) = spawned {
+                active.fetch_sub(1, Ordering::AcqRel);
+                on_event(&format!(
+                    "refused {peer}: could not start pool connection thread: {source}"
+                ));
+            }
         }
         Ok(())
     })
+}
+
+struct ActiveConnection(Arc<AtomicUsize>);
+
+impl Drop for ActiveConnection {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn retry_accept(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::WouldBlock
+            | io::ErrorKind::TimedOut
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::ConnectionReset
+    ) || out_of_descriptors(error)
+}
+
+#[cfg(unix)]
+fn out_of_descriptors(error: &io::Error) -> bool {
+    matches!(error.raw_os_error(), Some(ENFILE | EMFILE))
+}
+
+#[cfg(windows)]
+fn out_of_descriptors(error: &io::Error) -> bool {
+    error.raw_os_error() == Some(10024)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn out_of_descriptors(_: &io::Error) -> bool {
+    false
 }
 
 fn handle(wire: &mut Wire, dir: &PoolDir) -> Result<(SignedMembership, String)> {

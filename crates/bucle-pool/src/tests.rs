@@ -1,12 +1,17 @@
 use std::fs;
+use std::io;
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::Barrier;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use ed25519_dalek::{Signer, SigningKey};
 use serde_json::Value;
 
 use crate::{
     Device, JoinRequest, JoinToken, Membership, NodeId, NodeIdentity, Nonce, OwnerKey, OwnerState,
-    PoolDir, PoolError, PoolId, SignedMembership, TokenId, generate_nonce,
+    PoolDir, PoolError, PoolId, SignedMembership, TokenId, VerifiedMembership, generate_nonce,
 };
 
 const NOW: u64 = 100;
@@ -26,6 +31,108 @@ fn request(token: &JoinToken, node: &NodeIdentity) -> (JoinRequest, Nonce) {
     let nonce = generate_nonce().unwrap();
     let request = JoinRequest::new(token, nonce, node, "joiner", Vec::new()).unwrap();
     (request, nonce)
+}
+
+fn enrollment() -> (tempfile::TempDir, NodeIdentity, VerifiedMembership) {
+    let root = tempfile::tempdir().unwrap();
+    let dir = PoolDir::new(root.path());
+    let owner_node = dir.load_or_create_identity().unwrap();
+    let mut owner = OwnerState::create(&owner_node, "owner", Vec::new(), ADDR).unwrap();
+    let member = NodeIdentity::generate().unwrap();
+    let token = issue(&mut owner, 1);
+    let (join, nonce) = request(&token, &member);
+    owner.admit(&join, &nonce, NOW).unwrap();
+    let held = owner.membership().clone();
+    dir.save_owner(&owner).unwrap();
+    (root, member, held)
+}
+
+struct StopEnrollment<'a> {
+    shutdown: &'a AtomicBool,
+    addr: SocketAddr,
+}
+
+impl Drop for StopEnrollment<'_> {
+    fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::Release);
+        TcpStream::connect(self.addr).ok();
+    }
+}
+
+#[test]
+fn enrollment_retries_transient_accept_errors() {
+    let (root, member, held) = enrollment();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let shutdown = AtomicBool::new(false);
+    thread::scope(|scope| {
+        let server = scope.spawn(|| {
+            let mut transient = true;
+            crate::net::serve_with(
+                listener,
+                PoolDir::new(root.path()),
+                &shutdown,
+                |_| {},
+                1,
+                move |listener| {
+                    if transient {
+                        transient = false;
+                        return Err(io::Error::from(io::ErrorKind::ConnectionAborted));
+                    }
+                    listener.accept()
+                },
+            )
+        });
+        let stop = StopEnrollment {
+            shutdown: &shutdown,
+            addr,
+        };
+        let fetched = crate::net::fetch(&addr.to_string(), &member, &held).unwrap();
+        assert_eq!(fetched.signed(), held.signed());
+        drop(stop);
+        server.join().unwrap().unwrap();
+    });
+}
+
+#[test]
+fn enrollment_drops_connections_past_the_handshake_limit() {
+    let (root, member, held) = enrollment();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let shutdown = AtomicBool::new(false);
+    let (ready, ready_rx) = std::sync::mpsc::channel();
+    thread::scope(|scope| {
+        let server = scope.spawn(|| {
+            let mut calls = 0;
+            crate::net::serve_with(
+                listener,
+                PoolDir::new(root.path()),
+                &shutdown,
+                |_| {},
+                1,
+                move |listener| {
+                    calls += 1;
+                    if calls == 2 {
+                        ready.send(()).ok();
+                    }
+                    listener.accept()
+                },
+            )
+        });
+        let stop = StopEnrollment {
+            shutdown: &shutdown,
+            addr,
+        };
+        let idle = TcpStream::connect(addr).unwrap();
+        ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let started = Instant::now();
+        let result = crate::net::fetch(&addr.to_string(), &member, &held);
+        assert!(result.is_err());
+        assert!(started.elapsed() < Duration::from_secs(1));
+        drop(idle);
+        drop(stop);
+        server.join().unwrap().unwrap();
+    });
 }
 
 fn fixture_signature(body: String, key: &SigningKey) -> SignedMembership {

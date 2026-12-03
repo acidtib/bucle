@@ -17,6 +17,7 @@ const ONCE_WINDOW: Duration = Duration::from_secs(8);
 const RETRY_INITIAL: Duration = Duration::from_millis(500);
 const RETRY_LIMIT: Duration = Duration::from_secs(30);
 const PROBES: [usize; 2] = [9 * 1024, 4 * 1024 * 1024];
+const MAX_LINK_HANDSHAKES: usize = 32;
 
 pub struct PeerStatus {
     pub node: NodeId,
@@ -270,13 +271,32 @@ async fn dial(
 }
 
 async fn accept_links(endpoint: Arc<LinkEndpoint>, send: mpsc::Sender<Event>) {
+    let mut handshakes = JoinSet::new();
     loop {
-        if let Ok(link) = endpoint.accept().await
-            && send.send(Event::Accepted(link)).await.is_err()
-        {
-            break;
+        tokio::select! {
+            incoming = endpoint.accept_incoming() => {
+                let incoming = match incoming {
+                    Ok(incoming) => incoming,
+                    Err(_) => break,
+                };
+                if handshakes.len() >= MAX_LINK_HANDSHAKES {
+                    incoming.refuse();
+                    continue;
+                }
+                let endpoint = endpoint.clone();
+                handshakes.spawn(async move { endpoint.finish_accept(incoming).await });
+            }
+            Some(finished) = handshakes.join_next(), if !handshakes.is_empty() => {
+                if let Ok(Ok(link)) = finished
+                    && send.send(Event::Accepted(link.clone())).await.is_err()
+                {
+                    link.close();
+                    break;
+                }
+            }
         }
     }
+    handshakes.abort_all();
 }
 
 fn handle_event(
