@@ -6,6 +6,170 @@ from pathlib import Path
 sys.path.insert(0, "compare-output/llama.cpp/gguf-py")
 from gguf import GGUFReader
 
+TOOL_JSON = b"<|content_invoke_tool_json|>"
+
+
+def token_bytes(token, kind, dec):
+    return bytes(dec[c] for c in token) if kind == 1 else token.encode()
+
+
+def parse_generation(ids, tools, vocab, kinds, dec, end_token=None):
+    tool_names = set(tools)
+    answer, reasoning, calls = bytearray(), bytearray(), []
+    state = ("content", "answer")
+
+    def abandon():
+        nonlocal state
+        if state[0] == "name":
+            answer.extend(state[1])
+        elif state[0] == "json":
+            answer.extend(state[1] + TOOL_JSON + state[2])
+        state = ("content", "answer")
+
+    def finish(name, raw):
+        nonlocal state
+        try:
+            name_text = name.decode("utf-8")
+            payload = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            name_text, payload = None, None
+        if (name_text is not None and name_text in tool_names and isinstance(payload, dict)
+                and payload.get("name") == name_text and isinstance(payload.get("args"), dict)):
+            calls.append({"name": name_text, "arguments": payload["args"]})
+        else:
+            answer.extend(name + TOOL_JSON + raw)
+        state = ("content", "answer")
+
+    for id in ids:
+        if id == end_token:
+            break
+        piece = token_bytes(vocab[id], kinds[id], dec)
+        if piece == b"<|message_model|>":
+            abandon()
+            state = ("header",)
+        elif piece == b"<|content_thinking|>" and state[0] in ("header", "content"):
+            state = ("content", "reasoning")
+        elif piece == b"<|content_text|>" and state[0] in ("header", "content"):
+            state = ("content", "answer")
+        elif piece == TOOL_JSON and state[0] == "name":
+            state = ("json", state[1], bytearray())
+        elif piece == b"<|end_message|>" and state[0] == "json":
+            finish(state[1], state[2])
+        elif piece == b"<|end_message|>" and state == ("content", "reasoning"):
+            state = ("content", "answer")
+        elif piece == b"<|end_message|>":
+            abandon()
+        elif state[0] == "header":
+            state = ("name", bytearray(piece))
+        elif state[0] in ("name", "json"):
+            state[-1].extend(piece)
+        else:
+            (reasoning if state[1] == "reasoning" else answer).extend(piece)
+    abandon()
+    return {"reasoning": reasoning.decode("utf-8", "replace"),
+            "content": answer.decode("utf-8", "replace"), "calls": calls}
+
+
+def parse_arguments(call):
+    arguments = call.get("arguments")
+    if not isinstance(arguments, str):
+        return None
+    try:
+        return json.loads(arguments)
+    except json.JSONDecodeError:
+        return None
+
+
+def compare_turn(reply, ids, gen, tools, vocab, kinds, dec, end_token=None):
+    expected = parse_generation(gen, tools, vocab, kinds, dec, end_token)
+    usage = reply.get("usage") or {}
+    calls = [{"name": call.get("name"), "arguments": parse_arguments(call)}
+             for call in reply.get("calls") or []]
+    return {
+        "prompt_tokens": usage.get("prompt_tokens") == len(ids),
+        "completion_tokens": usage.get("completion_tokens") == len(gen),
+        "reasoning": reply.get("reasoning", "") == expected["reasoning"],
+        "content": reply.get("content", "") == expected["content"],
+        "calls": calls == expected["calls"],
+        "reply": bool((reply.get("reasoning") or "").strip() or (reply.get("content") or "").strip()
+                      or reply.get("calls")),
+    }
+
+
+if "--self-test" in sys.argv[1:]:
+    import unittest
+
+    class ServeBenchChecks(unittest.TestCase):
+        def setUp(self):
+            self.vocab = ["<|message_model|>", "<|content_thinking|>", "Need ", "the weather.",
+                          "<|end_message|>", "<|content_text|>", "Checking.", "<|end_message|>",
+                          "<|message_model|>", "forecast", "<|content_invoke_tool_json|>",
+                          '{"name":"forecast","args":{"place":"Paris"}}', "<|end_message|>"]
+            self.kinds = [3] * len(self.vocab)
+            self.ids = list(range(len(self.vocab)))
+            self.reply = {
+                "reasoning": "Need the weather.",
+                "content": "Checking.",
+                "calls": [{"id": "call_1_0", "name": "forecast", "arguments": '{"place": "Paris"}'}],
+                "usage": {"prompt_tokens": 4, "completion_tokens": len(self.ids)},
+            }
+
+        def checks(self, reply=None, ids=None):
+            return compare_turn(reply or self.reply, ids or [1, 2, 3, 4], self.ids, ["forecast"],
+                                self.vocab, self.kinds, {})
+
+        def test_matching_reply_passes(self):
+            self.assertTrue(all(self.checks().values()))
+
+        def test_empty_reply_fails(self):
+            reply = {"reasoning": "", "content": "", "calls": [],
+                     "usage": {"prompt_tokens": 4, "completion_tokens": 0}}
+            checks = compare_turn(reply, [1, 2, 3, 4], [], [], self.vocab, self.kinds, {})
+            self.assertFalse(checks["reply"])
+            self.assertFalse(all(checks.values()))
+
+        def test_substring_reply_fails(self):
+            for field, value in (("content", "heck"), ("reasoning", "Need")):
+                reply = dict(self.reply)
+                reply[field] = value
+                checks = self.checks(reply)
+                self.assertFalse(checks[field])
+                self.assertFalse(all(checks.values()))
+
+        def test_wrong_call_arguments_fail(self):
+            reply = dict(self.reply)
+            reply["calls"] = [{"id": "call_1_0", "name": "forecast",
+                               "arguments": '{"place": "Rome"}'}]
+            checks = self.checks(reply)
+            self.assertFalse(checks["calls"])
+            self.assertFalse(all(checks.values()))
+
+        def test_wrong_completion_count_fails(self):
+            reply = dict(self.reply)
+            reply["usage"] = {"prompt_tokens": 4, "completion_tokens": len(self.ids) - 1}
+            checks = self.checks(reply)
+            self.assertFalse(checks["completion_tokens"])
+            self.assertFalse(all(checks.values()))
+
+        def test_end_token_is_not_part_of_the_reply(self):
+            vocab = ["<|message_model|>", "<|content_text|>", "hello",
+                     "<|content_model_end_sampling|>"]
+            ids = list(range(len(vocab)))
+            reply = {"reasoning": "", "content": "hello", "calls": [],
+                     "usage": {"prompt_tokens": 4, "completion_tokens": len(ids)}}
+            checks = compare_turn(reply, [1, 2, 3, 4], ids, [], vocab, [3] * len(vocab), {},
+                                  end_token=3)
+            self.assertTrue(all(checks.values()))
+
+        def test_missing_usage_fails(self):
+            reply = dict(self.reply)
+            reply.pop("usage")
+            checks = self.checks(reply)
+            self.assertFalse(checks["prompt_tokens"] or checks["completion_tokens"])
+
+    result = unittest.main(argv=[sys.argv[0], "-v"], exit=False).result
+    sys.exit(0 if result.wasSuccessful() else 1)
+
 parser = argparse.ArgumentParser(description=(
     "Replay a recorded opencode request and a follow-up turn through `bucle serve`, then the same "
     "prompt IDs through `bucle bench`. Greedy output must match token for token. Needs the "
@@ -37,14 +201,14 @@ def byte_decoder():
 fields = GGUFReader(MODEL).fields
 VOCAB = fields["tokenizer.ggml.tokens"].contents()
 TYPES = fields["tokenizer.ggml.token_type"].contents()
+END = fields["tokenizer.ggml.eot_token_id"].contents()
 DEC = byte_decoder()
 
 
 def detok(ids):
     out = bytearray()
     for i in ids:
-        t = VOCAB[i]
-        out += t.encode() if TYPES[i] != 1 else bytes(DEC[c] for c in t)
+        out += token_bytes(VOCAB[i], TYPES[i], DEC)
     return out.decode("utf-8", "replace")
 
 
@@ -137,19 +301,17 @@ with subprocess.Popen([BUCLE, "serve", MODEL, *flags], stderr=log, stdout=log) a
 ok = True
 for n, (body, r) in enumerate(turns, 1):
     ids = render_ids(body)
-    got = r["usage"]["completion_tokens"]
-    gen = bench(ids, max(got, 1))[:got]
+    usage = r.get("usage") or {}
+    got = usage.get("completion_tokens")
+    steps = got if isinstance(got, int) and got > 0 else 1
+    gen = bench(ids, steps)
     raw = detok(gen)
-    checks = {
-        "prompt_tokens": r["usage"]["prompt_tokens"] == len(ids),
-        "reasoning": r["reasoning"].strip() in raw,
-        "content": r["content"].strip() in raw,
-        "calls": all(c["name"] in raw and json.dumps(json.loads(c["arguments"]), separators=(",", ":")) in
-                     raw.replace(", ", ",").replace(": ", ":") for c in r["calls"]),
-    }
+    tools = [tool.get("function", tool).get("name") for tool in body.get("tools") or []]
+    end = END if r.get("finish") in ("stop", "tool_calls") else None
+    checks = compare_turn(r, ids, gen, tools, VOCAB, TYPES, DEC, end)
     ok &= all(checks.values())
     (OUT / f"turn{n}.json").write_text(json.dumps(dict(serve=r, bench_ids=gen, bench_text=raw), indent=1))
-    print(f"{TAG} turn {n}: prompt {len(ids)} serve {r['usage']['prompt_tokens']}, {got} tokens in {r['seconds']:.1f} s, "
-          f"finish {r['finish']}, calls {[c['name'] for c in r['calls']]}, {checks}", flush=True)
+    print(f"{TAG} turn {n}: prompt {len(ids)} serve {usage.get('prompt_tokens')}, {got} tokens in {r['seconds']:.1f} s, "
+          f"finish {r['finish']}, calls {[c['name'] for c in r.get('calls') or []]}, {checks}", flush=True)
 print(f"{TAG}: {'PASS' if ok else 'FAIL'}")
 sys.exit(0 if ok else 1)
