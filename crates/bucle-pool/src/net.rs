@@ -158,19 +158,27 @@ impl Drop for ActiveConnection {
 }
 
 fn retry_accept(error: &io::Error) -> bool {
-    if matches!(
+    matches!(
         error.kind(),
         io::ErrorKind::WouldBlock
             | io::ErrorKind::TimedOut
             | io::ErrorKind::ConnectionAborted
             | io::ErrorKind::ConnectionReset
-    ) {
-        return true;
-    }
-    #[cfg(unix)]
-    if matches!(error.raw_os_error(), Some(ENFILE | EMFILE)) {
-        return true;
-    }
+    ) || out_of_descriptors(error)
+}
+
+#[cfg(unix)]
+fn out_of_descriptors(error: &io::Error) -> bool {
+    matches!(error.raw_os_error(), Some(ENFILE | EMFILE))
+}
+
+#[cfg(windows)]
+fn out_of_descriptors(error: &io::Error) -> bool {
+    error.raw_os_error() == Some(10024)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn out_of_descriptors(_: &io::Error) -> bool {
     false
 }
 
