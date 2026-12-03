@@ -22,7 +22,7 @@ UD-Q4_K_XL, 8,451-token prompt, then 128 tokens. Tokens per second:
 | GPU | VRAM | Prefill 1x | Prefill 2x | Decode 1x | Decode 2x |
 |---|---:|---:|---:|---:|---:|
 | GTX 1080 | 8 GB | 323 | 512 | 20.2 | 30.2 |
-| Tesla P100 SXM2 | 16 GB | 299 | 366 | 32.1 | 33.4 |
+| Tesla P100 SXM2 | 16 GB | 299 | 529 | 32.1 | 33.4 |
 
 [Add your GPU](https://github.com/acidtib/bucle/issues/new?template=12_gpu_report.yml).
 
