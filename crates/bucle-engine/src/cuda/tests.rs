@@ -2113,6 +2113,33 @@ fn ggml_nvfp4_repacks_like_checkpoint_nvfp4() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn nv4_factor_plane_is_word_aligned() -> Result<()> {
+    let (width, rows) = (96, 67);
+    let row_bytes = 4 + width / 16 * 9;
+    let raw: Vec<u8> = (0..rows)
+        .flat_map(|row| {
+            let factor = (0.5f32 + row as f32).to_le_bytes();
+            factor
+                .into_iter()
+                .chain((0..row_bytes - 4).map(move |byte| (row * 31 + byte) as u8))
+        })
+        .collect();
+    let planes = rows * (width / 2 + width / 16);
+    assert_eq!(planes % 4, 2);
+    let mut packed = vec![0; repacked_len(Kind::Nv4, raw.len(), rows)];
+    assert_eq!(packed.len(), planes.next_multiple_of(4) + rows * 4);
+    repack_expert(Kind::Nv4, &raw, (width, rows), &mut packed, 1.0)?;
+    let factors = planes.next_multiple_of(4);
+    assert_eq!(packed.len() - factors, rows * 4);
+    for row in 0..rows {
+        let expected = f32::from_le_bytes(raw[row * row_bytes..][..4].try_into()?);
+        let actual = f32::from_le_bytes(packed[factors + row * 4..][..4].try_into()?);
+        assert_eq!(actual.to_bits(), expected.to_bits(), "row {row}");
+    }
+    Ok(())
+}
+
 fn k_dense_bytes(
     width: usize,
     rows: usize,
