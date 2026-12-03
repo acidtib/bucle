@@ -17,6 +17,7 @@ use crate::{
 };
 
 const LINE_LIMIT: usize = 64 * 1024;
+const REFUSAL: &str = "request refused";
 const TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_ACTIVE_CONNECTIONS: usize = 32;
 const ACCEPT_RETRY: Duration = Duration::from_millis(50);
@@ -130,7 +131,10 @@ pub(crate) fn serve_with(
                             let mut reason = error.to_string();
                             reason.truncate(reason.floor_char_boundary(4096));
                             let event = format!("refused {peer}: {}", reason.escape_debug());
-                            if let Err(error) = wire.send(&Message::Refused { reason }) {
+                            let refusal = Message::Refused {
+                                reason: REFUSAL.to_owned(),
+                            };
+                            if let Err(error) = wire.send(&refusal) {
                                 on_event(&format!("{event} (could not send refusal: {error})"));
                             } else {
                                 on_event(&event);
@@ -334,9 +338,7 @@ impl Wire {
     fn connect(addr: &str, timeout: Duration) -> Result<Self> {
         const ACTION: &str = "connect to pool owner";
         let start = Instant::now();
-        let addrs = addr
-            .to_socket_addrs()
-            .map_err(|source| network(ACTION, source))?;
+        let addrs = resolve(addr, time_left(start, timeout, ACTION)?)?;
         let mut error = io::Error::new(io::ErrorKind::AddrNotAvailable, "no addresses resolved");
         for addr in addrs {
             let budget = time_left(start, timeout, ACTION)?;
@@ -432,6 +434,42 @@ impl Wire {
             Message::Membership(signed) => Ok(signed.into_owned()),
             _ => Err(PoolError::Protocol("a signed membership")),
         }
+    }
+}
+
+fn resolve(addr: &str, timeout: Duration) -> Result<Vec<SocketAddr>> {
+    resolve_with(addr, timeout, |host| {
+        host.to_socket_addrs().map(|addresses| addresses.collect())
+    })
+}
+
+pub(crate) fn resolve_with(
+    addr: &str,
+    timeout: Duration,
+    lookup: impl FnOnce(String) -> io::Result<Vec<SocketAddr>> + Send + 'static,
+) -> Result<Vec<SocketAddr>> {
+    const ACTION: &str = "connect to pool owner";
+    if let Ok(addr) = addr.parse::<SocketAddr>() {
+        return Ok(vec![addr]);
+    }
+    let (send, receive) = std::sync::mpsc::channel();
+    let host = addr.to_owned();
+    thread::Builder::new()
+        .name("pool-resolve".into())
+        .spawn(move || {
+            send.send(lookup(host)).ok();
+        })
+        .map_err(|source| network(ACTION, source))?;
+    match receive.recv_timeout(timeout) {
+        Ok(Ok(addresses)) => Ok(addresses),
+        Ok(Err(source)) => Err(network(ACTION, source)),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            Err(network(ACTION, io::ErrorKind::TimedOut.into()))
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(network(
+            ACTION,
+            io::Error::other("address resolution thread stopped"),
+        )),
     }
 }
 
