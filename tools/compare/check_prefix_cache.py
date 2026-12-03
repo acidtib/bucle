@@ -3,6 +3,48 @@
 import argparse, json, shutil, subprocess, sys, time, urllib.request
 from pathlib import Path
 
+
+def failed_checks(report):
+    failed = []
+    if report.get("cold_equals_warm") is not True:
+        failed.append("cold_equals_warm")
+    if report.get("no_cache_equals_cold") is not True:
+        failed.append("no_cache_equals_cold")
+    if not (report.get("saved_files", 0) > 0 and report.get("saved_bytes", 0) > 0):
+        failed.append("saved_prefix")
+    return failed
+
+
+if "--self-test" in sys.argv[1:]:
+    import unittest
+
+    class PrefixCacheChecks(unittest.TestCase):
+        def report(self):
+            return {"cold_equals_warm": True, "no_cache_equals_cold": True,
+                    "saved_files": 2, "saved_bytes": 1 << 20}
+
+        def test_matching_replies_and_saved_prefix_pass(self):
+            self.assertEqual(failed_checks(self.report()), [])
+
+        def test_failed_reply_comparison_fails(self):
+            for field in ("cold_equals_warm", "no_cache_equals_cold"):
+                report = self.report()
+                report[field] = False
+                self.assertEqual(failed_checks(report), [field])
+
+        def test_unsaved_prefix_fails(self):
+            for field in ("saved_files", "saved_bytes"):
+                report = self.report()
+                report[field] = 0
+                self.assertEqual(failed_checks(report), ["saved_prefix"])
+
+        def test_missing_report_fields_fail(self):
+            self.assertEqual(failed_checks({}),
+                             ["cold_equals_warm", "no_cache_equals_cold", "saved_prefix"])
+
+    result = unittest.main(argv=[sys.argv[0], "-v"], exit=False).result
+    sys.exit(0 if result.wasSuccessful() else 1)
+
 parser = argparse.ArgumentParser(description=(
     "Time to first token on a recorded opencode request from a fresh `bucle serve`: without the "
     "prefix cache, with an empty one, and after a restart. Greedy replies must match."))
@@ -88,6 +130,7 @@ report = {
     "ttft_s": {"no_cache": off[0]["ttft"], "cold_save": cold[0]["ttft"], "warm_load": warm[0]["ttft"],
                "warm_new_conversation": warm[1]["ttft"]},
     "saved_files": len(files),
+    "saved_bytes": size,
     "saved_mib": round(size / 2**20, 1),
     "cold_equals_warm": cold[0]["text"] == warm[0]["text"],
     "no_cache_equals_cold": off[0]["text"] == cold[0]["text"],
@@ -98,3 +141,7 @@ for tag, replies in (("off", off), ("cold", cold), ("warm", warm)):
     for i, r in enumerate(replies):
         (OUT / f"reply-{tag}-{i}.txt").write_text(r["text"])
 print(json.dumps(report, indent=1))
+failed = failed_checks(report)
+if failed:
+    print(f"FAIL: {', '.join(failed)}", file=sys.stderr)
+sys.exit(1 if failed else 0)
