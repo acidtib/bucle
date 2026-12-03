@@ -214,13 +214,15 @@ their order exactly. The gates use maximum relative L2 per row
 (`||cuda - cpu|| / max(||cpu||, 1e-12)`) below `1e-4` and identical logit
 argmax. The `logits` command sizes the ring to the prompt, so the wrap case
 crosses the attention window but never reuses a ring row; the CUDA ring test in
-`gates.sh` covers the physical wrap. The per-visit trace and the wrap case allow `2e-4`: prefill runs many
-expert routes in GPU summation order, which drifts from the CPU oracle on a few
-sensitive rows (issue #30). Decode also compares GPU cached logits to GPU full recompute
+`gates.sh` covers the physical wrap. The per-visit trace and the wrap case,
+including its post-eviction rows, allow `2e-4`: prefill runs many expert routes
+in GPU summation order, which drifts from the CPU oracle on a few sensitive rows
+(issue #30). Decode also compares GPU cached logits to GPU full recompute
 on the same token IDs. Route recording disables the cached decode path that
 `serve` uses, so decode also runs pinned without recording and must match the
 oracle and the recorded run; with the expert cache on, the run must report
-every step on the cached path. Unpinned logit and routing differences are diagnostic
+every step on the cached path and a repeated cached run must match its f32 dump
+bit for bit. Unpinned logit and routing differences are diagnostic
 only. Each route difference reports both rank-order and expert-set changes.
 
 The gates run `--kv-format f32`, the exact path with the same templated kernels.
@@ -467,9 +469,11 @@ reported GPU intervals, so the phase measurements are not additive.
 ### Correctness with the expert cache
 
 Use one directory for shared CPU dumps and a different output directory for
-each cache budget. The cache-off decode/recompute gate checks FP32 bits.
-Cache-on decode and recompute are compared within tolerance and the cached
-run is repeated to check determinism.
+each cache budget. The cache-off decode gate compares cached and recomputed
+logits against the CPU oracle and against each other with the 1e-4 relative L2
+limit and the same argmax rule as the other gates. Cache-on decode and recompute
+are compared within tolerance, and the cached run is repeated and must match its
+f32 dump bit for bit.
 
 ```sh
 for budget in 0 4096; do

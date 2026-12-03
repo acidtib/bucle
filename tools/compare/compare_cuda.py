@@ -123,6 +123,7 @@ def main():
             prefix.extend(("--steps", str(steps)))
         columns = WIDTH if command == "trace" else VOCAB
         rows = (len(tokens) + steps) * (VISITS if command == "trace" else 1)
+        stderr = path.with_suffix(".stderr")
         manifest = path.with_suffix(".manifest.json")
         provenance = dict(identity, command=[str(part) for part in prefix[1:]],
                           logits=rows * columns * 4,
@@ -132,22 +133,46 @@ def main():
         if args.reuse_cpu and device == "cpu" and not reused:
             print(f"{label}: no matching oracle manifest, regenerating", flush=True)
         if not reused:
-            manifest.unlink(missing_ok=True)
-            routes.unlink(missing_ok=True)
+            partial = path.with_name(path.name + ".partial")
+            partial_routes = routes.with_name(routes.name + ".partial")
+            partial_stderr = stderr.with_name(stderr.name + ".partial")
+            partial.unlink(missing_ok=True)
+            partial_routes.unlink(missing_ok=True)
+            spawn = list(prefix)
+            if dump:
+                spawn[spawn.index("--dump-routes") + 1] = partial_routes
             started = time.monotonic()
-            with path.open("wb") as out, path.with_suffix(".stderr").open("w") as err:
-                result = subprocess.run(prefix, stdout=out, stderr=err, env=env)
+            with partial.open("wb") as out, partial_stderr.open("w") as err:
+                result = subprocess.run(spawn, stdout=out, stderr=err, env=env)
             if result.returncode:
-                raise RuntimeError(f"{label} failed: see {path.with_suffix('.stderr')}")
+                partial.unlink(missing_ok=True)
+                partial_routes.unlink(missing_ok=True)
+                raise RuntimeError(f"{label} failed: see {partial_stderr}")
             print(f"{label}: {time.monotonic() - started:.2f}s", flush=True)
-        if path.stat().st_size != provenance["logits"]:
-            raise ValueError(f"invalid dump length: {path}")
-        if dump and routes.stat().st_size != provenance["routes"]:
-            raise ValueError(f"invalid route dump length: {routes}")
-        if not reused and device == "cpu":
-            partial = manifest.with_suffix(".partial")
-            partial.write_text(json.dumps(provenance, indent=1))
-            partial.replace(manifest)
+            if partial.stat().st_size != provenance["logits"]:
+                partial.unlink(missing_ok=True)
+                partial_routes.unlink(missing_ok=True)
+                raise ValueError(f"invalid dump length: {partial}")
+            if dump and partial_routes.stat().st_size != provenance["routes"]:
+                partial.unlink(missing_ok=True)
+                partial_routes.unlink(missing_ok=True)
+                raise ValueError(f"invalid route dump length: {partial_routes}")
+            if device == "cpu":
+                partial_manifest = manifest.with_name(manifest.name + ".partial")
+                partial_manifest.write_text(json.dumps(provenance, indent=1))
+            partial.replace(path)
+            if dump:
+                partial_routes.replace(routes)
+            else:
+                routes.unlink(missing_ok=True)
+            partial_stderr.replace(stderr)
+            if device == "cpu":
+                partial_manifest.replace(manifest)
+        else:
+            if path.stat().st_size != provenance["logits"]:
+                raise ValueError(f"invalid dump length: {path}")
+            if dump and routes.stat().st_size != provenance["routes"]:
+                raise ValueError(f"invalid route dump length: {routes}")
         return np.memmap(path, dtype="<f4", mode="r", shape=(rows, columns)), routes
 
     def route_check(label, expected, actual, tokens, *, pinned):
@@ -167,16 +192,17 @@ def main():
     def compare_prompt(label, tokens):
         trace = label == "trace"
         command = "trace" if trace else "logits"
+        limit = DRIFT_LIMIT if label in ("trace", "wrap") else LIMIT
         oracle, routes = run(f"{label}.cpu", "cpu", command, tokens, dump=True)
         if args.oracle_only:
             return True
         pinned, selected = run(f"{label}.pinned", "cuda", command, tokens, pin=routes, dump=True)
         passed = compare(f"{label} pinned", pinned, oracle, logits=not trace, gate=gate,
-                         limit=DRIFT_LIMIT if label in ("trace", "wrap") else LIMIT)
+                         limit=limit)
         passed &= route_check(f"{label} pinned", routes, selected, len(tokens), pinned=True)
         if label == "wrap":
             passed &= compare("wrap pinned after first eviction", pinned[1024:], oracle[1024:],
-                              row_base=1024, gate=gate)
+                              row_base=1024, gate=gate, limit=limit)
         if not trace and not args.skip_unpinned:
             unpinned, selected = run(f"{label}.unpinned", "cuda", command, tokens, dump=True)
             compare(f"{label} unpinned", unpinned, oracle, gate=False)
@@ -217,12 +243,15 @@ def main():
                 took = expected in report
                 print(f"decode fast path taken: {'pass' if took else 'FAIL'}", flush=True)
                 ok &= took
-                run("decode.repeated", "cuda", "decode", SHORT, pin=routes, steps=steps, dump=True)
-                for suffix in ("f32", "i32"):
-                    identical = filecmp.cmp(args.out / f"decode.pinned.{suffix}",
-                                            args.out / f"decode.repeated.{suffix}", shallow=False)
-                    print(f"cache determinism ({suffix}): {'pass' if identical else 'FAIL'}", flush=True)
-                    ok &= identical
+                run("decode.repeated", "cuda", "decode", SHORT, pin=routes, steps=steps)
+                repeated = (args.out / "decode.repeated.stderr").read_text()
+                took = expected in repeated
+                print(f"repeated fast path taken: {'pass' if took else 'FAIL'}", flush=True)
+                ok &= took
+                identical = filecmp.cmp(args.out / "decode.fast.f32",
+                                        args.out / "decode.repeated.f32", shallow=False)
+                print(f"cache determinism (f32): {'pass' if identical else 'FAIL'}", flush=True)
+                ok &= identical
             if not args.skip_unpinned:
                 unpinned, selected = run("decode.unpinned", "cuda", "decode", SHORT, steps=steps, dump=True)
                 compare("decode unpinned", unpinned[-steps:], oracle[-steps:], gate=False,
