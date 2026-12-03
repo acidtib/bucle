@@ -54,6 +54,7 @@ changed, how you checked it, and `Closes #N` for the issue it fixes. Do not comm
 GGUF or safetensors files, or tensor dumps (`compare-output/`).
 
 Title the pull request as a Conventional Commit, with a type from `feat`, `fix`, `perf`, `refactor`,
-`docs`, `ci`, `test`, `build`, `chore`, `revert` or `release`. The `pr-title` check fails otherwise. It becomes the squashed commit on `main`, and release-please builds the changelog and the
-next version from these titles. Do not change crate versions by hand: release-please keeps a release
-pull request open, and merging it tags and publishes the release.
+`docs`, `ci`, `test`, `build`, `chore`, `revert` or `release`; the `pr-title` check fails otherwise.
+The title becomes the squashed commit on `main`, and release-please builds the changelog and the next
+version from these titles. Do not change crate versions by hand: release-please keeps a release pull
+request open, and merging it tags and publishes the release.
