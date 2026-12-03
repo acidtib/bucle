@@ -51,7 +51,7 @@ fn prefill_loan_chunk(
     len: usize,
     per_token: usize,
     lendable: usize,
-    mut lent_slots: impl FnMut(usize, usize) -> Result<usize>,
+    mut lent_slots: impl FnMut(usize, usize) -> Result<(usize, usize)>,
 ) -> Result<Option<usize>> {
     let largest = len
         .next_power_of_two()
@@ -63,9 +63,9 @@ fn prefill_loan_chunk(
     while tokens <= largest {
         let bytes = (tokens - PREFILL_CHUNK).saturating_mul(per_token);
         if bytes <= lendable {
-            let slots = lent_slots(tokens, bytes)?;
+            let (slots, capacity) = lent_slots(tokens, bytes)?;
             if slots > previous
-                && slots.saturating_mul(slot_units) >= tokens.saturating_mul(min_slots)
+                && capacity.saturating_mul(slot_units) >= tokens.saturating_mul(min_slots)
             {
                 chosen = Some(tokens);
             }
