@@ -20,10 +20,16 @@ impl HostMemory {
         let meminfo = fs::read_to_string("/proc/meminfo").context("read /proc/meminfo")?;
         let mut memory =
             parse_meminfo(&meminfo).context("invalid MemTotal or MemAvailable in /proc/meminfo")?;
-        if let Ok(membership) = fs::read_to_string("/proc/self/cgroup")
-            && let Some(path) = cgroup_path(&membership)
-        {
-            memory = cgroup_memory(memory, path, |path| fs::read_to_string(path).ok());
+        let read = |path: &Path| fs::read_to_string(path).ok();
+        if let Ok(membership) = fs::read_to_string("/proc/self/cgroup") {
+            if let Some(path) = cgroup_path(&membership) {
+                memory = cgroup_memory(memory, path, read);
+            }
+            if let Ok(mountinfo) = fs::read_to_string("/proc/self/mountinfo")
+                && let Some((mount, path)) = cgroup_v1_scope(&membership, &mountinfo)
+            {
+                memory = cgroup_v1_memory(memory, mount, path, read);
+            }
         }
         Ok(memory)
     }
@@ -121,6 +127,83 @@ fn cgroup_memory(
                 .ok()?;
             // File pages are reclaimable, even when current is above the limit.
             let available = total.saturating_sub(current.saturating_sub(file));
+            Some(HostMemory { total, available })
+        };
+        if let Some(limit) = limit() {
+            memory.total = memory.total.min(limit.total);
+            memory.available = memory.available.min(limit.available);
+        }
+    }
+    memory
+}
+
+#[cfg(target_os = "linux")]
+fn normal_path(path: &Path) -> bool {
+    path.components()
+        .all(|part| matches!(part, Component::Normal(_)))
+}
+
+#[cfg(target_os = "linux")]
+fn cgroup_v1_scope<'a>(membership: &'a str, mountinfo: &'a str) -> Option<(&'a Path, &'a Path)> {
+    let path = membership.lines().find_map(|line| {
+        let mut fields = line.splitn(3, ':');
+        fields.next()?;
+        let controllers = fields.next()?;
+        let path = fields.next()?;
+        controllers
+            .split(',')
+            .any(|controller| controller == "memory")
+            .then_some(Path::new(path))
+    })?;
+    let (root, mount) = mountinfo.lines().find_map(|line| {
+        let (mount, filesystem) = line.split_once(" - ")?;
+        let mut filesystem = filesystem.split_whitespace();
+        if filesystem.next()? != "cgroup" {
+            return None;
+        }
+        filesystem.next()?;
+        if !filesystem
+            .next()?
+            .split(',')
+            .any(|option| option == "memory")
+        {
+            return None;
+        }
+        let mut fields = mount.split_whitespace();
+        let root = fields.nth(3)?;
+        let mount = fields.next()?;
+        (!root.contains('\\') && !mount.contains('\\')).then(|| (Path::new(root), Path::new(mount)))
+    })?;
+    let relative = path.strip_prefix(root).ok()?;
+    let mount_relative = mount.strip_prefix("/").ok()?;
+    (normal_path(relative) && normal_path(mount_relative)).then_some((mount, relative))
+}
+
+#[cfg(target_os = "linux")]
+fn cgroup_v1_memory(
+    mut memory: HostMemory,
+    mount: &Path,
+    path: &Path,
+    read: impl Fn(&Path) -> Option<String>,
+) -> HostMemory {
+    for scope in path.ancestors() {
+        let scope = mount.join(scope);
+        let limit = || -> Option<HostMemory> {
+            let number = |name| read(&scope.join(name))?.trim().parse::<u64>().ok();
+            let stat = read(&scope.join("memory.stat"))?;
+            let stat_value = |key: &str| {
+                stat.lines()
+                    .filter_map(|line| line.split_once(char::is_whitespace))
+                    .find_map(|(name, value)| (name == key).then_some(value))?
+                    .trim()
+                    .parse::<u64>()
+                    .ok()
+            };
+            let total = number("memory.limit_in_bytes")?
+                .min(stat_value("hierarchical_memory_limit").unwrap_or(u64::MAX));
+            let usage = number("memory.usage_in_bytes")?;
+            let cache = stat_value("total_cache").or_else(|| stat_value("cache"))?;
+            let available = total.saturating_sub(usage.saturating_sub(cache));
             Some(HostMemory { total, available })
         };
         if let Some(limit) = limit() {
@@ -385,6 +468,106 @@ mod tests {
                 .flatten()
         });
         assert_eq!(unit_only.available, 21);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cgroup_v1_scope_maps_membership_through_the_memory_mount() {
+        let membership = "13:freezer:/docker/abc\n4:cpu,memory:/docker/abc\n0::/docker/abc\n";
+        let mountinfo = "\
+            1 0 0:1 / / rw - overlay overlay rw\n\
+            2 1 0:2 /docker/abc /sys/fs/cgroup/cpu rw,nosuid - cgroup cgroup rw,cpu,cpuacct\n\
+            3 1 0:3 /docker/abc /sys/fs/cgroup/memory rw,nosuid master:9 - cgroup cgroup rw,memory\n";
+        assert_eq!(
+            cgroup_v1_scope(membership, mountinfo),
+            Some((Path::new("/sys/fs/cgroup/memory"), Path::new("")))
+        );
+        let namespaced = "3 1 0:3 / /sys/fs/cgroup/memory rw - cgroup cgroup rw,memory\n";
+        assert_eq!(
+            cgroup_v1_scope("4:memory:/user/session\n", namespaced),
+            Some((
+                Path::new("/sys/fs/cgroup/memory"),
+                Path::new("user/session")
+            ))
+        );
+        assert_eq!(cgroup_v1_scope("0::/docker/abc\n", mountinfo), None);
+        assert_eq!(cgroup_v1_scope("4:memory:/other\n", mountinfo), None);
+        assert_eq!(cgroup_v1_scope("4:memory:/../x\n", namespaced), None);
+        assert_eq!(
+            cgroup_v1_scope(
+                membership,
+                "3 1 0:3 / /sys/fs/cgroup/memory rw - cgroup2 cgroup2 rw\n"
+            ),
+            None
+        );
+        assert_eq!(
+            cgroup_v1_scope(
+                "4:memory:/a\n",
+                "3 1 0:3 / /sys/fs/cgroup/mem\\040ory rw - cgroup cgroup rw,memory\n"
+            ),
+            None
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cgroup_v1_uses_tightest_limit_and_reclaimable_cache() {
+        let host = HostMemory {
+            total: 156 << 30,
+            available: 147 << 30,
+        };
+        let mount = Path::new("/sys/fs/cgroup/memory");
+        let read = |path: &Path| {
+            let relative = path.strip_prefix(mount).ok()?.to_str()?;
+            let contents = match relative {
+                "memory.limit_in_bytes" => "113724358656\n",
+                "memory.usage_in_bytes" => "10737418240\n",
+                "memory.stat" => {
+                    "cache 1\nhierarchical_memory_limit 9223372036854771712\ntotal_cache 8589934592\n"
+                }
+                "job/memory.limit_in_bytes" => "9223372036854771712\n",
+                "job/memory.usage_in_bytes" => "100\n",
+                "job/memory.stat" => "cache 60\nhierarchical_memory_limit 1000\n",
+                _ => return None,
+            };
+            Some(contents.to_owned())
+        };
+        assert_eq!(
+            cgroup_v1_memory(host, mount, Path::new(""), read),
+            HostMemory {
+                total: 113_724_358_656,
+                available: 113_724_358_656 - (2 << 30),
+            }
+        );
+        assert_eq!(
+            cgroup_v1_memory(host, mount, Path::new("job"), read),
+            HostMemory {
+                total: 1000,
+                available: 960,
+            }
+        );
+        let unlimited = cgroup_v1_memory(host, mount, Path::new(""), |path| {
+            let name = path.file_name()?.to_str()?;
+            let contents = match name {
+                "memory.limit_in_bytes" => "9223372036854771712",
+                "memory.usage_in_bytes" => "4096",
+                "memory.stat" => "cache 0\n",
+                _ => return None,
+            };
+            Some(contents.to_owned())
+        });
+        assert_eq!(unlimited, host);
+        let broken = cgroup_v1_memory(host, mount, Path::new(""), |path| {
+            let name = path.file_name()?.to_str()?;
+            let contents = match name {
+                "memory.limit_in_bytes" => "12",
+                "memory.usage_in_bytes" => "bad",
+                "memory.stat" => "cache 0\n",
+                _ => return None,
+            };
+            Some(contents.to_owned())
+        });
+        assert_eq!(broken, host);
     }
 
     #[cfg(target_os = "linux")]
