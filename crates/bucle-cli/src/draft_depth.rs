@@ -1,3 +1,5 @@
+const VERIFY_TOKENS: usize = 64;
+
 /// Adjusts speculation using acceptance counts rather than timings.
 pub struct DraftDepth {
     max: usize,
@@ -6,7 +8,10 @@ pub struct DraftDepth {
 }
 
 impl DraftDepth {
+    pub const MAX_DEPTH: usize = VERIFY_TOKENS - 1;
+
     pub fn new(max: usize) -> Self {
+        let max = max.min(Self::MAX_DEPTH);
         Self {
             max,
             depth: max,
@@ -79,6 +84,14 @@ mod tests {
         assert_eq!(depth.want(10), 2);
         depth.record(0, 0);
         assert_eq!(depth.want(10), 3);
+    }
+
+    #[test]
+    fn caps_depth_below_verify_limit() {
+        let mut depth = DraftDepth::new(usize::MAX);
+        assert_eq!(depth.want(usize::MAX), DraftDepth::MAX_DEPTH);
+        depth.record(DraftDepth::MAX_DEPTH, DraftDepth::MAX_DEPTH);
+        assert_eq!(depth.want(usize::MAX), DraftDepth::MAX_DEPTH);
     }
 
     #[test]
