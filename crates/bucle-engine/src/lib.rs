@@ -11,7 +11,7 @@ mod tensor;
 #[cfg(feature = "cuda")]
 pub mod cuda;
 #[cfg(feature = "cuda")]
-pub use cuda::{DeviceCosts, HostCosts};
+pub use cuda::{DeviceCosts, ExpertCosts, HostCosts};
 
 pub mod schedule;
 pub use model::{KvFormat, Model};

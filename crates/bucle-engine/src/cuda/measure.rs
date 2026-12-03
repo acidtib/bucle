@@ -9,9 +9,10 @@ use crate::{
 };
 
 use super::{
-    DeviceCosts, HostCosts, Vector,
+    DeviceCosts, ExpertCosts, HostCosts, Vector,
     device::{Device, THREADS, grid, launch},
     expert_cache::{ExpertTask, expert_part_bytes, expert_shapes, expert_task_words},
+    expert_formats,
     experts::{ExpertWeights, ExpertWork},
     pool::Pool,
     weights::repack_expert_part,
@@ -289,71 +290,96 @@ fn peer_cost(device: &Device, source: &Vector) -> Result<u64> {
     Ok(ns.saturating_mul(1_000).div_ceil(bytes).max(1))
 }
 
-fn device_costs(
-    device: &Device,
-    config: &Config,
-    layer: &Layer,
-    packed: &[PackedExpert],
-    prefill_experts: usize,
-    peer_source: Option<&Vector>,
-) -> Result<DeviceCosts> {
-    let measured = (|| {
-        let (prefill_ns_per_route, decode_ns_per_hit) =
-            expert_ns(device, config, layer, packed, prefill_experts)?;
-        let upload_ps_per_byte = upload_cost(device)?;
-        let peer_ps_per_byte = peer_source
-            .map(|source| peer_cost(device, source))
-            .transpose()?;
-        Ok::<_, anyhow::Error>(DeviceCosts {
-            prefill_ns_per_route,
-            decode_ns_per_hit,
-            upload_ps_per_byte,
-            peer_ps_per_byte,
-        })
-    })();
-    let synchronized = device.stream.synchronize();
-    let costs = measured?;
-    synchronized?;
-    Ok(costs)
+fn copy_costs(device: &Device, peer_source: Option<&Vector>) -> Result<(u64, Option<u64>)> {
+    let upload_ps_per_byte = upload_cost(device)?;
+    let peer_ps_per_byte = peer_source
+        .map(|source| peer_cost(device, source))
+        .transpose()?;
+    Ok((upload_ps_per_byte, peer_ps_per_byte))
 }
 
 pub(super) fn costs(pool: &Pool, model: &Model) -> Result<(Vec<DeviceCosts>, HostCosts)> {
+    let formats = expert_formats(model);
+    let first = formats
+        .first()
+        .context("model has no expert layer to measure")?;
     let layer = model
         .layers
-        .iter()
-        .find(|layer| layer.experts_used != 0)
-        .context("model has no expert layer to measure")?;
-    let prefill_experts = EXPERTS.min(layer.router.rows());
-    let packed = repack(model, layer, prefill_experts.max(layer.experts_used))?;
+        .get(first.first_layer)
+        .context("first expert layer of the model")?;
     let primary = pool.primary().on_new_stream()?;
+    let mut devices = Vec::with_capacity(pool.len());
+    devices.push(primary);
+    for (ordinal, device) in pool.peers() {
+        devices.push(
+            device
+                .on_new_stream()
+                .with_context(|| format!("measure CUDA device {ordinal} costs"))?,
+        );
+    }
     let measured = (|| {
-        let measure = |device: &Device, source: Option<&Vector>| {
-            device_costs(
-                device,
-                &model.config,
-                layer,
-                &packed,
-                prefill_experts,
-                source,
+        let source = if devices.len() > 1 {
+            let primary = devices.first().context("missing primary CUDA device")?;
+            Some(
+                primary
+                    .stream
+                    .alloc_zeros::<f32>(model.config.width * PEER_TOKENS)?,
             )
+        } else {
+            None
         };
-        let mut devices = Vec::with_capacity(pool.len());
-        devices.push(measure(&primary, None).context("measure CUDA device 0 costs")?);
-        if pool.len() > 1 {
-            let source = primary
-                .stream
-                .alloc_zeros::<f32>(model.config.width * PEER_TOKENS)?;
-            for (ordinal, device) in pool.peers() {
-                let cost = device
-                    .on_new_stream()
-                    .and_then(|device| measure(&device, Some(&source)))
-                    .with_context(|| format!("measure CUDA device {ordinal} costs"))?;
-                devices.push(cost);
+        let mut copies = Vec::with_capacity(devices.len());
+        for (ordinal, device) in devices.iter().enumerate() {
+            let peer_source = if ordinal == 0 { None } else { source.as_ref() };
+            copies.push(copy_costs(device, peer_source)?);
+        }
+        let mut experts = (0..devices.len())
+            .map(|_| Vec::with_capacity(formats.len()))
+            .collect::<Vec<Vec<ExpertCosts>>>();
+        for format in &formats {
+            let layer = model
+                .layers
+                .get(format.first_layer)
+                .with_context(|| format!("first layer of expert format {}", format.format))?;
+            let prefill_experts = EXPERTS.min(layer.router.rows());
+            let packed = repack(model, layer, prefill_experts.max(layer.experts_used))?;
+            for (ordinal, device) in devices.iter().enumerate() {
+                let (prefill_ns_per_route, decode_ns_per_hit) =
+                    expert_ns(device, &model.config, layer, &packed, prefill_experts)
+                        .with_context(|| {
+                            format!(
+                                "measure CUDA device {ordinal} expert format {}",
+                                format.format
+                            )
+                        })?;
+                experts
+                    .get_mut(ordinal)
+                    .context("expert cost device")?
+                    .push(ExpertCosts {
+                        format: format.format.clone(),
+                        prefill_ns_per_route,
+                        decode_ns_per_hit,
+                    });
             }
         }
-        Ok::<_, anyhow::Error>(devices)
+        Ok::<_, anyhow::Error>(
+            devices
+                .iter()
+                .zip(copies)
+                .zip(experts)
+                .map(
+                    |((_, (upload_ps_per_byte, peer_ps_per_byte)), experts)| DeviceCosts {
+                        experts,
+                        upload_ps_per_byte,
+                        peer_ps_per_byte,
+                    },
+                )
+                .collect::<Vec<_>>(),
+        )
     })();
-    let synchronized = primary.stream.synchronize();
+    let synchronized = devices
+        .iter()
+        .try_for_each(|device| device.stream.synchronize());
     let devices = measured?;
     synchronized?;
     Ok((devices, cpu_cost(model, layer)?))
@@ -382,20 +408,47 @@ mod tests {
         let model = Model::load(path)?;
         let mut state = CudaState::with_expert_cache(&model, 64, false, &[64, 64])?;
         let before = state.estimated_costs();
+        let formats = super::super::expert_formats(&model);
+        assert!(!formats.is_empty());
         let free = free_vram(&state.stage.pool)?;
         let (devices, host) = state.measure_costs(&model)?;
         assert_eq!(free_vram(&state.stage.pool)?, free);
         assert_eq!(state.estimated_costs(), before);
         assert_eq!(state.position, 0);
-        validate_costs(&devices, 2)?;
+        validate_costs(&devices, 2, &formats)?;
+        for device in &devices {
+            assert_eq!(device.experts.len(), formats.len());
+            assert!(
+                device
+                    .experts
+                    .iter()
+                    .zip(&formats)
+                    .all(|(cost, format)| cost.format == format.format)
+            );
+        }
         assert!(host.cpu_ns_per_route > 0);
         assert!(state.apply_costs(&devices[..1]).is_err());
         let mut invalid = devices.clone();
-        invalid[1].decode_ns_per_hit = 0;
+        invalid[1].experts[0].decode_ns_per_hit = 0;
         assert!(state.apply_costs(&invalid).is_err());
         assert_eq!(state.estimated_costs(), before);
         state.apply_costs(&devices)?;
-        assert_eq!(state.estimated_costs(), devices);
+        let after = state.estimated_costs();
+        for ((before, after), costs) in before.iter().zip(&after).zip(&devices) {
+            assert_eq!(after.experts.len(), formats.len());
+            for ((before, after), cost) in before
+                .experts
+                .iter()
+                .zip(&after.experts)
+                .zip(&costs.experts)
+            {
+                assert_eq!(after.format, cost.format);
+                assert_eq!(after.prefill_ns_per_route, before.prefill_ns_per_route);
+                assert_eq!(after.decode_ns_per_hit, before.decode_ns_per_hit);
+            }
+            assert_eq!(after.upload_ps_per_byte, costs.upload_ps_per_byte);
+            assert_eq!(after.peer_ps_per_byte, costs.peer_ps_per_byte);
+        }
         Ok(())
     }
 }

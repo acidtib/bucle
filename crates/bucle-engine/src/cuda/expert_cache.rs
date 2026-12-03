@@ -118,16 +118,32 @@ fn parity_half(slots: usize, visit: usize) -> Range<usize> {
     }
 }
 
-#[derive(Default)]
 struct StreamLoad {
     visit_ns: usize,
     bytes: usize,
     routes: usize,
     tuning: Tuning,
+    route_ns: u64,
     tokens: usize,
     row_bytes: usize,
     /// Free staging positions, in reverse eviction order.
     free: Vec<usize>,
+}
+
+impl Default for StreamLoad {
+    fn default() -> Self {
+        let tuning = Tuning::reference();
+        Self {
+            visit_ns: 0,
+            bytes: 0,
+            routes: 0,
+            tuning,
+            route_ns: tuning.gpu_ns_per_route,
+            tokens: 0,
+            row_bytes: 0,
+            free: Vec::new(),
+        }
+    }
 }
 
 fn copy_ns(bytes: usize, ps_per_byte: u64) -> u128 {
@@ -149,7 +165,7 @@ impl StreamLoad {
         } else {
             0
         };
-        let compute = routes as u128 * u128::from(self.tuning.gpu_ns_per_route);
+        let compute = routes as u128 * u128::from(self.route_ns);
         (self.visit_ns as u128 + upload + peer).saturating_add(compute)
     }
 }
@@ -1342,14 +1358,44 @@ pub(super) struct ExpertCache {
     /// Every GPU above device 0 with policy or staging slots, in ordinal order.
     peers: Vec<Peer>,
     tunings: Vec<Tuning>,
+    route_ns: Vec<Vec<u64>>,
     pub stats: CacheStats,
 }
 
 impl ExpertCache {
-    pub(super) fn set_costs(&mut self, devices: &[DeviceCosts]) {
+    pub(super) fn set_costs(&mut self, devices: &[DeviceCosts], formats: &[String]) -> Result<()> {
+        ensure!(
+            devices.len() == self.tunings.len(),
+            "expected costs for {} CUDA devices, got {}",
+            self.tunings.len(),
+            devices.len()
+        );
+        let route_ns = devices
+            .iter()
+            .enumerate()
+            .map(|(ordinal, costs)| {
+                formats
+                    .iter()
+                    .map(|format| {
+                        costs
+                            .experts
+                            .iter()
+                            .find(|expert| expert.format == *format)
+                            .map(|expert| expert.prefill_ns_per_route)
+                            .with_context(|| {
+                                format!(
+                                    "CUDA device {ordinal} has no cost for expert format {format}"
+                                )
+                            })
+                    })
+                    .collect::<Result<Vec<_>>>()
+            })
+            .collect::<Result<Vec<_>>>()?;
         for (tuning, costs) in self.tunings.iter_mut().zip(devices) {
             tuning.set_costs(costs);
         }
+        self.route_ns = route_ns;
+        Ok(())
     }
 
     pub(super) fn restart_at(&mut self, position: usize) {
@@ -1379,6 +1425,10 @@ impl ExpertCache {
                     })
             })
             .collect::<Result<Vec<_>>>()?;
+        let route_ns = tunings
+            .iter()
+            .map(|tuning| vec![tuning.gpu_ns_per_route; model.layers.len()])
+            .collect();
         let device = pool.primary();
         let mut experts_per_layer = Vec::new();
         let mut sizes = Vec::new();
@@ -1770,6 +1820,7 @@ impl ExpertCache {
             uploaders,
             peers,
             tunings,
+            route_ns,
             stats: CacheStats::new(budgets.len(), top),
         };
         // Preload the cache at start: a chat prefill that reuses the prompt's experts
@@ -1832,10 +1883,10 @@ impl ExpertCache {
                 *share = if active { experts } else { 0 };
             }
         } else {
-            for layer in &model.layers {
+            for (layer_index, layer) in model.layers.iter().enumerate() {
                 let (gate, down) = expert_part_bytes(model, layer);
                 let predicted = prefill_ring_shares(
-                    self.visit_loads(workload, layer.sliding),
+                    self.visit_loads(workload, layer_index, layer.sliding),
                     &active,
                     layer.router.rows(),
                     gate + down,
@@ -2577,16 +2628,28 @@ impl ExpertCache {
         self.policy.install(admission)
     }
 
-    fn visit_loads(&self, workload: PrefillWork<'_>, sliding: bool) -> Vec<StreamLoad> {
+    fn visit_loads(
+        &self,
+        workload: PrefillWork<'_>,
+        layer: usize,
+        sliding: bool,
+    ) -> Vec<StreamLoad> {
         (0..self.device_count())
             .map(|device| {
                 let tuning = self.tunings.get(device).copied().unwrap_or_default();
+                let route_ns = self
+                    .route_ns
+                    .get(device)
+                    .and_then(|costs| costs.get(layer))
+                    .copied()
+                    .unwrap_or(tuning.gpu_ns_per_route);
                 StreamLoad {
                     visit_ns: if self.peers.is_empty() {
                         0
                     } else {
                         workload.visit_ns(device, tuning, sliding)
                     },
+                    route_ns,
                     tuning,
                     tokens: workload.tokens,
                     row_bytes: workload.width * size_of::<f32>(),
@@ -2608,7 +2671,7 @@ impl ExpertCache {
             .as_ref()
             .context("missing prefill rings")?;
         let mut held = vec![None; weights.router.rows()];
-        let mut loads = self.visit_loads(workload, weights.sliding);
+        let mut loads = self.visit_loads(workload, layer, weights.sliding);
         for (device, (ring, load)) in rings.iter().zip(&mut loads).enumerate() {
             if mirrored
                 || self
@@ -3648,7 +3711,7 @@ impl HitBuffers {
 
 #[cfg(test)]
 mod tests {
-    use super::super::weights::repack_expert;
+    use super::super::{ExpertCosts, weights::repack_expert};
 
     use super::*;
 
@@ -3733,6 +3796,129 @@ mod tests {
                 }
             }
         }
+        Ok(())
+    }
+
+    fn cost_cache(tunings: Vec<Tuning>, route_ns: Vec<Vec<u64>>) -> ExpertCache {
+        let uploaders = tunings.iter().map(|_| None).collect();
+        ExpertCache {
+            policy: Policy::new(
+                std::iter::empty::<usize>(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            ),
+            slots: Vec::new(),
+            kv_loan: None,
+            staged: Vec::new(),
+            staged_keys: Vec::new(),
+            staging_shape: (0, 0),
+            prefill_rings: None,
+            refill_queue: VecDeque::new(),
+            stage_clock: 0,
+            decode_tokens: 0,
+            mirror: None,
+            uploaders,
+            peers: Vec::new(),
+            tunings,
+            route_ns,
+            stats: CacheStats::default(),
+        }
+    }
+
+    #[test]
+    fn set_costs_maps_formats_to_layers() -> Result<()> {
+        let mut cache = cost_cache(vec![Tuning::reference(); 2], vec![vec![0; 3]; 2]);
+        let devices = vec![
+            DeviceCosts {
+                experts: vec![
+                    ExpertCosts {
+                        format: "NVFP4/NVFP4".to_owned(),
+                        prefill_ns_per_route: 10,
+                        decode_ns_per_hit: 1,
+                    },
+                    ExpertCosts {
+                        format: "Q8_0/Q8_0".to_owned(),
+                        prefill_ns_per_route: 20,
+                        decode_ns_per_hit: 1,
+                    },
+                ],
+                upload_ps_per_byte: 7,
+                peer_ps_per_byte: None,
+            },
+            DeviceCosts {
+                experts: vec![
+                    ExpertCosts {
+                        format: "NVFP4/NVFP4".to_owned(),
+                        prefill_ns_per_route: 30,
+                        decode_ns_per_hit: 1,
+                    },
+                    ExpertCosts {
+                        format: "Q8_0/Q8_0".to_owned(),
+                        prefill_ns_per_route: 40,
+                        decode_ns_per_hit: 1,
+                    },
+                ],
+                upload_ps_per_byte: 8,
+                peer_ps_per_byte: Some(9),
+            },
+        ];
+        cache.set_costs(
+            &devices,
+            &[
+                "Q8_0/Q8_0".to_owned(),
+                "NVFP4/NVFP4".to_owned(),
+                "Q8_0/Q8_0".to_owned(),
+            ],
+        )?;
+        assert_eq!(cache.route_ns, [[20, 10, 20], [40, 30, 40]]);
+        assert_eq!(
+            cache.tunings[0].gpu_ns_per_route,
+            Tuning::reference().gpu_ns_per_route
+        );
+        assert_eq!(cache.tunings[0].upload_ps_per_byte, 7);
+        assert_eq!(cache.tunings[1].peer_ps_per_byte, 9);
+        assert!(
+            cache
+                .set_costs(&devices, &["MXFP8/MXFP8".to_owned()])
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn layer_route_costs_move_staging_and_ring_shares() -> Result<()> {
+        let cache = cost_cache(
+            vec![Tuning::reference(); 2],
+            vec![vec![1, 100_000_000], vec![100_000_000, 1]],
+        );
+        let placement = Placement::new(&[super::super::KvLocation::Gpu(0)], 1, 2)?;
+        let workload = PrefillWork {
+            placement: &placement,
+            page_rows: 8192,
+            position: 0,
+            tokens: 2048,
+            width: 2048,
+        };
+        let loads = |layer| {
+            let mut loads = cache.visit_loads(workload, layer, false);
+            for load in &mut loads {
+                load.free = vec![0];
+            }
+            loads
+        };
+        let first = loads(0);
+        let second = loads(1);
+        assert_eq!(staging_device_for_load(&first, 8, 64), Some(0));
+        assert_eq!(staging_device_for_load(&second, 8, 64), Some(1));
+        assert_eq!(
+            prefill_ring_shares(first, &[true, true], 4, 8, 4 * 64)?,
+            [4, 0]
+        );
+        assert_eq!(
+            prefill_ring_shares(second, &[true, true], 4, 8, 4 * 64)?,
+            [0, 4]
+        );
         Ok(())
     }
 
@@ -4603,6 +4789,7 @@ mod tests {
             uploaders: vec![None],
             peers: Vec::new(),
             tunings: vec![Tuning::reference()],
+            route_ns: vec![vec![Tuning::reference().gpu_ns_per_route]],
             mirror: None,
             stats: CacheStats::default(),
         };
@@ -4741,6 +4928,7 @@ mod tests {
             uploaders: vec![None],
             peers: Vec::new(),
             tunings: vec![Tuning::reference()],
+            route_ns: vec![vec![Tuning::reference().gpu_ns_per_route]],
             mirror: None,
             stats: CacheStats::default(),
         };
