@@ -34,6 +34,28 @@ impl Prepared<'_> {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct PrefixStart {
+    position: usize,
+    cached: usize,
+}
+
+impl PrefixStart {
+    fn loaded(position: usize) -> Self {
+        Self {
+            position,
+            cached: position,
+        }
+    }
+
+    fn prefilled(position: usize) -> Self {
+        Self {
+            position,
+            cached: 0,
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Channel {
     Answer,
@@ -209,15 +231,19 @@ impl<'model> Session<'model> {
     /// the prefix and saves it. Returns the tokens now in the cache. Cold and warm
     /// requests both prefill the rest from the prefix end, so their logits match bit
     /// for bit.
-    fn start_from_shared_prefix(&mut self, ids: &[usize], prefix: Option<usize>) -> Result<usize> {
+    fn start_from_shared_prefix(
+        &mut self,
+        ids: &[usize],
+        prefix: Option<usize>,
+    ) -> Result<PrefixStart> {
         let (Some(cache), Some(prefix)) = (self.prefix_cache.as_mut(), prefix) else {
-            return Ok(0);
+            return Ok(PrefixStart::default());
         };
         let tokens = ids.get(..prefix).context("invalid shared prefix")?;
         let shape = self.state.prefix_shape(prefix);
         if let Some(saved) = cache.load(tokens, &shape) {
             match self.state.load_prefix(&saved) {
-                Ok(()) => return Ok(prefix),
+                Ok(()) => return Ok(PrefixStart::loaded(prefix)),
                 Err(error) => {
                     eprintln!("prefix cache: could not load: {error:#}; prefilling");
                     if error.chain().any(|cause| cause.is::<InvalidPrefix>()) {
@@ -233,7 +259,7 @@ impl<'model> Session<'model> {
                 Err(error) => eprintln!("prefix cache: could not copy the prefix: {error:#}"),
             }
         }
-        Ok(prefix)
+        Ok(PrefixStart::prefilled(prefix))
     }
 
     pub fn generate(
@@ -271,17 +297,18 @@ impl<'model> Session<'model> {
             .count();
         // Extend the cached sequence when the prompt continues it, else return to the
         // last prompt's checkpoint when the prompt diverges only after it.
-        let (prefix, known) = match (prior, saved, self.state.checkpoint_position()) {
+        let (prefix, cached, known) = match (prior, saved, self.state.checkpoint_position()) {
             (Some(prior), _, _) if common == self.cached.len() => {
-                (common, (ids.len() == common).then_some(prior))
+                (common, common, (ids.len() == common).then_some(prior))
             }
             (_, Some(saved), Some(position)) if common >= position => {
                 self.state.rewind()?;
-                (position, (ids.len() == position).then_some(saved))
+                (position, position, (ids.len() == position).then_some(saved))
             }
             _ => {
                 self.state.reset()?;
-                (self.start_from_shared_prefix(&ids, shared_prefix)?, None)
+                let start = self.start_from_shared_prefix(&ids, shared_prefix)?;
+                (start.position, start.cached, None)
             }
         };
         let logits = if let Some(logits) = known {
@@ -333,7 +360,7 @@ impl<'model> Session<'model> {
         Ok(Completion {
             answer: output.answer_text,
             reasoning: output.reasoning_text,
-            cached_prompt: prefix,
+            cached_prompt: cached,
             generated,
             length_limited: !stopped,
             stop: output.answer.matched().map(str::to_owned),
@@ -580,6 +607,23 @@ mod tests {
 
     /// (answer, reasoning, calls as (name, arguments)).
     type Parsed = (String, String, Vec<(String, Value)>);
+
+    #[test]
+    fn a_prefilled_shared_prefix_is_not_cached() {
+        assert_eq!(
+            PrefixStart::default(),
+            PrefixStart {
+                position: 0,
+                cached: 0
+            }
+        );
+        let prefilled = PrefixStart::prefilled(512);
+        assert_eq!(prefilled.position, 512);
+        assert_eq!(prefilled.cached, 0);
+        let loaded = PrefixStart::loaded(512);
+        assert_eq!(loaded.position, 512);
+        assert_eq!(loaded.cached, 512);
+    }
 
     /// Feeds model pieces through the block parser.
     fn parse(pieces: &[&str], tools: &[&str]) -> Result<Parsed> {
