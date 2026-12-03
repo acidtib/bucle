@@ -90,6 +90,32 @@ pub(super) struct Pool {
     peers: Vec<(Device, PeerAccess)>,
 }
 
+fn report(ordinal: usize, device: &Device) {
+    let profile = &device.profile;
+    let tuning = &device.tuning;
+    let link = profile.link.map_or_else(
+        || "PCIe link unknown".to_owned(),
+        |link| {
+            format!(
+                "PCIe {}.{} GT/s x{}",
+                link.mega_transfers / 1_000,
+                link.mega_transfers % 1_000 / 100,
+                link.lanes
+            )
+        },
+    );
+    eprintln!(
+        "GPU {ordinal}: {} SMs at {} MHz, {link}; full-attention launch budget {} pairs, expert route {} ns, dense {} ns and attention {} ns per token visit, upload {} bytes/ns",
+        profile.sm_count,
+        profile.clock_khz / 1_000,
+        tuning.full_prefill_pair_budget,
+        tuning.gpu_ns_per_route,
+        tuning.dense_ns_per_token_visit,
+        tuning.attention_ns_per_token_visit,
+        tuning.link_bytes_per_ns,
+    );
+}
+
 impl Pool {
     pub(super) fn new(
         device_count: usize,
@@ -99,6 +125,7 @@ impl Pool {
         let open = |ordinal| -> Result<Device> {
             let mut device = Device::new(ordinal)?;
             device.prefill_activations = prefill_activations;
+            report(ordinal, &device);
             Ok(device)
         };
         // The convenience constructor can omit the budget list, but still needs GPU 0.

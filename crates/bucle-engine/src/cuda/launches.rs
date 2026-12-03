@@ -5,13 +5,13 @@ use crate::model::Layer;
 
 use super::{
     ATTEND_GROUP, ATTEND_RELATIVE, ATTEND_SPLIT, COLUMNS_TILE, Chunk, ContextCapacity, Controller,
-    Device, FULL_PREFILL_PAIR_BUDGET, Hidden, KIND_F32_COLUMNS, KIND_IQ2_S, KIND_IQ2_XS,
-    KIND_IQ2_XXS, KIND_IQ3_XXS, KIND_MX8_REPACKED, KIND_NL4_REPACKED, KIND_NV4_REPACKED, KIND_Q4_K,
-    KIND_Q5_K, KIND_Q5_REPACKED, KIND_Q6_K, KIND_Q8_REPACKED, KvFormat, KvPages, MAX_PROJECTIONS,
-    MIX_THREADS, Matrix, Model, PeerSlot, PrefillActivations, Projections, Q8Activations,
-    SPLIT_BATCH, Slot, Sources, THREADS, TILE_ROWS, TILE_THREADS, TILE_TOKENS, TILED_MIN_BATCH,
-    TILED_QUERIES, TILED_RELATIVE, Vector, WIDE_ROW_TILE, WIDE_ROWS, WIDE_THREADS, grid, launch,
-    launch_kv, partial_page_len,
+    Device, Hidden, KIND_F32_COLUMNS, KIND_IQ2_S, KIND_IQ2_XS, KIND_IQ2_XXS, KIND_IQ3_XXS,
+    KIND_MX8_REPACKED, KIND_NL4_REPACKED, KIND_NV4_REPACKED, KIND_Q4_K, KIND_Q5_K,
+    KIND_Q5_REPACKED, KIND_Q6_K, KIND_Q8_REPACKED, KvFormat, KvPages, MAX_PROJECTIONS, MIX_THREADS,
+    Matrix, Model, PeerSlot, PrefillActivations, Projections, Q8Activations, SPLIT_BATCH, Slot,
+    Sources, THREADS, TILE_ROWS, TILE_THREADS, TILE_TOKENS, TILED_MIN_BATCH, TILED_QUERIES,
+    TILED_RELATIVE, Vector, WIDE_ROW_TILE, WIDE_ROWS, WIDE_THREADS, grid, launch, launch_kv,
+    partial_page_len,
 };
 
 impl Device {
@@ -890,10 +890,10 @@ impl Device {
                         .take_while(|&block| {
                             let end_token = block.saturating_mul(tokens).min(batch);
                             u64::from(end_token - first_token) * u64::from(position + end_token)
-                                <= FULL_PREFILL_PAIR_BUDGET
+                                <= self.tuning.full_prefill_pair_budget
                         })
                         .last()
-                        .context("one full-attention query block exceeds the launch budget")?;
+                        .unwrap_or(first_block + 1);
                     grid.grid_dim.1 = next_block - first_block;
                     let mut args = self.stream.launch_builder(kernel);
                     args.arg(q)

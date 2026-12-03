@@ -169,11 +169,6 @@ const ATTEND_RELATIVE: u32 = 32;
 const TILED_QUERIES: u32 = 24;
 /// `tiled_relative` in the kernel: the relative-bias width the tiled kernel stages.
 const TILED_RELATIVE: u32 = 16;
-/// Query-token × key pairs per full-attention tiled launch. On a GTX 1080, a single
-/// 2,048-token launch took 329 ms at 32,768 keys, 1,346 ms at 131,072 keys, and
-/// 2,702 ms at 262,144 keys (~4.9 ns per pair). This budget targets ~165 ms,
-/// leaving room below the Windows 2 s watchdog for slower or display-driving GPUs.
-const FULL_PREFILL_PAIR_BUDGET: u64 = 1 << 25;
 /// Chunks up to this many tokens (decode, speculative verification) split attention by
 /// key range instead of tiling queries: a 4-token chunk would give the tiled kernel only
 /// one block per KV head.
@@ -207,6 +202,7 @@ mod kv_plan;
 mod launches;
 mod pool;
 mod prefix;
+mod profile;
 mod timing;
 mod weights;
 mod workers;

@@ -25,6 +25,7 @@ use super::{
     host_memory::{GIB, HostMemory, plan_mirror},
     kv_pages::Placement,
     pool::{PeerAccess, Pool},
+    profile::Tuning,
     weights::{KIND_Q8_REPACKED, Matrix, repack_expert_part, repackable, repacked_len},
 };
 
@@ -56,16 +57,6 @@ const PREFILL_STAGE_FRACTION: usize = 4;
 /// floor of one 256-token chunk; prefetching it cost one card 6% (311 -> 292 tokens/s),
 /// its uploads queued with the current visit's on the only link.
 const PREFILL_PREFETCH_MIN_TOKENS: usize = PREFILL_CHUNK_MAX / 2;
-/// GTX 1080 PCIe 3.0 x8, about 6 GB/s per card in issue #58.
-const PREFILL_LINK_BYTES_PER_NS: usize = 6;
-/// About 5 us per route: #58's single-card profile spent 7.9 s in
-/// experts_tiled_nv4r over 4,096 tokens x 48 visits x 8 routes. This is a
-/// fixed scheduling estimate, not a measurement taken during a run.
-const PREFILL_GPU_NS_PER_ROUTE: usize = 5_000;
-/// Issue #58 step 2, GTX 1080, 8,451 tokens x 48 visits: 13.0 s dense and
-/// 6.5 s attention, or about 32 us and 16 us per token per visit.
-const PREFILL_DENSE_NS_PER_TOKEN_VISIT: usize = 32_000;
-const PREFILL_ATTENTION_NS_PER_TOKEN_VISIT: usize = 16_000;
 pub(super) type Key = (usize, usize);
 
 #[derive(Clone, Copy)]
@@ -77,10 +68,10 @@ pub(super) struct PrefillWork<'a> {
 }
 
 impl PrefillWork<'_> {
-    fn visit_ns(self, device: usize, sliding: bool) -> usize {
-        let attention = self.tokens * PREFILL_ATTENTION_NS_PER_TOKEN_VISIT;
+    fn visit_ns(self, device: usize, tuning: Tuning, sliding: bool) -> usize {
+        let attention = self.tokens * tuning.attention_ns_per_token_visit;
         let dense = if device == 0 {
-            self.tokens * PREFILL_DENSE_NS_PER_TOKEN_VISIT
+            self.tokens * tuning.dense_ns_per_token_visit
         } else {
             0
         };
@@ -131,6 +122,7 @@ struct StreamLoad {
     visit_ns: usize,
     bytes: usize,
     routes: usize,
+    tuning: Tuning,
     /// Free staging positions, in reverse eviction order.
     free: Vec<usize>,
 }
@@ -146,8 +138,8 @@ fn stream_device(
         .enumerate()
         .filter(|&(ordinal, load)| eligible(ordinal, load))
         .min_by_key(|&(ordinal, load)| {
-            let transfer = (load.bytes + bytes).div_ceil(PREFILL_LINK_BYTES_PER_NS);
-            let compute = (load.routes + routes) * PREFILL_GPU_NS_PER_ROUTE;
+            let transfer = (load.bytes + bytes).div_ceil(load.tuning.link_bytes_per_ns);
+            let compute = (load.routes + routes) * load.tuning.gpu_ns_per_route;
             (load.visit_ns + transfer + compute, ordinal)
         })
         .map(|(ordinal, _)| ordinal)
@@ -1326,6 +1318,7 @@ pub(super) struct ExpertCache {
     uploaders: Vec<Option<Uploader>>,
     /// Every GPU above device 0 with policy or staging slots, in ordinal order.
     peers: Vec<Peer>,
+    tunings: Vec<Tuning>,
     pub stats: CacheStats,
 }
 
@@ -1348,6 +1341,15 @@ impl ExpertCache {
             budgets.len() == loans.len() && budgets.len() == 1 + pool.peers().len(),
             "expert cache budgets and K/V loans must match the CUDA device count"
         );
+        let tunings = (0..budgets.len())
+            .map(|ordinal| {
+                pool.get(ordinal)
+                    .map(|device| device.tuning)
+                    .with_context(|| {
+                        format!("missing CUDA device {ordinal} for expert cache tuning")
+                    })
+            })
+            .collect::<Result<Vec<_>>>()?;
         let device = pool.primary();
         let mut experts_per_layer = Vec::new();
         let mut sizes = Vec::new();
@@ -1738,6 +1740,7 @@ impl ExpertCache {
             mirror,
             uploaders,
             peers,
+            tunings,
             stats: CacheStats::new(budgets.len(), top),
         };
         // Preload the cache at start: a chat prefill that reuses the prompt's experts
@@ -2547,13 +2550,17 @@ impl ExpertCache {
 
     fn visit_loads(&self, workload: PrefillWork<'_>, sliding: bool) -> Vec<StreamLoad> {
         (0..self.device_count())
-            .map(|device| StreamLoad {
-                visit_ns: if self.peers.is_empty() {
-                    0
-                } else {
-                    workload.visit_ns(device, sliding)
-                },
-                ..StreamLoad::default()
+            .map(|device| {
+                let tuning = self.tunings.get(device).copied().unwrap_or_default();
+                StreamLoad {
+                    visit_ns: if self.peers.is_empty() {
+                        0
+                    } else {
+                        workload.visit_ns(device, tuning, sliding)
+                    },
+                    tuning,
+                    ..StreamLoad::default()
+                }
             })
             .collect()
     }
@@ -3813,10 +3820,11 @@ mod tests {
             position: 0,
             tokens: 2048,
         };
+        let tuning = Tuning::reference();
         let loads = || {
             (0..2)
                 .map(|device| StreamLoad {
-                    visit_ns: workload.visit_ns(device, true),
+                    visit_ns: workload.visit_ns(device, tuning, true),
                     free: (0..8).collect(),
                     ..StreamLoad::default()
                 })
@@ -3863,12 +3871,16 @@ mod tests {
             position: 512,
             tokens: 128,
         };
-        let dense = workload.tokens * PREFILL_DENSE_NS_PER_TOKEN_VISIT;
-        let attention = workload.tokens * PREFILL_ATTENTION_NS_PER_TOKEN_VISIT;
-        assert_eq!(workload.visit_ns(0, false), dense + attention * 2 / 5);
-        assert_eq!(workload.visit_ns(1, false), attention / 5);
-        assert_eq!(workload.visit_ns(0, true), dense + attention);
-        assert_eq!(workload.visit_ns(1, true), 0);
+        let tuning = Tuning::reference();
+        let dense = workload.tokens * tuning.dense_ns_per_token_visit;
+        let attention = workload.tokens * tuning.attention_ns_per_token_visit;
+        assert_eq!(
+            workload.visit_ns(0, tuning, false),
+            dense + attention * 2 / 5
+        );
+        assert_eq!(workload.visit_ns(1, tuning, false), attention / 5);
+        assert_eq!(workload.visit_ns(0, tuning, true), dense + attention);
+        assert_eq!(workload.visit_ns(1, tuning, true), 0);
         Ok(())
     }
 
@@ -4501,6 +4513,7 @@ mod tests {
             decode_tokens: 0,
             uploaders: vec![None],
             peers: Vec::new(),
+            tunings: vec![Tuning::reference()],
             mirror: None,
             stats: CacheStats::default(),
         };
@@ -4638,6 +4651,7 @@ mod tests {
             decode_tokens: 0,
             uploaders: vec![None],
             peers: Vec::new(),
+            tunings: vec![Tuning::reference()],
             mirror: None,
             stats: CacheStats::default(),
         };

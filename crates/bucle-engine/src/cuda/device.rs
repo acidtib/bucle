@@ -9,7 +9,10 @@ use cudarc::{
     nvrtc::Ptx,
 };
 
-use super::PrefillActivations;
+use super::{
+    PrefillActivations,
+    profile::{DeviceProfile, Tuning},
+};
 
 pub(super) static KERNELS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/inference.fatbin"));
 
@@ -41,6 +44,8 @@ macro_rules! kernels {
         pub(super) struct Device {
             pub(super) stream: Arc<CudaStream>,
             pub(super) prefill_activations: PrefillActivations,
+            pub(super) profile: DeviceProfile,
+            pub(super) tuning: Tuning,
             $(pub(super) $name: CudaFunction,)+
         }
 
@@ -60,10 +65,14 @@ macro_rules! kernels {
                 // the cache synchronizes every cross-stream use of its slots, and every
                 // pinned buffer access waits on an explicit event as described above.
                 unsafe { context.disable_event_tracking() };
+                let profile = DeviceProfile::read(&context)?;
+                let tuning = Tuning::derive(&profile);
                 let module = context.load_module(Ptx::from_binary(KERNELS.to_vec())).context("could not load the CUDA kernels for this GPU")?;
                 Ok(Self {
                     stream: context.new_stream()?,
                     prefill_activations: PrefillActivations::default(),
+                    profile,
+                    tuning,
                     $($name: module.load_function(stringify!($name))?,)+
                 })
             }
