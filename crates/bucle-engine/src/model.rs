@@ -84,6 +84,11 @@ impl KvFormat {
 
     pub(crate) fn validate_head_width(self, width: usize) -> Result<()> {
         ensure!(
+            self != Self::Q8 || width.is_multiple_of(Self::Q8_BLOCK),
+            "--kv-format q8_0 needs a K/V head width that is a multiple of {}, got {width}",
+            Self::Q8_BLOCK
+        );
+        ensure!(
             self != Self::Q4 || (width.is_power_of_two() && width.is_multiple_of(Self::Q4_BLOCK)),
             "--kv-format q4_0 needs a power-of-two full-attention head width that is a multiple of {}, got {width}",
             Self::Q4_BLOCK
@@ -544,7 +549,7 @@ impl Model {
             .iter()
             .map(|&layer| {
                 let layer = self.layers.get(layer).context("invalid slot layer")?;
-                if !layer.sliding {
+                if !layer.sliding || format == KvFormat::Q8 {
                     format.validate_head_width(layer.head_width)?;
                 }
                 Ok((layer.sliding, layer.kv_width()))
@@ -650,6 +655,18 @@ mod tests {
         assert_eq!(q4_bytes, (8 * 1024 + 512) * 2 / 32 * 18);
         assert_eq!(q6_bytes, (8 * 1024 + 512) * 2 / 128 * 100);
         Ok(())
+    }
+
+    #[test]
+    fn q8_rows_and_head_widths() {
+        assert_eq!(KvFormat::Q8.row_bytes(32), 34);
+        assert_eq!(KvFormat::Q8.row_bytes(1024), 1088);
+        assert!(KvFormat::Q8.validate_head_width(32).is_ok());
+        assert!(KvFormat::Q8.validate_head_width(1024).is_ok());
+        for width in [16, 48, 80] {
+            let error = KvFormat::Q8.validate_head_width(width).unwrap_err();
+            assert!(error.to_string().contains("--kv-format q8_0"));
+        }
     }
 
     #[test]
