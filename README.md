@@ -59,10 +59,10 @@ an issue.
 | GPU | Arch | VRAM | Prefill 1x | Prefill 2x | Decode 1x | Decode 2x |
 |---|---|---:|---:|---:|---:|---:|
 | GTX 1080 | sm_61 | 8 GB | 323 | 512 | 20.2 | 30.2 |
-| Tesla P100 SXM2 | sm_60 | 16 GB | 274 | 342 | 32.2 | 33.4 |
+| Tesla P100 SXM2 | sm_60 | 16 GB | 299 | 366 | 32.1 | 33.4 |
 
-The P100s were rented. Prefill on them is slow for now
-([#139](https://github.com/acidtib/bucle/issues/139)). Card not listed? Run `bucle doctor` and
+The P100s were rented. Two of them do not scale well yet
+([#144](https://github.com/acidtib/bucle/issues/144)). Card not listed? Run `bucle doctor` and
 [report it](https://github.com/acidtib/bucle/issues/new?template=12_gpu_report.yml).
 
 ## Models
