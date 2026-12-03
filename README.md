@@ -24,6 +24,7 @@ and tools); decode generates 128 tokens after it.
 |---|---:|---:|---:|---:|---:|
 | GTX 1080 | 8 GB | 323 | 512 | 20.2 | 30.2 |
 | Tesla P100 SXM2 | 16 GB | 299 | 529 | 32.1 | 33.4 |
+| Tesla P40 | 24 GB | 426 | 635 | 27.3 | 29.4 |
 
 [Add your GPU](https://github.com/acidtib/bucle/issues/new?template=12_gpu_report.yml).
 
