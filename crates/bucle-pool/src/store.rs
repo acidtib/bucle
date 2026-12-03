@@ -50,8 +50,14 @@ impl PoolDir {
         Self { path: path.into() }
     }
 
+    fn check_private_dirs(&self) -> Result<()> {
+        check_directory_permissions(&self.path)?;
+        check_directory_permissions(&self.path.join("pool"))
+    }
+
     /// Hold this file open across pool state changes, including the load and save.
     pub fn lock_owner(&self) -> Result<File> {
+        self.check_private_dirs()?;
         let dir = self.path.join("pool");
         create_private_dir(&dir)?;
         let path = dir.join("owner.lock");
@@ -68,6 +74,7 @@ impl PoolDir {
     }
 
     pub fn load_member_addr(&self) -> Result<Option<String>> {
+        self.check_private_dirs()?;
         let path = self.path.join("pool/member.json");
         let Some(file) = open_optional(&path, false)? else {
             return Ok(None);
@@ -79,6 +86,7 @@ impl PoolDir {
 
     pub fn save_member_addr(&self, addr: &str) -> Result<()> {
         validate_address(addr)?;
+        self.check_private_dirs()?;
         let dir = self.path.join("pool");
         let member = MemberFile {
             owner_addr: addr.to_owned(),
@@ -90,6 +98,8 @@ impl PoolDir {
     }
 
     pub fn load_or_create_identity(&self) -> Result<NodeIdentity> {
+        self.check_private_dirs()?;
+        create_private_dir(&self.path)?;
         let path = self.path.join("node.key");
         if let Some(identity) = load_identity(&path)? {
             return Ok(identity);
@@ -120,6 +130,7 @@ impl PoolDir {
     /// Load and verify the stored document. Use `verify_pinned` on an initial join response
     /// before saving it here, and `accept_update` to check later generations before saving.
     pub fn load_membership(&self) -> Result<Option<VerifiedMembership>> {
+        self.check_private_dirs()?;
         let path = self.path.join("pool/membership.json");
         let Some(file) = open_optional(&path, false)? else {
             return Ok(None);
@@ -130,6 +141,7 @@ impl PoolDir {
 
     pub fn save_membership(&self, membership: &SignedMembership) -> Result<()> {
         membership.verify()?;
+        self.check_private_dirs()?;
         let dir = self.path.join("pool");
         let bytes = json(serde_json::to_vec(membership), "signed membership")?;
         write_atomic(&dir, &dir.join("membership.json"), &bytes, |temp, dest| {
@@ -138,6 +150,7 @@ impl PoolDir {
     }
 
     pub fn load_owner(&self) -> Result<Option<OwnerState>> {
+        self.check_private_dirs()?;
         let path = self.path.join("pool/owner.json");
         let Some(mut file) = open_optional(&path, true)? else {
             return Ok(None);
@@ -151,6 +164,7 @@ impl PoolDir {
     pub fn save_owner(&self, owner: &OwnerState) -> Result<()> {
         // Do not commit a generation we cannot send to members.
         crate::net::check_membership_size(owner.membership().signed())?;
+        self.check_private_dirs()?;
         let dir = self.path.join("pool");
         let bytes = owner.encode_for_store()?;
         write_atomic(&dir, &dir.join("owner.json"), &bytes, |temp, dest| {
@@ -174,6 +188,9 @@ fn load_identity(path: &Path) -> Result<Option<NodeIdentity>> {
 }
 
 fn open_optional(path: &Path, private: bool) -> Result<Option<File>> {
+    if let Some(dir) = path.parent() {
+        check_directory_permissions(dir)?;
+    }
     let file = match File::open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -216,7 +233,33 @@ fn create_private_dir(dir: &Path) -> Result<()> {
     builder.mode(0o700);
     builder
         .create(dir)
-        .map_err(|source| io_error("create private directory", dir, source))
+        .map_err(|source| io_error("create private directory", dir, source))?;
+    check_directory_permissions(dir)
+}
+
+#[cfg(unix)]
+fn check_directory_permissions(dir: &Path) -> Result<()> {
+    let metadata = match fs::metadata(dir) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(source) => return Err(io_error("inspect private directory", dir, source)),
+    };
+    if metadata.permissions().mode() & 0o077 != 0 {
+        return Err(io_error(
+            "use private directory",
+            dir,
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "directory is accessible by group or others; restrict it to mode 0700",
+            ),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn check_directory_permissions(_dir: &Path) -> Result<()> {
+    Ok(())
 }
 
 fn write_atomic(

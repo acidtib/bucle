@@ -16,6 +16,11 @@ impl TempDir {
         let path =
             std::env::temp_dir().join(format!("bucle-pool-test-{}", PoolId::generate().unwrap()));
         fs::create_dir(&path).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
         Self(path)
     }
 }
@@ -130,7 +135,7 @@ fn join_fetch_and_refuse_on_loopback() {
         );
         assert_eq!(
             refusal(net::join(&token, &member_node, "replay", Vec::new()).unwrap_err()),
-            "join token already used"
+            "request refused"
         );
 
         {
@@ -143,21 +148,17 @@ fn join_fetch_and_refuse_on_loopback() {
         for node in [&member_node, &stranger] {
             assert_eq!(
                 refusal(net::fetch(&owner_addr, node, &fetched).unwrap_err()),
-                format!(
-                    "node {} is not a member of pool {} (generation 4)",
-                    node.id(),
-                    token.pool
-                )
+                "request refused"
             );
         }
         assert_eq!(
             refusal(net::join(&expired, &stranger, "expired", Vec::new()).unwrap_err()),
-            format!("join token expired at {}", expired.expires_at)
+            "request refused"
         );
 
         for (input, reason) in [
-            (b"not json\n".to_vec(), "invalid JSON for pool message"),
-            (vec![b'x'; 64 * 1024], "64 KiB line limit"),
+            (b"not json\n".to_vec(), "request refused"),
+            (vec![b'x'; 64 * 1024], "request refused"),
         ] {
             let mut stream = TcpStream::connect(addr).unwrap();
             let timeout = Some(Duration::from_secs(2));

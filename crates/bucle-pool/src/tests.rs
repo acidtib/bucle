@@ -1,8 +1,8 @@
 use std::fs;
-use std::io;
+use std::io::{self, BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::Barrier;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Barrier, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -16,6 +16,16 @@ use crate::{
 
 const NOW: u64 = 100;
 const ADDR: &str = "pool.example:4580";
+
+fn private_tempdir() -> tempfile::TempDir {
+    let root = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    root
+}
 
 fn pool() -> (NodeIdentity, OwnerState) {
     let node = NodeIdentity::generate().unwrap();
@@ -34,7 +44,7 @@ fn request(token: &JoinToken, node: &NodeIdentity) -> (JoinRequest, Nonce) {
 }
 
 fn enrollment() -> (tempfile::TempDir, NodeIdentity, VerifiedMembership) {
-    let root = tempfile::tempdir().unwrap();
+    let root = private_tempdir();
     let dir = PoolDir::new(root.path());
     let owner_node = dir.load_or_create_identity().unwrap();
     let mut owner = OwnerState::create(&owner_node, "owner", Vec::new(), ADDR).unwrap();
@@ -153,7 +163,7 @@ fn hex(bytes: &[u8]) -> String {
 
 #[test]
 fn identity_round_trips_as_raw_secret_and_lowercase_public_id() {
-    let root = tempfile::tempdir().unwrap();
+    let root = private_tempdir();
     let path = root.path().join("config");
     let dir = PoolDir::new(&path);
     let original = dir.load_or_create_identity().unwrap();
@@ -179,7 +189,7 @@ fn identity_round_trips_as_raw_secret_and_lowercase_public_id() {
 
 #[test]
 fn concurrent_identity_creation_keeps_one_complete_key() {
-    let root = tempfile::tempdir().unwrap();
+    let root = private_tempdir();
     let path = root.path().join("config");
     let start = Barrier::new(4);
     std::thread::scope(|scope| {
@@ -201,7 +211,7 @@ fn concurrent_identity_creation_keeps_one_complete_key() {
 
 #[test]
 fn malformed_identity_is_not_replaced() {
-    let root = tempfile::tempdir().unwrap();
+    let root = private_tempdir();
     let dir = PoolDir::new(root.path());
     dir.load_or_create_identity().unwrap();
     let path = root.path().join("node.key");
@@ -730,7 +740,7 @@ fn token_encoding_round_trips_and_rejects_garbage() {
 
 #[test]
 fn store_round_trips_public_membership_and_owner_state() {
-    let root = tempfile::tempdir().unwrap();
+    let root = private_tempdir();
     let dir = PoolDir::new(root.path());
     assert!(dir.load_membership().unwrap().is_none());
     assert!(dir.load_owner().unwrap().is_none());
@@ -778,7 +788,7 @@ fn store_round_trips_public_membership_and_owner_state() {
 
 #[test]
 fn store_checks_owner_secret_and_membership_signature_on_load() {
-    let root = tempfile::tempdir().unwrap();
+    let root = private_tempdir();
     let dir = PoolDir::new(root.path());
     let (_, owner) = pool();
     dir.save_owner(&owner).unwrap();
@@ -822,7 +832,7 @@ fn store_checks_owner_secret_and_membership_signature_on_load() {
 fn private_files_keep_mode_0600_and_refuse_group_and_other_access() {
     use std::os::unix::fs::PermissionsExt;
 
-    let root = tempfile::tempdir().unwrap();
+    let root = private_tempdir();
     let path = root.path().join("config");
     let dir = PoolDir::new(&path);
     let node = dir.load_or_create_identity().unwrap();
@@ -849,4 +859,151 @@ fn private_files_keep_mode_0600_and_refuse_group_and_other_access() {
         matches!(dir.load_or_create_identity(), Err(PoolError::KeyPermissions(path)) if path == key)
     );
     assert!(matches!(dir.load_owner(), Err(PoolError::KeyPermissions(path)) if path == owner_file));
+}
+
+#[cfg(unix)]
+#[test]
+fn existing_group_or_world_accessible_directories_are_refused() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = private_tempdir();
+    let path = root.path().join("config");
+    let dir = PoolDir::new(&path);
+    let node = dir.load_or_create_identity().unwrap();
+    let owner = OwnerState::create(&node, "owner", Vec::new(), ADDR).unwrap();
+    dir.save_owner(&owner).unwrap();
+    let pool = path.join("pool");
+
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o750)).unwrap();
+    assert!(matches!(
+        dir.load_or_create_identity(),
+        Err(PoolError::Io {
+            action: "use private directory",
+            path: refused,
+            source,
+        }) if refused == path && source.kind() == io::ErrorKind::PermissionDenied
+    ));
+
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(&pool, fs::Permissions::from_mode(0o705)).unwrap();
+    assert!(matches!(
+        dir.load_owner(),
+        Err(PoolError::Io {
+            action: "use private directory",
+            path: refused,
+            source,
+        }) if refused == pool && source.kind() == io::ErrorKind::PermissionDenied
+    ));
+    assert!(matches!(
+        dir.lock_owner(),
+        Err(PoolError::Io {
+            action: "use private directory",
+            path: refused,
+            source,
+        }) if refused == pool && source.kind() == io::ErrorKind::PermissionDenied
+    ));
+}
+
+#[test]
+fn hostname_resolution_respects_the_connect_timeout() {
+    let started = Instant::now();
+    let result = crate::net::resolve_with("pool.example:4580", Duration::from_millis(100), |_| {
+        thread::sleep(Duration::from_secs(2));
+        Ok(vec!["127.0.0.1:4580".parse().unwrap()])
+    });
+    assert!(matches!(
+        result,
+        Err(PoolError::Network { source, .. }) if source.kind() == io::ErrorKind::TimedOut
+    ));
+    assert!(started.elapsed() < Duration::from_secs(1));
+}
+
+#[test]
+fn refusals_send_generic_text_and_log_details_locally() {
+    let (root, _member, _held) = enrollment();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let shutdown = AtomicBool::new(false);
+    let events = Mutex::new(Vec::new());
+    thread::scope(|scope| {
+        let server = scope.spawn(|| {
+            crate::net::serve_with(
+                listener,
+                PoolDir::new(root.path()),
+                &shutdown,
+                |event| events.lock().unwrap().push(event.to_owned()),
+                1,
+                |listener| listener.accept(),
+            )
+        });
+        let stop = StopEnrollment {
+            shutdown: &shutdown,
+            addr,
+        };
+        let mut stream = TcpStream::connect(addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        stream.write_all(b"not json\n").unwrap();
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        assert!(line.contains(r#""type":"refused""#), "{line}");
+        assert!(line.contains(r#""reason":"request refused""#), "{line}");
+        assert!(!line.contains("invalid JSON"), "{line}");
+        drop(stop);
+        server.join().unwrap().unwrap();
+    });
+    let events = events.into_inner().unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|event| event.starts_with("refused")
+                && event.contains("invalid JSON for pool message")),
+        "{events:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn refusals_do_not_expose_local_paths() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (root, member, held) = enrollment();
+    let pool = root.path().join("pool");
+    fs::set_permissions(&pool, fs::Permissions::from_mode(0o755)).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let shutdown = AtomicBool::new(false);
+    let events = Mutex::new(Vec::new());
+    thread::scope(|scope| {
+        let server = scope.spawn(|| {
+            crate::net::serve_with(
+                listener,
+                PoolDir::new(root.path()),
+                &shutdown,
+                |event| events.lock().unwrap().push(event.to_owned()),
+                1,
+                |listener| listener.accept(),
+            )
+        });
+        let stop = StopEnrollment {
+            shutdown: &shutdown,
+            addr,
+        };
+        let error = crate::net::fetch(&addr.to_string(), &member, &held).unwrap_err();
+        let PoolError::Refused { reason } = error else {
+            panic!("expected owner refusal, got {error}");
+        };
+        assert_eq!(reason, "request refused");
+        drop(stop);
+        server.join().unwrap().unwrap();
+    });
+    let events = events.into_inner().unwrap();
+    assert!(
+        events.iter().any(|event| event.starts_with("refused")
+            && event.contains("use private directory")
+            && event.contains("mode 0700")),
+        "{events:?}"
+    );
 }

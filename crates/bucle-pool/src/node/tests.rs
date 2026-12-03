@@ -255,7 +255,13 @@ fn discovery_hints_do_not_create_peers_or_override_recorded_addresses() {
         node: NodeIdentity::generate().unwrap().id(),
         addr: "192.168.1.9:7741".parse().unwrap(),
     };
-    assert!(!apply_hint(&held, local, &mut peers, &stranger));
+    assert!(!apply_hint(
+        &held,
+        local,
+        &mut peers,
+        &stranger,
+        Instant::now()
+    ));
     assert!(peers.is_empty());
 
     peers.insert(owner_id.id(), Peer::new(owner_id.id(), None));
@@ -263,24 +269,81 @@ fn discovery_hints_do_not_create_peers_or_override_recorded_addresses() {
         node: owner_id.id(),
         ..stranger
     };
-    assert!(!apply_hint(&held, owner_id.id(), &mut peers, &hint));
+    assert!(!apply_hint(
+        &held,
+        owner_id.id(),
+        &mut peers,
+        &hint,
+        Instant::now()
+    ));
     let wrong_pool = discovery::Record {
         pool: PoolId::generate().unwrap(),
         ..hint
     };
-    assert!(!apply_hint(&held, local, &mut peers, &wrong_pool));
-    assert!(apply_hint(&held, local, &mut peers, &hint));
+    assert!(!apply_hint(
+        &held,
+        local,
+        &mut peers,
+        &wrong_pool,
+        Instant::now()
+    ));
+    let now = Instant::now();
+    assert!(apply_hint(&held, local, &mut peers, &hint, now));
     let peer = peers.get(&owner_id.id()).unwrap();
-    assert_eq!(dial_address(peer, Instant::now()), Some(hint.addr));
+    assert_eq!(dial_address(peer, now), Some(hint.addr));
 
     let recorded = "127.0.0.1:7741".parse().unwrap();
     hint.addr = "192.168.1.10:7741".parse().unwrap();
     let mut peers = BTreeMap::from([(owner_id.id(), Peer::new(owner_id.id(), Some(recorded)))]);
-    assert!(apply_hint(&held, local, &mut peers, &hint));
-    let peer = peers.get_mut(&owner_id.id()).unwrap();
-    assert_eq!(dial_address(peer, Instant::now()), Some(recorded));
-    peer.recorded_addr = None;
-    assert_eq!(dial_address(peer, Instant::now()), Some(hint.addr));
+    let later = Instant::now();
+    assert!(!apply_hint(&held, local, &mut peers, &hint, later));
+    {
+        let peer = peers.get_mut(&owner_id.id()).unwrap();
+        assert_eq!(peer.discovered_addr, None);
+        assert_eq!(dial_address(peer, later), Some(recorded));
+        peer.recorded_addr = None;
+        assert_eq!(dial_address(peer, later), None);
+    }
+    assert!(apply_hint(&held, local, &mut peers, &hint, later));
+    let peer = peers.get(&owner_id.id()).unwrap();
+    assert_eq!(dial_address(peer, later), Some(hint.addr));
+}
+
+#[test]
+fn hint_address_changes_are_rate_limited() {
+    let owner_id = NodeIdentity::generate().unwrap();
+    let owner = OwnerState::create(&owner_id, "owner", Vec::new(), "127.0.0.1:7741").unwrap();
+    let held = owner.membership().clone();
+    let local = NodeIdentity::generate().unwrap().id();
+    let mut peers = BTreeMap::from([(owner_id.id(), Peer::new(owner_id.id(), None))]);
+    let mut hint = discovery::Record {
+        pool: held.membership().pool,
+        node: owner_id.id(),
+        addr: "192.168.1.9:7741".parse().unwrap(),
+    };
+    let now = Instant::now();
+    assert!(apply_hint(&held, local, &mut peers, &hint, now));
+    let first = hint.addr;
+    hint.addr = "192.168.1.10:7741".parse().unwrap();
+    assert!(!apply_hint(&held, local, &mut peers, &hint, now));
+    assert!(!apply_hint(
+        &held,
+        local,
+        &mut peers,
+        &hint,
+        now + HINT_INTERVAL - Duration::from_millis(1)
+    ));
+    let peer = peers.get(&owner_id.id()).unwrap();
+    assert_eq!(peer.discovered_addr, Some(first));
+    assert!(apply_hint(
+        &held,
+        local,
+        &mut peers,
+        &hint,
+        now + HINT_INTERVAL
+    ));
+    let peer = peers.get(&owner_id.id()).unwrap();
+    assert_eq!(peer.discovered_addr, Some(hint.addr));
 }
 
 #[derive(Debug)]

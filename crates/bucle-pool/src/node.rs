@@ -16,6 +16,7 @@ const PROFILE_TIMEOUT: Duration = Duration::from_secs(4);
 const ONCE_WINDOW: Duration = Duration::from_secs(8);
 const RETRY_INITIAL: Duration = Duration::from_millis(500);
 const RETRY_LIMIT: Duration = Duration::from_secs(30);
+const HINT_INTERVAL: Duration = Duration::from_secs(30);
 const PROBES: [usize; 2] = [9 * 1024, 4 * 1024 * 1024];
 const MAX_LINK_HANDSHAKES: usize = 32;
 
@@ -28,6 +29,7 @@ pub struct PeerStatus {
 struct Peer {
     recorded_addr: Option<SocketAddr>,
     discovered_addr: Option<SocketAddr>,
+    hint_after: Instant,
     dial: Option<AbortHandle>,
     link: Option<Link>,
     retry_at: Instant,
@@ -40,6 +42,7 @@ impl Peer {
         Self {
             recorded_addr: addr,
             discovered_addr: None,
+            hint_after: Instant::now(),
             dial: None,
             link: None,
             retry_at: Instant::now(),
@@ -119,7 +122,7 @@ pub async fn run(
             record = next_record(&mut hints), if hints.is_some() => {
                 match record {
                     Some(record) => {
-                        apply_hint(&current, local, &mut peers, &record);
+                        apply_hint(&current, local, &mut peers, &record, Instant::now());
                     }
                     None => hints = None,
                 }
@@ -193,6 +196,9 @@ fn sync_peers(
                 let peer = entry.get_mut();
                 if peer.recorded_addr != member.link_addr {
                     peer.recorded_addr = member.link_addr;
+                    if peer.recorded_addr.is_some() {
+                        peer.discovered_addr = None;
+                    }
                     peer.retry_at = Instant::now();
                     peer.backoff = RETRY_INITIAL;
                 }
@@ -216,6 +222,7 @@ fn apply_hint(
     local: NodeId,
     peers: &mut BTreeMap<NodeId, Peer>,
     record: &discovery::Record,
+    now: Instant,
 ) -> bool {
     if record.pool != membership.membership().pool
         || record.node == local
@@ -226,14 +233,14 @@ fn apply_hint(
     let Some(peer) = peers.get_mut(&record.node) else {
         return false;
     };
-    if peer.discovered_addr == Some(record.addr) {
+    if peer.recorded_addr.is_some()
+        || peer.discovered_addr == Some(record.addr)
+        || now < peer.hint_after
+    {
         return false;
     }
     peer.discovered_addr = Some(record.addr);
-    if peer.recorded_addr.is_none() {
-        peer.retry_at = Instant::now();
-        peer.backoff = RETRY_INITIAL;
-    }
+    peer.hint_after = now + HINT_INTERVAL;
     true
 }
 
