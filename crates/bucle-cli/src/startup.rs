@@ -201,7 +201,7 @@ pub(crate) fn with_session(
             );
         }
     }
-    device_costs::resolve(
+    let costs = device_costs::resolve_applied(
         &args.device_costs,
         &mut state,
         &model,
@@ -221,11 +221,12 @@ pub(crate) fn with_session(
         // Everything else the stored rows depend on. Tail skip is decode-only and the
         // engine checks the context-dependent ring sizes itself.
         let settings = format!(
-            "kv {format:?} attention {:?} prefill {:?} loopcd {:?} passes {} {placement}",
+            "kv {format:?} attention {:?} prefill {:?} loopcd {:?} passes {} {placement} costs {}",
             args.attn_format,
             args.prefill_activations,
             args.loopcd,
-            model.schedule().passes()
+            model.schedule().passes(),
+            device_costs::costs_identity(&costs)
         );
         let cache = PrefixCache::new(dir.clone(), prefix_args.prefix_cache_mib, &files, &settings)
             .context("open the prefix cache; --no-prefix-cache turns it off")?;
