@@ -179,7 +179,8 @@ mod cuda {
     fn run(args: &DoctorArgs, report: &mut Report) -> Result<()> {
         ensure!(
             unsafe { sys::is_culib_present() },
-            "could not find the CUDA driver library"
+            "{}",
+            gpus::NO_DRIVER_MESSAGE
         );
         let mut version = 0;
         unsafe { sys::cuDriverGetVersion(&mut version) }
@@ -191,7 +192,7 @@ mod cuda {
             version % 1000 / 10
         );
         let probes = gpus::probe_all()?;
-        ensure!(!probes.is_empty(), "no CUDA devices available");
+        gpus::ensure_devices(probes.len())?;
         gpus::report(probes);
 
         let model_path = plan::resolve_model(&args.model, false)?;
@@ -345,7 +346,8 @@ mod cuda {
     fn run_worker(args: &WorkerArgs, report: &mut Report) -> Result<()> {
         ensure!(
             unsafe { sys::is_culib_present() },
-            "could not find the CUDA driver library"
+            "{}",
+            gpus::NO_DRIVER_MESSAGE
         );
         let count = CudaContext::device_count().context("enumerate CUDA devices in worker")?;
         ensure!(

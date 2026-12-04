@@ -30,7 +30,8 @@ and tools); decode generates 128 tokens after it.
 
 ## Quick start
 
-Linux, glibc 2.31 or newer, NVIDIA driver 525 or newer.
+Linux, glibc 2.31 or newer. NVIDIA driver 525 or newer on Pascal (sm_60 to sm_62), or 550 or
+newer on newer cards, which compile the release's CUDA 12.4 PTX on first start.
 
 ```sh
 curl -LsSf https://raw.githubusercontent.com/acidtib/bucle/main/install.sh | sh

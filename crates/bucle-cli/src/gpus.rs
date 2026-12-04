@@ -16,6 +16,17 @@ use crate::startup::memory_bandwidth;
 #[cfg(feature = "cuda")]
 const GIB: f64 = (1u64 << 30) as f64;
 
+pub(crate) const NO_DRIVER_MESSAGE: &str = "could not find the CUDA driver library: Bucle needs an \
+     NVIDIA GPU (Pascal or newer) and its driver; AMD GPUs are not supported";
+
+pub(crate) const NO_DEVICES_MESSAGE: &str = "no CUDA devices are visible; check \
+     CUDA_VISIBLE_DEVICES and that the NVIDIA driver is installed and new enough for this GPU";
+
+pub(crate) fn ensure_devices(count: usize) -> Result<()> {
+    ensure!(count > 0, "{}", NO_DEVICES_MESSAGE);
+    Ok(())
+}
+
 #[cfg(all(feature = "cuda", target_os = "windows"))]
 const NVML_LIBRARY: &str = "nvml.dll";
 #[cfg(all(feature = "cuda", not(target_os = "windows")))]
@@ -231,10 +242,15 @@ pub(crate) fn probe_all() -> Result<&'static [GpuProbe]> {
 fn probe_devices() -> Result<Vec<GpuProbe>> {
     ensure!(
         unsafe { cudarc::driver::sys::is_culib_present() },
-        "could not find the CUDA driver library"
+        "{}",
+        NO_DRIVER_MESSAGE
     );
-    let count = usize::try_from(CudaContext::device_count().context("enumerate CUDA devices")?)
-        .context("invalid CUDA device count")?;
+    let count = match CudaContext::device_count() {
+        Ok(count) => count,
+        Err(error) if error.0 == cudarc::driver::sys::CUresult::CUDA_ERROR_NO_DEVICE => 0,
+        Err(error) => return Err(error).context("enumerate CUDA devices"),
+    };
+    let count = usize::try_from(count).context("invalid CUDA device count")?;
     let nvml = Nvml::load().ok();
     (0..count)
         .map(|ordinal| {
@@ -264,6 +280,28 @@ fn format_bandwidth(bytes: u64) -> String {
 }
 
 #[cfg(feature = "cuda")]
+fn kernel_notice(probes: &[GpuProbe]) -> Option<String> {
+    let gpu = probes.iter().find(|gpu| gpu.path == KernelPath::Ptx)?;
+    Some(format!(
+        "Compiling CUDA kernels for sm_{}{} (first start only; the driver caches them)",
+        gpu.major, gpu.minor
+    ))
+}
+
+#[cfg(feature = "cuda")]
+pub(crate) fn announce_kernels(probes: &[GpuProbe]) {
+    let Some(notice) = kernel_notice(probes) else {
+        return;
+    };
+    if ANNOUNCED.set(()).is_ok() {
+        eprintln!("{notice}");
+    }
+}
+
+#[cfg(feature = "cuda")]
+static ANNOUNCED: OnceLock<()> = OnceLock::new();
+
+#[cfg(feature = "cuda")]
 pub(crate) fn report(probes: &[GpuProbe]) {
     for gpu in probes {
         let bandwidth = gpu
@@ -285,7 +323,9 @@ pub(crate) fn report(probes: &[GpuProbe]) {
 
 #[cfg(feature = "cuda")]
 pub fn report_startup() -> Result<()> {
-    report(probe_all()?);
+    let probes = probe_all()?;
+    ensure_devices(probes.len())?;
+    report(probes);
     Ok(())
 }
 
@@ -324,5 +364,49 @@ mod tests {
         assert!(format_pci_bus_id(-1, 0, 0).is_err());
         assert!(format_pci_bus_id(0, -1, 0).is_err());
         assert!(format_pci_bus_id(0, 0, -1).is_err());
+    }
+
+    #[test]
+    fn names_the_nvidia_requirement_and_amd_exclusion() {
+        assert!(NO_DRIVER_MESSAGE.contains("NVIDIA GPU"));
+        assert!(NO_DRIVER_MESSAGE.contains("Pascal or newer"));
+        assert!(NO_DRIVER_MESSAGE.contains("driver"));
+        assert!(NO_DRIVER_MESSAGE.contains("AMD GPUs are not supported"));
+    }
+
+    #[test]
+    fn empty_device_check_names_visibility_and_driver() {
+        let message = ensure_devices(0).unwrap_err().to_string();
+        assert_eq!(message, NO_DEVICES_MESSAGE);
+        assert!(message.contains("CUDA_VISIBLE_DEVICES"));
+        assert!(message.contains("driver"));
+        assert!(ensure_devices(1).is_ok());
+    }
+
+    #[cfg(feature = "cuda")]
+    fn probe(path: KernelPath, major: i32, minor: i32) -> GpuProbe {
+        GpuProbe {
+            ordinal: 0,
+            name: "test card".to_owned(),
+            major,
+            minor,
+            total_bytes: 8 << 30,
+            sm_count: 20,
+            bandwidth: None,
+            display: false,
+            path,
+        }
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn ptx_devices_get_one_compile_notice_with_their_capability() {
+        let native = probe(KernelPath::Native, 6, 1);
+        assert!(kernel_notice(std::slice::from_ref(&native)).is_none());
+        let ptx = probe(KernelPath::Ptx, 8, 9);
+        assert_eq!(
+            kernel_notice(&[native, ptx]).as_deref(),
+            Some("Compiling CUDA kernels for sm_89 (first start only; the driver caches them)")
+        );
     }
 }

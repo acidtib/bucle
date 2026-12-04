@@ -11,10 +11,51 @@ use anyhow::{Context, Result, bail, ensure};
 #[cfg(test)]
 pub(in crate::cuda) use cudarc::driver::sys::CUevent_flags;
 use cudarc::driver::{
-    CudaEvent, CudaFunction, CudaSlice, CudaStream, DevicePtr, DeviceRepr, LaunchConfig,
-    PinnedHostSlice, PushKernelArg,
+    CudaContext, CudaEvent, CudaFunction, CudaModule, CudaSlice, CudaStream, DevicePtr, DeviceRepr,
+    DriverError, LaunchConfig, PinnedHostSlice, PushKernelArg,
 };
 use cudarc::nvrtc::Ptx;
+
+#[cfg(test)]
+mod min_driver;
+
+const MIN_DRIVER: &str = env!("BUCLE_CUDA_MIN_DRIVER");
+
+#[derive(Debug)]
+pub struct DriverTooOld;
+
+impl std::fmt::Display for DriverTooOld {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the NVIDIA driver is too old for this GPU; update the NVIDIA driver to {MIN_DRIVER} or \
+             newer"
+        )
+    }
+}
+
+impl std::error::Error for DriverTooOld {}
+
+pub fn is_driver_too_old(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| cause.is::<DriverTooOld>())
+}
+
+fn kernel_load_error(error: DriverError) -> anyhow::Error {
+    match error.0 {
+        cudarc::driver::sys::CUresult::CUDA_ERROR_UNSUPPORTED_PTX_VERSION
+        | cudarc::driver::sys::CUresult::CUDA_ERROR_NO_BINARY_FOR_GPU => {
+            anyhow::Error::new(DriverTooOld)
+        }
+        _ => anyhow::Error::new(error),
+    }
+}
+
+fn load_kernels(context: &Arc<CudaContext>) -> Result<Arc<CudaModule>> {
+    context
+        .load_module(Ptx::from_binary(device::KERNELS.to_vec()))
+        .map_err(kernel_load_error)
+        .context("could not load the CUDA kernels for this GPU")
+}
 
 /// Raw bits of one IEEE half, which the kernels read as `__half`. Cudarc implements
 /// `DeviceRepr` for `half::f16` only behind its `f16` feature, which would add
@@ -381,11 +422,7 @@ impl RotatedKernels {
                 bail!("K/V format {format:?} does not use rotation")
             }
         };
-        let module = device
-            .stream
-            .context()
-            .load_module(Ptx::from_binary(device::KERNELS.to_vec()))
-            .context("could not load rotated K/V CUDA kernels")?;
+        let module = load_kernels(device.stream.context())?;
         let function = |name| module.load_function(&format!("{name}_{suffix}"));
         Ok(Self {
             append_rotated: function("append_kv")?,
@@ -408,11 +445,7 @@ fn load_full_prefill(device: &Device, format: KvFormat) -> Result<CudaFunction> 
         KvFormat::Q4 => "attend_tiled_full_q4",
         KvFormat::Q6 => "attend_tiled_full_q6",
     };
-    let module = device
-        .stream
-        .context()
-        .load_module(Ptx::from_binary(device::KERNELS.to_vec()))
-        .context("could not load full-attention prefill CUDA kernels")?;
+    let module = load_kernels(device.stream.context())?;
     Ok(module.load_function(name)?)
 }
 

@@ -1,12 +1,9 @@
 use std::sync::Arc;
 
 use anyhow::{Context, Result, ensure};
-use cudarc::{
-    driver::{
-        CudaContext, CudaFunction, CudaSlice, CudaStream, DeviceRepr, LaunchConfig,
-        PinnedHostSlice, ValidAsZeroBits,
-    },
-    nvrtc::Ptx,
+use cudarc::driver::{
+    CudaContext, CudaFunction, CudaSlice, CudaStream, DeviceRepr, LaunchConfig, PinnedHostSlice,
+    ValidAsZeroBits,
 };
 
 use super::{
@@ -53,7 +50,8 @@ macro_rules! kernels {
             pub(super) fn new(ordinal: usize) -> Result<Self> {
                 // SAFETY: This only probes for a loadable system CUDA driver.
                 ensure!(unsafe { cudarc::driver::sys::is_culib_present() },
-                    "could not find the CUDA driver library");
+                    "could not find the CUDA driver library: Bucle needs an NVIDIA GPU (Pascal or \
+                     newer) and its driver; AMD GPUs are not supported");
                 let context = CudaContext::new(ordinal)
                     .with_context(|| format!("could not open CUDA device {ordinal}"))?;
                 // Automatic event tracking recorded and awaited events on every buffer
@@ -67,7 +65,7 @@ macro_rules! kernels {
                 unsafe { context.disable_event_tracking() };
                 let profile = DeviceProfile::read(&context)?;
                 let tuning = Tuning::derive(&profile);
-                let module = context.load_module(Ptx::from_binary(KERNELS.to_vec())).context("could not load the CUDA kernels for this GPU")?;
+                let module = super::load_kernels(&context)?;
                 Ok(Self {
                     stream: context.new_stream()?,
                     prefill_activations: PrefillActivations::default(),

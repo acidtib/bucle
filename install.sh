@@ -63,11 +63,25 @@ fi
 
 if command -v nvidia-smi > /dev/null 2>&1; then
     driver=$(nvidia-smi --query-gpu=driver_version --format=csv,noheader 2> /dev/null | head -n 1)
-    if [ -n "$driver" ] && [ "${driver%%.*}" -lt 525 ]; then
-        say "warning: NVIDIA driver $driver found; Bucle needs 525 or newer"
+    caps=$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2> /dev/null) || caps=
+    min_driver=525
+    if [ -n "$caps" ]; then
+        for cap in $caps; do
+            case "$cap" in
+                6.0 | 6.1 | 6.2) ;;
+                6.* | [7-9].* | [1-9][0-9].*) min_driver=550 ;;
+                *) say "warning: GPU compute capability $cap is older than Pascal (6.0); Bucle does not support it" ;;
+            esac
+        done
+    else
+        min_driver=550
+        say "warning: could not read the GPU compute capability; Bucle needs 525 or newer on Pascal and 550 or newer on newer cards"
+    fi
+    if [ -n "$driver" ] && [ "${driver%%.*}" -lt "$min_driver" ]; then
+        say "warning: NVIDIA driver $driver found; Bucle needs $min_driver or newer for these GPUs"
     fi
 else
-    say "warning: nvidia-smi not found; Bucle needs an NVIDIA GPU and driver 525 or newer"
+    say "warning: nvidia-smi not found; Bucle needs an NVIDIA GPU (Pascal or newer) and its driver (525 or newer on Pascal, 550 or newer on newer cards); AMD GPUs are not supported"
 fi
 
 [ -n "$version" ] || version=$(latest_version)
