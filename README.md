@@ -64,7 +64,7 @@ an issue.
 Top-1 is how often the file picks the same next token as Q8_0. Mean KL is how far its predictions
 drift from Q8_0; lower is better. Both are measured on prose, code and agent text.
 
-Given a repo, `serve` picks the file that fits your GPUs and RAM. `bucle plan REPO` shows which one.
+Given a repo, `serve` picks the file that fits your GPUs and RAM. `bucle plan` shows which one.
 
 ## Commands
 
@@ -72,7 +72,7 @@ Given a repo, `serve` picks the file that fits your GPUs and RAM. `bucle plan RE
 |---|---|
 | `bucle serve MODEL` | OpenAI and Anthropic chat API |
 | `bucle doctor MODEL` | lists GPUs and the memory plan, checks every GPU against the CPU |
-| `bucle plan REPO` | picks the GGUF that fits your GPUs and RAM |
+| `bucle plan [REPO]` | picks the GGUF that fits your GPUs and RAM |
 | `bucle pull MODEL` | downloads a GGUF to the Hugging Face cache |
 | `bucle bench MODEL --tokens-file FILE` | prefill and decode speed on a prompt |
 
