@@ -16,11 +16,15 @@ use crate::{
 const GIB: f64 = (1u64 << 30) as f64;
 const SPEED_MARGIN: f64 = 0.8;
 
+pub const DEFAULT_SOURCES: [&str; 2] = [
+    "unsloth/Inkling-2-Mini-GGUF",
+    "ggml-org/Inkling-2-Mini-GGUF",
+];
+
 #[derive(Args)]
 pub struct PlanArgs {
     #[arg(
-        required = true,
-        help = "owner/repo, or local GGUF files and directories holding them"
+        help = "owner/repo, or local GGUF files and directories holding them. Defaults to the Inkling 2 Mini repositories (unsloth/Inkling-2-Mini-GGUF and ggml-org/Inkling-2-Mini-GGUF)"
     )]
     sources: Vec<String>,
     #[arg(
@@ -295,21 +299,26 @@ struct Row {
 
 fn rows(sources: &[String]) -> Result<Vec<Row>> {
     let parse = |bytes: &[u8], size: u64| ExpertLayout::read(bytes, size);
-    if let [source] = sources
-        && !Path::new(source).exists()
-    {
-        return Ok(hub::read_repo_headers(source, parse)?
-            .into_iter()
-            .map(|file| Row {
-                name: file.name,
-                size: file.size,
-                layout: file.parsed,
-            })
-            .collect());
-    }
-    let mut paths = Vec::new();
+    let mut rows = Vec::new();
     for source in sources {
         let path = Path::new(source);
+        if !path.exists() {
+            rows.extend(
+                hub::read_repo_headers(source, parse)?
+                    .into_iter()
+                    .map(|file| Row {
+                        name: if sources.len() > 1 {
+                            format!("{source}/{}", file.name)
+                        } else {
+                            file.name
+                        },
+                        size: file.size,
+                        layout: file.parsed,
+                    }),
+            );
+            continue;
+        }
+        let mut paths = Vec::new();
         if path.is_dir() {
             let mut found: Vec<_> = std::fs::read_dir(path)?
                 .filter_map(|entry| entry.ok().map(|entry| entry.path()))
@@ -320,20 +329,18 @@ fn rows(sources: &[String]) -> Result<Vec<Row>> {
         } else {
             paths.push(path.to_path_buf());
         }
-    }
-    paths
-        .into_iter()
-        .map(|path| {
-            Ok(Row {
+        for path in paths {
+            rows.push(Row {
                 name: path
                     .file_name()
                     .map(|name| name.to_string_lossy().into_owned())
                     .unwrap_or_default(),
                 size: std::fs::metadata(&path)?.len(),
                 layout: hub::read_file_header(&path, parse),
-            })
-        })
-        .collect()
+            });
+        }
+    }
+    Ok(rows)
 }
 
 pub struct Usable {
@@ -460,8 +467,20 @@ pub fn choose(sources: &[String]) -> Result<String> {
         .clone())
 }
 
+fn plan_sources(sources: &[String]) -> Vec<String> {
+    if sources.is_empty() {
+        DEFAULT_SOURCES
+            .iter()
+            .map(|source| (*source).to_owned())
+            .collect()
+    } else {
+        sources.to_vec()
+    }
+}
+
 pub fn plan(args: &PlanArgs) -> Result<()> {
-    let (pool, candidates, estimates) = candidates(&args.sources, args.ram_gib, &args.gpu_mib)?;
+    let sources = plan_sources(&args.sources);
+    let (pool, candidates, estimates) = candidates(&sources, args.ram_gib, &args.gpu_mib)?;
     let gpus: Vec<String> = pool
         .gpu_bytes
         .iter()
@@ -516,6 +535,19 @@ pub fn plan(args: &PlanArgs) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn plan_without_sources_uses_the_inkling_repositories() {
+        assert_eq!(
+            super::plan_sources(&[]),
+            [
+                "unsloth/Inkling-2-Mini-GGUF",
+                "ggml-org/Inkling-2-Mini-GGUF"
+            ]
+        );
+        let given = vec!["owner/repo".to_owned()];
+        assert_eq!(super::plan_sources(&given), given);
+    }
+
     use bucle_engine::layout::LayerExperts;
 
     use super::*;
