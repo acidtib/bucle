@@ -1,7 +1,7 @@
 use std::{
-    io::{BufRead, BufReader, Read, Write},
+    io::{self, BufRead, BufReader, Read, Write},
     net::{TcpListener, TcpStream},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result, bail, ensure};
@@ -11,6 +11,8 @@ use tiny_http::{HTTPVersion, Method, StatusCode};
 
 const MAX_LINE: usize = 8 * 1024;
 const MAX_HEADERS: usize = 64 * 1024;
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 
 use crate::session::{Channel, Completion, GenerationEvent, Options, Prepared, Session, ToolCall};
 
@@ -164,6 +166,12 @@ impl ChatRequest {
     }
 }
 
+fn parse_request(api: Api, body: &[u8]) -> Result<ChatRequest> {
+    serde_json::from_slice(body)
+        .context("invalid request JSON")
+        .and_then(|body| ChatRequest::parse(body, api))
+}
+
 /// Rewrites Anthropic content blocks into the OpenAI-style messages the template reads:
 /// `tool_use` blocks become `tool_calls`, `tool_result` blocks become `tool` messages and
 /// `thinking` blocks become `reasoning_content`.
@@ -273,6 +281,10 @@ impl Head {
     fn content_length(&self) -> Result<Option<u64>> {
         let mut length = None;
         for value in self.header_values("content-length") {
+            ensure!(
+                !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()),
+                "Content-Length is not a nonnegative integer"
+            );
             let parsed = value
                 .parse()
                 .context("Content-Length is not a nonnegative integer")?;
@@ -283,6 +295,12 @@ impl Head {
             length = Some(parsed);
         }
         Ok(length)
+    }
+
+    fn validate(&self) -> Result<()> {
+        self.chunked()?;
+        self.expects_continue()?;
+        Ok(())
     }
 
     fn chunked(&self) -> Result<bool> {
@@ -352,11 +370,7 @@ fn is_header_value(byte: u8) -> bool {
     byte == b'\t' || (0x20..=0x7e).contains(&byte)
 }
 
-fn read_limited_line(
-    reader: &mut BufReader<TcpStream>,
-    limit: usize,
-    line: &mut String,
-) -> Result<usize> {
+fn read_limited_line<R: BufRead>(reader: &mut R, limit: usize, line: &mut String) -> Result<usize> {
     line.clear();
     let read = reader.by_ref().take(limit as u64).read_line(line)?;
     ensure!(
@@ -366,7 +380,7 @@ fn read_limited_line(
     Ok(read)
 }
 
-fn read_head(reader: &mut BufReader<TcpStream>) -> Result<Option<Head>> {
+fn read_head<R: BufRead>(reader: &mut R) -> Result<Option<Head>> {
     let mut line = String::new();
     let read = read_limited_line(reader, MAX_LINE, &mut line)?;
     if read == 0 {
@@ -432,7 +446,7 @@ fn too_large(max_body: u64) -> String {
     )
 }
 
-fn read_chunked(reader: &mut BufReader<TcpStream>, max_body: u64) -> Result<Option<Vec<u8>>> {
+fn read_chunked<R: BufRead>(reader: &mut R, max_body: u64) -> Result<Option<Vec<u8>>> {
     let mut body = Vec::new();
     let mut line = String::new();
     loop {
@@ -442,6 +456,10 @@ fn read_chunked(reader: &mut BufReader<TcpStream>, max_body: u64) -> Result<Opti
             .or_else(|| line.strip_suffix('\n'))
             .context("chunk size line is not terminated")?;
         let size = line.split(';').next().context("missing chunk size")?.trim();
+        ensure!(
+            !size.is_empty() && size.bytes().all(|byte| byte.is_ascii_hexdigit()),
+            "invalid chunk size"
+        );
         let size = u64::from_str_radix(size, 16).context("invalid chunk size")?;
         if size == 0 {
             let mut trailer_bytes = 0usize;
@@ -483,9 +501,9 @@ fn read_chunked(reader: &mut BufReader<TcpStream>, max_body: u64) -> Result<Opti
     }
 }
 
-fn read_body(
-    reader: &mut BufReader<TcpStream>,
-    writer: &mut TcpStream,
+fn read_body<R: BufRead, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
     head: &Head,
     max_body: u64,
 ) -> Result<Option<Vec<u8>>> {
@@ -517,43 +535,85 @@ fn read_body(
     Ok(Some(body))
 }
 
+struct DeadlineStream {
+    stream: TcpStream,
+    deadline: Instant,
+}
+
+impl Read for DeadlineStream {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let remaining = self.deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "request timed out"));
+        }
+        self.stream.set_read_timeout(Some(remaining))?;
+        match self.stream.read(buffer) {
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                Err(io::Error::new(io::ErrorKind::TimedOut, "request timed out"))
+            }
+            result => result,
+        }
+    }
+}
+
+fn open_request(
+    stream: TcpStream,
+    request_timeout: Duration,
+    write_timeout: Duration,
+) -> Result<(BufReader<DeadlineStream>, TcpStream)> {
+    let writer = stream
+        .try_clone()
+        .context("could not clone the connection")?;
+    writer
+        .set_write_timeout(Some(write_timeout))
+        .context("could not set the response write timeout")?;
+    let deadline = Instant::now()
+        .checked_add(request_timeout)
+        .context("request timeout is too large")?;
+    let reader = BufReader::new(DeadlineStream { stream, deadline });
+    Ok((reader, writer))
+}
+
+fn timed_out(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<io::Error>()
+            .is_some_and(|error| error.kind() == io::ErrorKind::TimedOut)
+    })
+}
+
 fn serve_connection(
     session: &mut Session<'_>,
     stream: TcpStream,
     index: &mut usize,
     max_body: u64,
 ) -> Result<()> {
-    let mut writer = stream
-        .try_clone()
-        .context("could not clone the connection")?;
-    stream
-        .set_read_timeout(Some(Duration::from_secs(30)))
-        .context("could not set the request read timeout")?;
-    let mut reader = BufReader::new(stream);
+    let (mut reader, mut writer) = open_request(stream, REQUEST_TIMEOUT, WRITE_TIMEOUT)?;
     let head = match read_head(&mut reader) {
         Ok(Some(head)) => head,
         Ok(None) => return Ok(()),
         Err(error) => {
-            return failure(&mut writer, Api::OpenAi, 400, &format!("{error:#}"));
+            let code = if timed_out(&error) { 408 } else { 400 };
+            return failure(&mut writer, Api::OpenAi, code, &format!("{error:#}"));
         }
     };
+    if let Err(error) = head.validate() {
+        return failure(&mut writer, head.api(), 400, &format!("{error:#}"));
+    }
     let body = if reads_body(&head) {
-        match head.content_length() {
-            Ok(Some(length)) if length > max_body => {
-                return failure(&mut writer, head.api(), 413, &too_large(max_body));
-            }
-            Ok(_) => {}
-            Err(error) => {
-                return failure(&mut writer, head.api(), 400, &format!("{error:#}"));
-            }
-        }
         match read_body(&mut reader, &mut writer, &head, max_body) {
             Ok(Some(body)) => body,
             Ok(None) => {
                 return failure(&mut writer, head.api(), 413, &too_large(max_body));
             }
             Err(error) => {
-                return failure(&mut writer, head.api(), 400, &format!("{error:#}"));
+                let code = if timed_out(&error) { 408 } else { 400 };
+                return failure(&mut writer, head.api(), code, &format!("{error:#}"));
             }
         }
     } else {
@@ -594,9 +654,7 @@ fn handle(
             return Ok(());
         }
     };
-    let parsed = serde_json::from_slice(body)
-        .context("invalid request JSON")
-        .and_then(|body| ChatRequest::parse(body, api));
+    let parsed = parse_request(api, body);
     let parsed = match parsed {
         Ok(parsed) => parsed,
         Err(error) => {
@@ -1057,6 +1115,8 @@ impl Events {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Cursor;
+
     use super::*;
 
     fn request(api: Api, fields: Value) -> Result<ChatRequest> {
@@ -1249,7 +1309,6 @@ mod tests {
         client.write_all(
             b"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1099511627776\r\n\r\n",
         )?;
-        client.write_all(&[0u8; 4096])?;
         client.flush()?;
         let mut response = String::new();
         client.read_to_string(&mut response)?;
@@ -1258,6 +1317,250 @@ mod tests {
         server
             .join()
             .map_err(|_| anyhow::anyhow!("server thread panicked"))??;
+        Ok(())
+    }
+
+    fn read_test_head(request: &str) -> Result<Option<Head>> {
+        let mut reader = BufReader::new(Cursor::new(request.as_bytes().to_vec()));
+        read_head(&mut reader)
+    }
+
+    fn head_with_headers(method: Method, url: &str, headers: &[(&str, &str)]) -> Head {
+        Head {
+            method,
+            url: url.to_owned(),
+            version: HTTPVersion(1, 1),
+            headers: headers
+                .iter()
+                .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn content_length_headers_are_strict() -> Result<()> {
+        let length = |headers: &str| -> Result<Option<u64>> {
+            read_test_head(&format!(
+                "POST /v1/chat/completions HTTP/1.1\r\n{headers}\r\n"
+            ))?
+            .context("request head")?
+            .content_length()
+        };
+        assert_eq!(length("Content-Length: 3\r\n")?, Some(3));
+        assert_eq!(
+            length("Content-Length: 3\r\nContent-Length: 3\r\n")?,
+            Some(3)
+        );
+        assert!(length("Content-Length: 3\r\nContent-Length: 4\r\n").is_err());
+        for value in ["+3", "-1", "3x", ""] {
+            assert!(
+                length(&format!("Content-Length: {value}\r\n")).is_err(),
+                "{value}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn chunked_bodies_are_read_capped_and_validated() -> Result<()> {
+        let read = |body: &[u8], max: u64| -> Result<Option<Vec<u8>>> {
+            let head = head_with_headers(
+                Method::Post,
+                "/v1/chat/completions",
+                &[("transfer-encoding", "chunked")],
+            );
+            let mut reader = BufReader::new(Cursor::new(body.to_vec()));
+            let mut writer = Vec::new();
+            read_body(&mut reader, &mut writer, &head, max)
+        };
+        assert_eq!(read(b"3\r\nabc\r\n0\r\n\r\n", 3)?, Some(b"abc".to_vec()));
+        assert_eq!(
+            read(b"3\r\nabc\r\n0\r\nX: y\r\n\r\n", 3)?,
+            Some(b"abc".to_vec())
+        );
+        assert_eq!(read(b"6\r\nabcdef\r\n0\r\n\r\n", 5)?, None);
+        for body in [
+            b"z\r\n".as_slice(),
+            b"+3\r\nabc\r\n0\r\n\r\n".as_slice(),
+            b"5x\r\n".as_slice(),
+            b"FFFFFFFFFFFFFFFFF\r\n".as_slice(),
+            b"1\r\na\r\nFFFFFFFFFFFFFFFF\r\n".as_slice(),
+        ] {
+            assert!(
+                read(body, 1024).is_err(),
+                "{:?}",
+                String::from_utf8_lossy(body)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn declared_bodies_are_capped_and_must_arrive_whole() -> Result<()> {
+        let read = |length: &str, body: &[u8], max: u64| -> Result<Option<Vec<u8>>> {
+            let head = head_with_headers(
+                Method::Post,
+                "/v1/chat/completions",
+                &[("content-length", length)],
+            );
+            let mut reader = BufReader::new(Cursor::new(body.to_vec()));
+            let mut writer = Vec::new();
+            read_body(&mut reader, &mut writer, &head, max)
+        };
+        assert_eq!(read("3", b"abc", 3)?, Some(b"abc".to_vec()));
+        assert_eq!(read("1024", b"", 16)?, None);
+        assert!(read("4", b"abc", 16).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn header_limits_are_enforced() {
+        let long_line = format!("GET / HTTP/1.1\r\nX: {}\r\n\r\n", "a".repeat(MAX_LINE));
+        assert!(read_test_head(&long_line).is_err());
+
+        let mut many_headers = String::from("GET / HTTP/1.1\r\n");
+        for _ in 0..=MAX_HEADERS / 6 {
+            many_headers.push_str("X: a\r\n");
+        }
+        many_headers.push_str("\r\n");
+        assert!(read_test_head(&many_headers).is_err());
+    }
+
+    #[test]
+    fn deeply_nested_json_is_rejected() {
+        let depth = 512;
+        let body = format!(
+            "{{\"messages\":{}{}}}",
+            "[".repeat(depth),
+            "]".repeat(depth)
+        );
+        let error = parse_request(Api::OpenAi, body.as_bytes())
+            .err()
+            .map(|error| format!("{error:#}"));
+        assert!(
+            error
+                .as_deref()
+                .is_some_and(|error| error.contains("recursion limit")),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn malformed_bodies_and_wrong_types_are_rejected() {
+        for body in [
+            r#"{"messages": "hi"}"#,
+            r#"{"messages": [{"role": 7, "content": "hi"}]}"#,
+            r#"{"messages": [{"role": "user", "content": [{"type": "image"}]}]}"#,
+            r#"{"messages": [{"role": "user", "content": "hi"}], "max_tokens": "10"}"#,
+            r#"{"messages": [{"role": "user", "content": "hi"}], "temperature": "hot"}"#,
+            r#"{"messages": [{"role": "user", "content": "hi"}], "stream": 1}"#,
+            r#"{"messages": [{"role": "user", "content": "hi"}], "top_k": -1}"#,
+            r#"{"messages": [{"role": "user", "content": "hi"}], "stop": [1]}"#,
+            r#"{"messages": []}"#,
+        ] {
+            assert!(
+                parse_request(Api::OpenAi, body.as_bytes()).is_err(),
+                "{body}"
+            );
+        }
+        assert!(parse_request(Api::Anthropic, br#"{"messages": []}"#).is_err());
+    }
+
+    #[test]
+    fn token_limit_may_exceed_the_context_and_is_capped_later() -> Result<()> {
+        let parsed = request(Api::OpenAi, json!({"max_tokens": usize::MAX as u64}))?;
+        assert_eq!(parsed.options.max_tokens, usize::MAX);
+        Ok(())
+    }
+
+    #[test]
+    fn idle_connection_times_out() -> Result<()> {
+        let listener = TcpListener::bind(("127.0.0.1", 0))?;
+        let address = listener.local_addr()?;
+        let server = std::thread::spawn(move || -> Result<(Duration, bool)> {
+            let (stream, _) = listener.accept()?;
+            let (mut reader, _) =
+                open_request(stream, Duration::from_millis(150), Duration::from_secs(1))?;
+            let started = Instant::now();
+            let error = read_head(&mut reader)
+                .err()
+                .context("request head should time out")?;
+            Ok((started.elapsed(), timed_out(&error)))
+        });
+        let client = std::thread::spawn(move || -> Result<()> {
+            let stream = TcpStream::connect(address)?;
+            std::thread::sleep(Duration::from_secs(2));
+            drop(stream);
+            Ok(())
+        });
+        let (elapsed, is_timeout) = server
+            .join()
+            .map_err(|_| anyhow::anyhow!("server thread panicked"))??;
+        client
+            .join()
+            .map_err(|_| anyhow::anyhow!("client thread panicked"))??;
+        assert!(is_timeout, "idle read did not report a timeout");
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "idle read took {elapsed:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn trickled_header_times_out() -> Result<()> {
+        let listener = TcpListener::bind(("127.0.0.1", 0))?;
+        let address = listener.local_addr()?;
+        let server = std::thread::spawn(move || -> Result<(Duration, bool)> {
+            let (stream, _) = listener.accept()?;
+            let (mut reader, _) =
+                open_request(stream, Duration::from_millis(200), Duration::from_secs(1))?;
+            let started = Instant::now();
+            let error = read_head(&mut reader)
+                .err()
+                .context("trickled request head should time out")?;
+            Ok((started.elapsed(), timed_out(&error)))
+        });
+        let client = std::thread::spawn(move || -> Result<()> {
+            let mut stream = TcpStream::connect(address)?;
+            stream.write_all(b"GET / HTTP/1.1\r\nX: ")?;
+            for _ in 0..40 {
+                std::thread::sleep(Duration::from_millis(50));
+                if stream.write_all(b"a").is_err() {
+                    break;
+                }
+            }
+            Ok(())
+        });
+        let (elapsed, is_timeout) = server
+            .join()
+            .map_err(|_| anyhow::anyhow!("server thread panicked"))??;
+        client
+            .join()
+            .map_err(|_| anyhow::anyhow!("client thread panicked"))??;
+        assert!(is_timeout, "trickled read did not report a timeout");
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "trickled read took {elapsed:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn accepted_connection_gets_a_write_timeout() -> Result<()> {
+        let listener = TcpListener::bind(("127.0.0.1", 0))?;
+        let address = listener.local_addr()?;
+        let server = std::thread::spawn(move || -> Result<Option<Duration>> {
+            let (stream, _) = listener.accept()?;
+            let (_, writer) =
+                open_request(stream, Duration::from_secs(1), Duration::from_millis(250))?;
+            Ok(writer.write_timeout()?)
+        });
+        let _client = TcpStream::connect(address)?;
+        let timeout = server
+            .join()
+            .map_err(|_| anyhow::anyhow!("server thread panicked"))??;
+        assert_eq!(timeout, Some(Duration::from_millis(250)));
         Ok(())
     }
 }
