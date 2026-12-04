@@ -181,6 +181,71 @@ fn token_validation_rejects_ids_outside_unpadded_vocabulary() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn failed_forward_poisons_sequence_until_recovery() -> Result<()> {
+    let mut sequence = SequenceHealth::default();
+    sequence.ensure_usable()?;
+    assert_eq!(sequence.finish(Ok(2))?, 2);
+    sequence.ensure_usable()?;
+
+    let error = sequence
+        .finish::<()>(Err(anyhow::anyhow!("visit failed")))
+        .unwrap_err();
+    assert_eq!(error.to_string(), "visit failed");
+    assert!(sequence.ensure_usable().is_err());
+    sequence.finish(Ok(()))?;
+    assert!(sequence.ensure_usable().is_err());
+
+    sequence = SequenceHealth::default();
+    sequence.ensure_usable()
+}
+
+#[test]
+#[ignore = "requires BUCLE_TEST_MODEL and a CUDA device"]
+fn failed_prefill_blocks_forward_until_reset_or_rewind() -> Result<()> {
+    let path = std::env::var_os("BUCLE_TEST_MODEL").context("set BUCLE_TEST_MODEL to the GGUF")?;
+    let model = Model::load(path)?;
+    let mut state = CudaState::new(&model, 16, false)?;
+    let prefix = [13225, 11];
+    let suffix = [2375, 198];
+    let fail_slot = model.schedule.visits()[1].slot;
+    let poison_error = "CUDA sequence unusable after a forward error; reset or rewind it";
+    let bits = |row: Vec<f32>| row.into_iter().map(f32::to_bits).collect::<Vec<_>>();
+
+    assert!(state.prefill_last(&[model.config.vocab]).is_err());
+    state.prefill_last(&prefix)?;
+    state.checkpoint()?;
+    let expected = bits(state.prefill_last(&suffix)?);
+
+    for rewind in [true, false] {
+        state.rewind()?;
+        let slots = state.stage.slots.split_off(fail_slot);
+        let error = state.prefill_last(&suffix).unwrap_err();
+        state.stage.slots.extend(slots);
+        assert_eq!(error.to_string(), "invalid cache slot");
+        assert_eq!(state.position, prefix.len());
+        assert_eq!(
+            state.prefill_last(&suffix).unwrap_err().to_string(),
+            poison_error
+        );
+        assert_eq!(
+            state.decode(suffix[0]).unwrap_err().to_string(),
+            poison_error
+        );
+        assert_eq!(state.verify(&suffix).unwrap_err().to_string(), poison_error);
+        assert_eq!(state.checkpoint().unwrap_err().to_string(), poison_error);
+
+        if rewind {
+            state.rewind()?;
+        } else {
+            state.reset()?;
+            state.prefill_last(&prefix)?;
+        }
+        assert_eq!(bits(state.prefill_last(&suffix)?), expected);
+    }
+    Ok(())
+}
+
 fn drafter_test_models() -> Result<(Model, std::path::PathBuf)> {
     let target =
         std::env::var_os("BUCLE_TEST_MODEL").context("set BUCLE_TEST_MODEL to the GGUF")?;

@@ -1142,6 +1142,7 @@ pub struct CudaState<'a> {
     output_norm: Vector,
     output_query: Vector,
     position: usize,
+    sequence_health: SequenceHealth,
     context: ContextCapacity<'static>,
     kv_plan: KvPlan,
     placement: Placement,
@@ -1162,6 +1163,28 @@ pub struct CudaState<'a> {
     /// The last chunk's drafter taps (tap-major) and its row count.
     features: Option<(Vector, usize)>,
     checkpoint: Option<Checkpoint>,
+}
+
+#[derive(Default)]
+struct SequenceHealth {
+    poisoned: bool,
+}
+
+impl SequenceHealth {
+    fn ensure_usable(&self) -> Result<()> {
+        ensure!(
+            !self.poisoned,
+            "CUDA sequence unusable after a forward error; reset or rewind it"
+        );
+        Ok(())
+    }
+
+    fn finish<T>(&mut self, result: Result<T>) -> Result<T> {
+        if result.is_err() {
+            self.poisoned = true;
+        }
+        result
+    }
 }
 
 struct Checkpoint {
@@ -1603,6 +1626,7 @@ impl<'a> CudaState<'a> {
             output_norm,
             output_query,
             position: 0,
+            sequence_health: SequenceHealth::default(),
             context,
             kv_plan: plan,
             placement,
@@ -1709,10 +1733,12 @@ impl<'a> CudaState<'a> {
         if let Some(checkpoint) = &mut self.checkpoint {
             checkpoint.position = None;
         }
+        self.sequence_health = SequenceHealth::default();
         Ok(())
     }
 
     pub fn checkpoint(&mut self) -> Result<()> {
+        self.sequence_health.ensure_usable()?;
         ensure!(self.pending.is_none(), "checkpoint while verifying");
         if self.checkpoint.is_none() {
             let stage = &self.stage;
@@ -1870,6 +1896,7 @@ impl<'a> CudaState<'a> {
         self.position = position;
         self.pending = None;
         self.features = None;
+        self.sequence_health = SequenceHealth::default();
         Ok(())
     }
 
@@ -1941,6 +1968,7 @@ impl<'a> CudaState<'a> {
 
     /// Up to `count` DSpark drafts after `anchor`, the next token to verify.
     pub fn draft(&mut self, anchor: usize, count: usize) -> Result<Vec<usize>> {
+        self.sequence_health.ensure_usable()?;
         let Some(drafter) = &self.drafter else {
             bail!("no DSpark drafter attached");
         };
@@ -2154,6 +2182,7 @@ impl<'a> CudaState<'a> {
             !self.stage.peer_attention.failed,
             "distributed K/V attention is unusable after an enqueue failure"
         );
+        self.sequence_health.ensure_usable()?;
         let pages = self.context.for_call(self.position, ids.len())?;
         validate_token_ids(ids, self.model.config.vocab)?;
         check_route_coverage(self.forced_routes.as_ref(), self.position + ids.len())?;
@@ -2176,9 +2205,8 @@ impl<'a> CudaState<'a> {
             Some((lease, _)) => self.return_prefill(lease),
             None => Ok(()),
         };
-        let output = output?;
-        returned?;
-        Ok(output)
+        self.sequence_health
+            .finish(output.and_then(|output| returned.map(|()| output)))
     }
 
     /// For a prefill call longer than one 256-token chunk with the expert cache on:
