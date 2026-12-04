@@ -48,6 +48,12 @@ bucle serve unsloth/Inkling-2-Mini-GGUF
 The first run picks a GGUF that fits your GPUs and RAM and downloads it to the Hugging Face cache.
 The server listens on `127.0.0.1:8080` (`--port` to change it) with OpenAI and Anthropic APIs.
 
+```sh
+curl http://127.0.0.1:8080/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"inkling-2-mini","messages":[{"role":"user","content":"Hello"}]}'
+```
+
 If something is wrong, run `bucle doctor unsloth/Inkling-2-Mini-GGUF` and paste the output into
 an issue.
 
