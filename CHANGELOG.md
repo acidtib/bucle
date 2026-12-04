@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.1.7](https://github.com/acidtib/bucle/compare/v0.1.6...v0.1.7) (2026-12-04)
+
+
+### Performance
+
+* download GGUFs over several connections at once ([#237](https://github.com/acidtib/bucle/issues/237)) ([b323494](https://github.com/acidtib/bucle/commit/b323494c2108819ee4feb629e1f3b72404640740))
+
+
+### Bug Fixes
+
+* bucle plan shows progress and prints a terminal table ([#238](https://github.com/acidtib/bucle/issues/238)) ([1347e2f](https://github.com/acidtib/bucle/commit/1347e2feb3e8531e2fdcc05c6c253c32b91b96b1))
+* bucle serve holds up against slow and malformed requests ([#239](https://github.com/acidtib/bucle/issues/239)) ([c1c067e](https://github.com/acidtib/bucle/commit/c1c067e7a2ca8d13068636269fb0b4ce447893f2))
+* first run on cards newer than Pascal and without NVIDIA ([#247](https://github.com/acidtib/bucle/issues/247)) ([8bbf68a](https://github.com/acidtib/bucle/commit/8bbf68a2806bfdaefd5891a1e547477c4f48c2b7))
+* malformed GGUF headers fail with an error, never a panic ([#240](https://github.com/acidtib/bucle/issues/240)) ([1ac50f4](https://github.com/acidtib/bucle/commit/1ac50f4f51434ff7dbabebddfecfc97e3650b2bc))
+
 ## [0.1.6](https://github.com/acidtib/bucle/compare/v0.1.5...v0.1.6) (2026-12-04)
 
 
