@@ -5,7 +5,7 @@ use bucle_engine::{
     Model,
     cuda::{
         AttentionFormat, CudaState, DRAFTER_VRAM_MIB, INITIAL_KV_TOKENS, KvDevice, KvFormat,
-        KvLocation, KvPlan, PrefillActivations, plan_kv,
+        KvLocation, KvPlan, PrefillActivations, is_driver_too_old, plan_kv,
     },
     layout::ExpertLayout,
 };
@@ -392,6 +392,7 @@ pub(crate) fn memory_bandwidth(device: &CudaContext) -> Option<u64> {
 }
 
 fn kv_devices(
+    probes: &[crate::gpus::GpuProbe],
     model: &Model,
     dense_bytes: u64,
     draft: bool,
@@ -399,13 +400,6 @@ fn kv_devices(
     format: KvFormat,
     context: Option<usize>,
 ) -> Result<Vec<KvDevice>> {
-    // SAFETY: This only probes for a loadable CUDA driver.
-    ensure!(
-        unsafe { cudarc::driver::sys::is_culib_present() },
-        "could not find the CUDA driver library"
-    );
-    let probes = crate::gpus::probe_all()?;
-    ensure!(!probes.is_empty(), "no CUDA devices available");
     let fixed = fixed_bytes(
         dense_bytes,
         draft,
@@ -465,13 +459,18 @@ impl MemoryPlan {
             format,
             (attention, prefill_activations),
         )
-        .with_context(|| {
-            format!(
-                "allocate CUDA state for {context} tokens; reduce the requested context or \
-                 --expert-cache-mib if VRAM is low"
-            )
-        })
+        .map_err(|error| allocate_context(error, context))
     }
+}
+
+fn allocate_context(error: anyhow::Error, context: usize) -> anyhow::Error {
+    if is_driver_too_old(&error) {
+        return error;
+    }
+    error.context(format!(
+        "allocate CUDA state for {context} tokens; reduce the requested context or \
+         --expert-cache-mib if VRAM is low"
+    ))
 }
 
 fn plan_pool_memory(
@@ -555,7 +554,18 @@ pub fn plan_memory(
 ) -> Result<MemoryPlan> {
     CudaState::check_expert_formats(model)?;
     let bytes_per_token = CudaState::context_bytes_per_token(model, format)?;
-    let devices = kv_devices(model, dense_bytes, draft, attention, format, context)?;
+    let probes = crate::gpus::probe_all()?;
+    crate::gpus::ensure_devices(probes.len())?;
+    crate::gpus::announce_kernels(probes);
+    let devices = kv_devices(
+        probes,
+        model,
+        dense_bytes,
+        draft,
+        attention,
+        format,
+        context,
+    )?;
     let plan = plan_pool_memory(
         &devices,
         Some(CudaState::host_kv_device(model)?),
@@ -635,6 +645,23 @@ mod tests {
             available_bytes,
             bandwidth: 1,
         })
+    }
+
+    #[test]
+    fn driver_errors_do_not_get_the_vram_allocation_hint() {
+        let error = anyhow::Error::new(bucle_engine::cuda::DriverTooOld);
+        let message = format!("{:#}", allocate_context(error, 4096));
+        assert!(message.contains("driver is too old for this GPU"));
+        assert!(message.contains(" or newer"));
+        assert!(!message.contains("reduce the requested context"));
+    }
+
+    #[test]
+    fn other_allocation_errors_keep_the_vram_hint() {
+        let error = anyhow::anyhow!("allocation failed");
+        let message = format!("{:#}", allocate_context(error, 4096));
+        assert!(message.contains("allocate CUDA state for 4096 tokens"));
+        assert!(message.contains("reduce the requested context or --expert-cache-mib"));
     }
 
     #[test]

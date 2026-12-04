@@ -4,8 +4,34 @@ use super::weights::{
 use super::*;
 use crate::prefill_reference::{E2M1_INT8, quantize_block};
 use crate::tensor::{Kind, Tensor};
-use cudarc::driver::CudaContext;
+use cudarc::driver::{CudaContext, DriverError, sys::CUresult};
 use half::{bf16, f16};
+
+#[test]
+fn unsupported_ptx_and_missing_binary_errors_name_the_minimum_driver() {
+    for code in [
+        CUresult::CUDA_ERROR_UNSUPPORTED_PTX_VERSION,
+        CUresult::CUDA_ERROR_NO_BINARY_FOR_GPU,
+    ] {
+        let error = kernel_load_error(DriverError(code))
+            .context("could not load the CUDA kernels for this GPU");
+        assert!(is_driver_too_old(&error));
+        let message = format!("{error:#}");
+        assert!(message.contains("driver is too old for this GPU"));
+        assert!(message.contains(MIN_DRIVER));
+        assert!(message.contains(" or newer"));
+    }
+}
+
+#[test]
+fn other_kernel_load_errors_are_not_driver_errors() {
+    let error = kernel_load_error(DriverError(CUresult::CUDA_ERROR_INVALID_VALUE))
+        .context("could not load the CUDA kernels for this GPU");
+    assert!(!is_driver_too_old(&error));
+    let message = format!("{error:#}");
+    assert!(!message.contains("driver is too old for this GPU"));
+    assert!(!message.contains(MIN_DRIVER));
+}
 
 #[test]
 fn prefill_loan_chunk_matches_the_measured_cache_table() {
