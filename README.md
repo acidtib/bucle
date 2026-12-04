@@ -30,19 +30,25 @@ and tools); decode generates 128 tokens after it.
 
 ## Quick start
 
-Linux, glibc 2.31 or newer, NVIDIA driver 525 or newer. Download a build from
-[releases](https://github.com/acidtib/bucle/releases):
+Linux, glibc 2.31 or newer, NVIDIA driver 525 or newer.
 
 ```sh
-tar xzf bucle-*-x86_64-linux.tar.gz
-cd bucle-*-x86_64-linux
-./bucle serve unsloth/Inkling-2-Mini-GGUF
+curl -LsSf https://raw.githubusercontent.com/acidtib/bucle/main/install.sh | sh
+```
+
+- Download a build from [releases](https://github.com/acidtib/bucle/releases)
+- [Build from source](#build)
+
+Once installed:
+
+```sh
+bucle serve unsloth/Inkling-2-Mini-GGUF
 ```
 
 The first run picks a GGUF that fits your GPUs and RAM and downloads it to the Hugging Face cache.
 The server listens on `127.0.0.1:8080` (`--port` to change it) with OpenAI and Anthropic APIs.
 
-If something is wrong, run `./bucle doctor unsloth/Inkling-2-Mini-GGUF` and paste the output into
+If something is wrong, run `bucle doctor unsloth/Inkling-2-Mini-GGUF` and paste the output into
 an issue.
 
 ## Models
