@@ -119,6 +119,7 @@ pub(super) struct VisitRing {
     cpu: usize,
     /// Word the GPU writes with the visit's sequence once its routes are on the host.
     signal: usize,
+    signal_complete: CudaEvent,
     peers: CudaSlice<u64>,
     routes_ready: Option<CudaEvent>,
     downloaded: Option<CudaEvent>,
@@ -184,6 +185,7 @@ impl VisitRing {
             top,
             cpu,
             signal: words - 1,
+            signal_complete: stream.context().new_event(None)?,
             peers: stream.clone_htod(&addresses)?,
             routes_ready: (host_peers < peers.len())
                 .then(|| stream.context().new_event(None))
@@ -202,11 +204,15 @@ impl VisitRing {
         self.at(1 + self.width.div_ceil(2))
     }
 
+    fn bell(&self) -> &AtomicU64 {
+        unsafe { AtomicU64::from_ptr(self.base.as_ptr()) }
+    }
+
     fn ring(&self, sequence: u64) {
         // SAFETY: Word zero is aligned, initialized, and shared with no other
         // CPU accesses except atomic operations on the bell. CUDA polls it
         // through an aligned volatile 64-bit load.
-        unsafe { AtomicU64::from_ptr(self.base.as_ptr()) }.store(sequence, Ordering::Release);
+        self.bell().fetch_max(sequence, Ordering::Release);
     }
 
     pub(super) fn download(
@@ -289,19 +295,35 @@ impl VisitRing {
         Ok(hits.device.stream.record_event(None)?)
     }
 
+    fn signal_word(&self) -> &AtomicU64 {
+        unsafe { AtomicU64::from_ptr(self.at(self.signal)) }
+    }
+
+    pub(super) fn check_signal(&self, sequence: u64) -> Result<()> {
+        let complete = self
+            .signal_complete
+            .try_is_complete()
+            .context("query CUDA decode signal")?;
+        ensure!(
+            !complete || self.signal_word().load(Ordering::Acquire) >= sequence,
+            "CUDA decode signal completed without publishing sequence {sequence}"
+        );
+        Ok(())
+    }
+
     fn serve(
         &self,
         sequence: u64,
         work: &mut ExpertWork,
         compute: impl FnOnce(&mut ExpertWork, &[f32]) -> Result<()>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         // Poll the GPU's signal word instead of an event: a driver call here can
         // queue behind a main-thread call that waits on a spinning merge, which
         // waits on this thread's doorbell (two-card decode deadlocked this way).
         // SAFETY: The word is aligned, initialized and only written by the GPU.
-        let signal = unsafe { AtomicU64::from_ptr(self.at(self.signal)) };
-        while signal.load(Ordering::Acquire) < sequence {
-            std::hint::spin_loop();
+        let signal = self.signal_word();
+        if !wait_for_signal(signal, self.bell(), sequence) {
+            return Ok(false);
         }
         // SAFETY: The event covers both writes. No thread or stream rewrites
         // these fields while the worker and peers read them.
@@ -316,8 +338,18 @@ impl VisitRing {
                 unsafe { std::slice::from_raw_parts_mut(self.at(self.cpu), self.top * self.width) };
             work.write_cpu_rows(self.width, rows)?;
         }
-        Ok(())
+        Ok(true)
     }
+}
+
+fn wait_for_signal(signal: &AtomicU64, bell: &AtomicU64, sequence: u64) -> bool {
+    while bell.load(Ordering::Acquire) != u64::MAX {
+        if signal.load(Ordering::Acquire) >= sequence {
+            return true;
+        }
+        std::hint::spin_loop();
+    }
+    false
 }
 
 unsafe fn copy_peer<T: DeviceRepr>(
@@ -395,9 +427,31 @@ pub(super) struct Ring {
     entries: Vec<VisitRing>,
 }
 
+pub(super) struct ReleaseOnError<'a>(Option<&'a Ring>);
+
+impl ReleaseOnError<'_> {
+    pub(super) fn disarm(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for ReleaseOnError<'_> {
+    fn drop(&mut self) {
+        if let Some(ring) = self.0 {
+            for entry in &ring.entries {
+                entry.ring(u64::MAX);
+            }
+        }
+    }
+}
+
 impl Ring {
     pub(super) fn visit(&self, index: usize) -> Result<&VisitRing> {
         self.entries.get(index).context("decode ring visit")
+    }
+
+    pub(super) fn release_on_error(&self) -> ReleaseOnError<'_> {
+        ReleaseOnError(Some(self))
     }
 
     pub(super) fn serve(
@@ -411,17 +465,7 @@ impl Ring {
     ) -> Result<()> {
         // On any error (including unwinding), release every possible spinner
         // before the main thread joins or drains the streams.
-        struct ReleaseOnError<'a>(Option<&'a Ring>);
-        impl Drop for ReleaseOnError<'_> {
-            fn drop(&mut self) {
-                if let Some(ring) = self.0 {
-                    for entry in &ring.entries {
-                        entry.ring(u64::MAX);
-                    }
-                }
-            }
-        }
-        let mut release = ReleaseOnError(Some(self));
+        let release = self.release_on_error();
         let mut admissions = Vec::new();
         let released = self.serve_visits(
             (&messages, &served),
@@ -431,16 +475,17 @@ impl Ring {
             (position, first),
             &mut admissions,
         );
-        let uploaded = match released {
-            Ok(released) => cache.upload_decode(model, &admissions, released),
-            Err(error) => {
-                cache.abandon_decode(&admissions);
-                Err(error)
+        match released {
+            Ok(Some(released)) => {
+                cache.upload_decode(model, &admissions, released)?;
+                release.disarm();
+                Ok(())
             }
-        };
-        uploaded?;
-        release.0 = None;
-        Ok(())
+            result => {
+                cache.abandon_decode(&admissions);
+                result.map(|_| ())
+            }
+        }
     }
 
     fn serve_visits(
@@ -451,7 +496,7 @@ impl Ring {
         (model, table): (&Model, &SlotTable),
         (position, first): (usize, u64),
         admissions: &mut Vec<Admission>,
-    ) -> Result<Vec<(usize, CudaEvent)>> {
+    ) -> Result<Option<Vec<(usize, CudaEvent)>>> {
         let mut reserved = cache.decode_reservations();
         for (index, visit) in model.schedule.visits().iter().enumerate() {
             let Message::Visit(sent) = messages.recv().context("decode visit channel")? else {
@@ -463,7 +508,7 @@ impl Ring {
                 .layers
                 .get(visit.layer)
                 .context("decode physical layer")?;
-            entry.serve(first + index as u64, work, |work, input| {
+            let ready = entry.serve(first + index as u64, work, |work, input| {
                 cache.plan_decode(
                     (visit.layer, position, entry.top),
                     work,
@@ -476,6 +521,9 @@ impl Ring {
                 }
                 Ok(())
             })?;
+            if !ready {
+                return Ok(None);
+            }
             entry.ring(first + index as u64);
             if served.send(index).is_err() {
                 break;
@@ -484,7 +532,7 @@ impl Ring {
         let Message::Upload(released) = messages.recv().context("decode upload channel")? else {
             anyhow::bail!("unexpected decode visit after last visit");
         };
-        Ok(released)
+        Ok(Some(released))
     }
 }
 
@@ -699,6 +747,7 @@ impl DecodeGpu {
             &signal,
             &sequence
         );
+        entry.signal_complete.record(&device.stream)?;
         self.primary
             .launch((input, chosen), (row.clone(), top), layer_shape, config)?;
         let device = &self.primary.device;
@@ -917,6 +966,30 @@ impl Drop for DecodeHits {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn visit_signal_wait_exits_on_abort_without_signal() {
+        let signal = AtomicU64::new(0);
+        let bell = AtomicU64::new(0);
+        std::thread::scope(|scope| {
+            let (started, ready) = std::sync::mpsc::channel();
+            let (send, received) = std::sync::mpsc::channel();
+            let (signal, bell) = (&signal, &bell);
+            let worker = scope.spawn(move || {
+                started.send(()).unwrap();
+                send.send(wait_for_signal(signal, bell, 1)).unwrap();
+            });
+            ready.recv().unwrap();
+            bell.store(u64::MAX, Ordering::Release);
+            let outcome = received.recv_timeout(std::time::Duration::from_secs(1));
+            if outcome.is_err() {
+                signal.store(1, Ordering::Release);
+            }
+            worker.join().unwrap();
+            assert!(!outcome.expect("visit wait did not exit after abort"));
+            assert_eq!(signal.load(Ordering::Acquire), 0);
+        });
+    }
 
     #[test]
     fn peer_rows_choose_pinned_block_or_device_address() {

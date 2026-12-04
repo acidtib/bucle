@@ -1,6 +1,9 @@
 //! Pascal backend with host experts and an optional device expert cache.
 
-use std::{sync::Arc, time::Instant};
+use std::{
+    sync::{Arc, mpsc::RecvTimeoutError},
+    time::{Duration, Instant},
+};
 
 pub use crate::KvFormat;
 use crate::{Model, forward::check_route_coverage, model::Layer, state::Routes};
@@ -2467,6 +2470,7 @@ impl<'a> CudaState<'a> {
                     )
                 });
                 let queued = (|| {
+                    let release = ring.release_on_error();
                     // Stay at most `DECODE_LEAD` visits ahead of the miss thread and sleep
                     // on the channel meanwhile. Enqueuing the whole token at once filled
                     // the launch queue, and the driver spin-waited on this thread, which
@@ -2477,10 +2481,15 @@ impl<'a> CudaState<'a> {
                     let mut done = 0;
                     let mut wait = |until: usize| -> Result<()> {
                         while done < until {
-                            served
-                                .recv()
-                                .map_err(|_| anyhow::anyhow!("decode miss thread exited"))?;
-                            done += 1;
+                            match served.recv_timeout(Duration::from_millis(10)) {
+                                Ok(_) => done += 1,
+                                Err(RecvTimeoutError::Timeout) => {
+                                    ring.visit(done)?.check_signal(first + done as u64)?;
+                                }
+                                Err(RecvTimeoutError::Disconnected) => {
+                                    bail!("decode miss thread exited");
+                                }
+                            }
                         }
                         Ok(())
                     };
@@ -2526,7 +2535,9 @@ impl<'a> CudaState<'a> {
                     send.send(DecodeMessage::Upload(decode.gpu.release_events()?))
                         .map_err(|_| anyhow::anyhow!("decode miss thread exited"))?;
                     // Queue and download logits while the worker stages admissions.
-                    self.finish_chunk(run, output)
+                    self.finish_chunk(run, output)?;
+                    release.disarm();
+                    Ok(())
                 })();
                 // Early enqueue errors must close the channel before joining.
                 drop(send);
