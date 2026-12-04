@@ -79,10 +79,12 @@ enum Command {
         #[arg(long)]
         profile: bool,
     },
-    /// Download a Hugging Face model into the Hugging Face cache and print its path. MODEL
-    /// is owner/repo (the UD-Q4_K_XL file), owner/repo:QUANT or owner/repo/file.gguf. Set
-    /// HF_TOKEN (or run `hf auth login`) for gated repositories; HF_HUB_CACHE or HF_HOME
-    /// move the cache.
+    #[command(
+        about = "Download a GGUF to the Hugging Face cache",
+        long_about = "Download a GGUF to the Hugging Face cache and print its path.\n\n\
+MODEL is owner/repo (the UD-Q4_K_XL file), owner/repo:QUANT or owner/repo/file.gguf.\n\n\
+Set HF_TOKEN (or run `hf auth login`) for gated repositories. HF_HUB_CACHE or HF_HOME move the cache."
+    )]
     Pull {
         model: String,
         /// Pick a DSpark drafter (dspark files, Q8_0 by default) instead of a model.
