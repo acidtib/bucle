@@ -208,10 +208,15 @@ pub fn remember_plan(repo: &str, name: &str) -> Result<()> {
     fs::write(&path, name).with_context(|| format!("write {}", path.display()))
 }
 
-pub struct RepoFile<T> {
+pub struct HeaderSource {
     pub name: String,
     pub size: u64,
-    pub parsed: Result<T>,
+    origin: HeaderOrigin,
+}
+
+enum HeaderOrigin {
+    Cache(PathBuf),
+    Remote(String),
 }
 
 pub fn read_header<T>(
@@ -240,17 +245,14 @@ pub fn read_file_header<T>(path: &Path, parse: impl Fn(&[u8], u64) -> Result<T>)
     read_header(file, size, parse)
 }
 
-pub fn read_repo_headers<T>(
-    repo: &str,
-    parse: impl Fn(&[u8], u64) -> Result<T>,
-) -> Result<Vec<RepoFile<T>>> {
+pub fn repo_header_sources(repo: &str) -> Result<Vec<HeaderSource>> {
     let reference = ModelRef::parse(repo, Role::Model)
         .filter(|reference| reference.selector == Selector::Default)
         .with_context(|| format!("{repo} is not owner/repo"))?;
     let client = Client::new();
     let revision = client.revision(&reference.repo)?;
     let cache = RepoCache::new(&hub_cache()?, &reference.repo);
-    let mut files = Vec::new();
+    let mut sources = Vec::new();
     for remote in revision
         .files
         .iter()
@@ -262,29 +264,39 @@ pub fn read_repo_headers<T>(
         ]
         .into_iter()
         .find(|path| file_has_size(path, remote.size));
-        let parsed = match local {
-            Some(path) => read_file_header(&path, &parse),
-            None => {
-                let url = format!(
-                    "{}/{}/resolve/{}/{}",
-                    client.endpoint,
-                    reference.repo,
-                    revision.commit,
-                    encode_path(&remote.path)
-                );
-                client
-                    .get_from(&url, 0)
-                    .and_then(|(_, body)| read_header(body, remote.size, &parse))
-            }
+        let origin = match local {
+            Some(path) => HeaderOrigin::Cache(path),
+            None => HeaderOrigin::Remote(format!(
+                "{}/{}/resolve/{}/{}",
+                client.endpoint,
+                reference.repo,
+                revision.commit,
+                encode_path(&remote.path)
+            )),
         };
-        files.push(RepoFile {
+        sources.push(HeaderSource {
             name: remote.path.clone(),
             size: remote.size,
-            parsed,
+            origin,
         });
     }
-    ensure!(!files.is_empty(), "{repo} has no root GGUF model files");
-    Ok(files)
+    ensure!(!sources.is_empty(), "{repo} has no root GGUF model files");
+    Ok(sources)
+}
+
+pub fn read_header_source<T>(
+    source: &HeaderSource,
+    parse: impl Fn(&[u8], u64) -> Result<T>,
+) -> Result<T> {
+    match &source.origin {
+        HeaderOrigin::Cache(path) => read_file_header(path, parse),
+        HeaderOrigin::Remote(url) => {
+            let client = Client::new();
+            client
+                .get_from(url, 0)
+                .and_then(|(_, body)| read_header(body, source.size, parse))
+        }
+    }
 }
 
 fn file_has_size(path: &Path, size: u64) -> bool {

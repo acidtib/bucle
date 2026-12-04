@@ -1,6 +1,14 @@
-use std::{collections::BTreeMap, path::Path};
+use std::{
+    collections::BTreeMap,
+    io::IsTerminal,
+    path::{Path, PathBuf},
+    sync::{
+        Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use bucle_engine::{
     cuda::{CudaState, INITIAL_KV_TOKENS, LARGE_CHUNK_GROWTH},
     layout::ExpertLayout,
@@ -15,6 +23,8 @@ use crate::{
 
 const GIB: f64 = (1u64 << 30) as f64;
 const SPEED_MARGIN: f64 = 0.8;
+const HEADER_WORKERS: usize = 8;
+const PROGRESS_CLEAR: usize = 48;
 
 pub const DEFAULT_SOURCES: [&str; 2] = [
     "unsloth/Inkling-2-Mini-GGUF",
@@ -297,50 +307,180 @@ struct Row {
     layout: Result<ExpertLayout>,
 }
 
-fn rows(sources: &[String]) -> Result<Vec<Row>> {
-    let parse = |bytes: &[u8], size: u64| ExpertLayout::read(bytes, size);
-    let mut rows = Vec::new();
-    for source in sources {
-        let path = Path::new(source);
-        if !path.exists() {
-            rows.extend(
-                hub::read_repo_headers(source, parse)?
-                    .into_iter()
-                    .map(|file| Row {
-                        name: if sources.len() > 1 {
-                            format!("{source}/{}", file.name)
-                        } else {
-                            file.name
-                        },
-                        size: file.size,
-                        layout: file.parsed,
-                    }),
-            );
-            continue;
+struct Pending {
+    name: String,
+    size: u64,
+    source: Source,
+}
+
+enum Source {
+    Remote(hub::HeaderSource),
+    Local(PathBuf),
+}
+
+struct HeaderProgress {
+    total: usize,
+    done: Mutex<usize>,
+    enabled: bool,
+}
+
+impl HeaderProgress {
+    fn new(total: usize) -> Self {
+        let enabled = total > 0 && std::io::stderr().is_terminal();
+        if enabled {
+            eprint!("\rReading GGUF headers: 0/{total}");
         }
-        let mut paths = Vec::new();
-        if path.is_dir() {
-            let mut found: Vec<_> = std::fs::read_dir(path)?
-                .filter_map(|entry| entry.ok().map(|entry| entry.path()))
-                .filter(|path| path.extension().is_some_and(|ext| ext == "gguf"))
-                .collect();
-            found.sort();
-            paths.extend(found);
-        } else {
-            paths.push(path.to_path_buf());
-        }
-        for path in paths {
-            rows.push(Row {
-                name: path
-                    .file_name()
-                    .map(|name| name.to_string_lossy().into_owned())
-                    .unwrap_or_default(),
-                size: std::fs::metadata(&path)?.len(),
-                layout: hub::read_file_header(&path, parse),
-            });
+        Self {
+            total,
+            done: Mutex::new(0),
+            enabled,
         }
     }
-    Ok(rows)
+
+    fn finished_one(&self) {
+        let mut done = match self.done.lock() {
+            Ok(done) => done,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        *done += 1;
+        if self.enabled {
+            eprint!("\rReading GGUF headers: {}/{}", *done, self.total);
+        }
+    }
+}
+
+impl Drop for HeaderProgress {
+    fn drop(&mut self) {
+        if self.enabled {
+            eprint!("\r{}\r", " ".repeat(PROGRESS_CLEAR));
+        }
+    }
+}
+
+fn local_pending(path: &Path) -> Result<Vec<Pending>> {
+    let mut paths = Vec::new();
+    if path.is_dir() {
+        let mut found: Vec<_> = std::fs::read_dir(path)?
+            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .filter(|path| path.extension().is_some_and(|ext| ext == "gguf"))
+            .collect();
+        found.sort();
+        paths.extend(found);
+    } else {
+        paths.push(path.to_path_buf());
+    }
+    paths
+        .into_iter()
+        .map(|path| {
+            let name = path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let size = std::fs::metadata(&path)?.len();
+            Ok(Pending {
+                name,
+                size,
+                source: Source::Local(path),
+            })
+        })
+        .collect()
+}
+
+fn read_pending(pending: &Pending) -> Row {
+    let layout = match &pending.source {
+        Source::Remote(source) => hub::read_header_source(source, ExpertLayout::read),
+        Source::Local(path) => hub::read_file_header(path, ExpertLayout::read),
+    };
+    Row {
+        name: pending.name.clone(),
+        size: pending.size,
+        layout,
+    }
+}
+
+fn rows(sources: &[String]) -> Result<Vec<Row>> {
+    let mut per_source: Vec<Option<Vec<Pending>>> = (0..sources.len()).map(|_| None).collect();
+    let mut remotes = Vec::new();
+    for (index, source) in sources.iter().enumerate() {
+        let path = Path::new(source);
+        if path.exists() {
+            per_source[index] = Some(local_pending(path)?);
+        } else {
+            remotes.push((index, source));
+        }
+    }
+    let fetched: Vec<Result<Vec<hub::HeaderSource>>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = remotes
+            .iter()
+            .map(|&(_, source)| scope.spawn(move || hub::repo_header_sources(source)))
+            .collect();
+        handles
+            .into_iter()
+            .map(|handle| {
+                handle
+                    .join()
+                    .map_err(|_| anyhow!("reading a repository's file list stopped"))?
+            })
+            .collect()
+    });
+    for ((index, source), fetched) in remotes.iter().zip(fetched) {
+        let headers = fetched?;
+        per_source[*index] = Some(
+            headers
+                .into_iter()
+                .map(|header| Pending {
+                    name: if sources.len() > 1 {
+                        format!("{source}/{}", header.name)
+                    } else {
+                        header.name.clone()
+                    },
+                    size: header.size,
+                    source: Source::Remote(header),
+                })
+                .collect(),
+        );
+    }
+    let pending: Vec<Pending> = per_source
+        .into_iter()
+        .map(|source| source.context("missing header sources"))
+        .collect::<Result<Vec<_>>>()?
+        .into_iter()
+        .flatten()
+        .collect();
+    let total = pending.len();
+    let progress = HeaderProgress::new(total);
+    let next = AtomicUsize::new(0);
+    let workers = total.min(HEADER_WORKERS);
+    let read: Vec<(usize, Row)> = std::thread::scope(|scope| -> Result<Vec<(usize, Row)>> {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut rows = Vec::new();
+                    loop {
+                        let index = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(pending) = pending.get(index) else {
+                            break;
+                        };
+                        rows.push((index, read_pending(pending)));
+                        progress.finished_one();
+                    }
+                    rows
+                })
+            })
+            .collect();
+        let mut rows = Vec::with_capacity(total);
+        for handle in handles {
+            let mut done = handle
+                .join()
+                .map_err(|_| anyhow!("reading a GGUF header stopped"))?;
+            rows.append(&mut done);
+        }
+        Ok(rows)
+    })?;
+    drop(progress);
+    let mut read = read;
+    read.sort_unstable_by_key(|(index, _)| *index);
+    Ok(read.into_iter().map(|(_, row)| row).collect())
 }
 
 pub struct Usable {
@@ -406,6 +546,144 @@ fn candidates(
 
 fn mean(kl: &[f64; 3]) -> f64 {
     kl.iter().sum::<f64>() / kl.len() as f64
+}
+
+struct TableRow {
+    name: String,
+    gib: f64,
+    bits: Option<f64>,
+    speed: Option<f64>,
+    hits: Option<f64>,
+    kl: Option<f64>,
+    note: Option<String>,
+    picked: bool,
+}
+
+struct Cells {
+    file: String,
+    gib: String,
+    bits: String,
+    speed: String,
+    hits: String,
+    kl: String,
+    note: String,
+    picked: bool,
+}
+
+fn short_name(name: &str) -> String {
+    let mut parts = name.split('/');
+    let first = parts.next().unwrap_or(name);
+    let rest: Vec<&str> = parts.collect();
+    let file = rest.last().copied().unwrap_or(first);
+    let stem = match file.rsplit_once('.') {
+        Some((stem, ext)) if ext.eq_ignore_ascii_case("gguf") => stem,
+        _ => file,
+    };
+    let quant = stem.strip_prefix("Inkling-2-Mini-").unwrap_or(stem);
+    if rest.is_empty() {
+        quant.to_owned()
+    } else {
+        format!("{first}/{quant}")
+    }
+}
+
+fn short_names(rows: &[TableRow]) -> Vec<String> {
+    let mut labels: Vec<String> = rows.iter().map(|row| short_name(&row.name)).collect();
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    for label in &labels {
+        *counts.entry(label.clone()).or_default() += 1;
+    }
+    for (row, label) in rows.iter().zip(&mut labels) {
+        if counts.get(label).copied().unwrap_or(0) > 1 {
+            *label = row.name.clone();
+        }
+    }
+    labels
+}
+
+fn render_table(rows: &[TableRow]) -> String {
+    let labels = short_names(rows);
+    let cells: Vec<Cells> = rows
+        .iter()
+        .zip(labels)
+        .map(|(row, file)| Cells {
+            file,
+            gib: format!("{:.1}", row.gib),
+            bits: row
+                .bits
+                .map_or_else(|| "-".to_owned(), |bits| format!("{bits:.2}")),
+            speed: row
+                .speed
+                .map_or_else(|| "-".to_owned(), |speed| format!("{speed:.1}")),
+            hits: row
+                .hits
+                .map_or_else(|| "-".to_owned(), |hits| format!("{:.1}%", 100.0 * hits)),
+            kl: row
+                .kl
+                .map_or_else(|| "-".to_owned(), |kl| format!("{kl:.4}")),
+            note: row.note.clone().unwrap_or_default(),
+            picked: row.picked,
+        })
+        .collect();
+    let show_note = cells.iter().any(|row| !row.note.is_empty());
+    let mut file_width = "File".len();
+    let mut gib_width = "GiB".len();
+    let mut bits_width = "bpw".len();
+    let mut speed_width = "est tok/s".len();
+    let mut hits_width = "decode hits".len();
+    let mut kl_width = "mean KL".len();
+    let mut note_width = "Note".len();
+    for row in &cells {
+        file_width = file_width.max(row.file.chars().count());
+        gib_width = gib_width.max(row.gib.len());
+        bits_width = bits_width.max(row.bits.len());
+        speed_width = speed_width.max(row.speed.len());
+        hits_width = hits_width.max(row.hits.len());
+        kl_width = kl_width.max(row.kl.len());
+        note_width = note_width.max(row.note.len());
+    }
+    let mut out = String::new();
+    let mut header = format!(
+        "   {:<file_width$}  {:>gib_width$}  {:>bits_width$}  {:>speed_width$}  {:>hits_width$}  {:>kl_width$}",
+        "File", "GiB", "bpw", "est tok/s", "decode hits", "mean KL",
+    );
+    if show_note {
+        header.push_str(&format!("  {:<note_width$}", "Note"));
+    }
+    out.push_str(header.trim_end());
+    out.push('\n');
+    for row in &cells {
+        let marker = if row.picked { "*" } else { " " };
+        let mut line = format!(
+            "{marker}  {:<file_width$}  {:>gib_width$}  {:>bits_width$}  {:>speed_width$}  {:>hits_width$}  {:>kl_width$}",
+            row.file, row.gib, row.bits, row.speed, row.hits, row.kl,
+        );
+        if show_note {
+            line.push_str(&format!("  {:<note_width$}", row.note));
+        }
+        out.push_str(line.trim_end());
+        out.push('\n');
+    }
+    out
+}
+
+fn short_reason(error: &anyhow::Error) -> String {
+    let text = format!("{error:#}");
+    if text.contains("no CUDA kernel") {
+        "no CUDA kernel".to_owned()
+    } else if let Some(start) = text.find("needs ")
+        && let Some(end) = text[start..].find(" of host RAM")
+    {
+        format!("{} RAM", &text[start..start + end])
+    } else if text.contains("another model shape") {
+        "other model shape".to_owned()
+    } else if text.contains("unsupported") {
+        "unsupported type".to_owned()
+    } else if text.contains("could not read the GGUF header") {
+        "unreadable header".to_owned()
+    } else {
+        "cannot run".to_owned()
+    }
 }
 
 pub fn pick(candidates: &[Candidate]) -> Option<&Candidate> {
@@ -492,37 +770,48 @@ pub fn plan(args: &PlanArgs) -> Result<()> {
         gpus.join(", "),
         pool.host_available as f64 / GIB
     );
-    println!(
-        "| File | GiB | Bits/weight | Slots | Decode hits | Decode tok/s (est.) | Mean KL vs Q8_0 (prose, code, agent) | Note |"
-    );
-    println!("|---|---:|---:|---|---:|---:|---|---|");
+    let picked = pick(&candidates);
     let mut estimates = estimates.iter();
+    let mut table = Vec::new();
     for candidate in &candidates {
-        let size = candidate.size as f64 / GIB;
+        let mut row = TableRow {
+            name: candidate.name.clone(),
+            gib: candidate.size as f64 / GIB,
+            bits: None,
+            speed: None,
+            hits: None,
+            kl: None,
+            note: None,
+            picked: picked.is_some_and(|picked| picked.name == candidate.name),
+        };
         match &candidate.usable {
-            Ok(Usable {
-                speed,
-                quality: kl,
-                bits,
-            }) => {
+            Ok(usable) => {
                 let estimate = estimates.next().context("estimate per usable file")?;
-                let kl = kl
-                    .as_ref()
-                    .map_or("not measured".to_string(), |(name, kl)| {
-                        let [prose, code, agent] = kl;
-                        format!("{:.4} ({prose}, {code}, {agent}; {name})", mean(kl))
-                    });
-                println!(
-                    "| {} | {size:.1} | {bits:.2} | {:?} | {:.1}% | {speed:.1} | {kl} | |",
-                    candidate.name,
-                    estimate.slots,
-                    100.0 * estimate.decode_hits
-                );
+                row.bits = Some(usable.bits);
+                row.speed = Some(usable.speed);
+                row.hits = Some(estimate.decode_hits);
+                row.kl = usable.quality.as_ref().map(|(_, kl)| mean(kl));
             }
-            Err(error) => println!("| {} | {size:.1} | | | | | | {error:#} |", candidate.name),
+            Err(error) => row.note = Some(short_reason(error)),
+        }
+        table.push(row);
+    }
+    print!("{}", render_table(&table));
+    let failed: Vec<_> = candidates
+        .iter()
+        .filter_map(|candidate| Some((candidate, candidate.usable.as_ref().err()?)))
+        .filter(|(_, error)| {
+            let reason = short_reason(error);
+            reason != "no CUDA kernel" && !reason.ends_with(" RAM")
+        })
+        .collect();
+    if !failed.is_empty() {
+        println!("\nDetails:");
+        for (candidate, error) in failed {
+            println!("  {}: {error:#}", candidate.name);
         }
     }
-    match pick(&candidates) {
+    match picked {
         Some(candidate) => println!(
             "\nPick: {} (lowest measured KL within {:.0}% of the fastest estimate)",
             candidate.name,
@@ -645,5 +934,91 @@ mod tests {
         ];
         assert_eq!(pick(&unmeasured).map(|c| c.name.as_str()), Some("five"));
         assert!(pick(&candidates[4..]).is_none());
+    }
+
+    #[test]
+    fn short_names_drop_the_model_prefix() {
+        assert_eq!(short_name("Inkling-2-Mini-UD-Q4_K_XL.gguf"), "UD-Q4_K_XL");
+        assert_eq!(
+            short_name("unsloth/Inkling-2-Mini-GGUF/Inkling-2-Mini-UD-Q4_K_XL.gguf"),
+            "unsloth/UD-Q4_K_XL"
+        );
+        assert_eq!(
+            short_name("ggml-org/Inkling-2-Mini-GGUF/Inkling-2-Mini-NVFP4.gguf"),
+            "ggml-org/NVFP4"
+        );
+    }
+
+    #[test]
+    fn table_aligns_columns_and_marks_the_pick() {
+        let rows = [
+            TableRow {
+                name: "unsloth/Inkling-2-Mini-GGUF/Inkling-2-Mini-UD-Q4_K_XL.gguf".into(),
+                gib: 16.4,
+                bits: Some(4.85),
+                speed: Some(30.2),
+                hits: Some(0.923),
+                kl: Some(0.0453),
+                note: None,
+                picked: true,
+            },
+            TableRow {
+                name: "ggml-org/Inkling-2-Mini-GGUF/Inkling-2-Mini-BF16.gguf".into(),
+                gib: 48.6,
+                bits: None,
+                speed: None,
+                hits: None,
+                kl: None,
+                note: Some("no CUDA kernel".into()),
+                picked: false,
+            },
+        ];
+        let table = render_table(&rows);
+        let lines: Vec<&str> = table.lines().collect();
+        assert_eq!(lines.len(), 3);
+        assert!(lines[1].starts_with("* "));
+        assert!(lines[2].starts_with("  "));
+        assert!(lines[1].contains("unsloth/UD-Q4_K_XL"));
+        assert!(lines[2].contains("ggml-org/BF16"));
+        assert!(!table.contains("Inkling-2-Mini-GGUF/"));
+        assert!(lines[2].contains("no CUDA kernel"));
+        assert!(lines[2].contains("48.6"));
+        assert!(lines[1].contains("92.3%"));
+        assert!(lines[1].contains("0.0453"));
+        assert!(table.lines().all(|line| line.len() <= 110));
+        let end = |line: &str, text: &str| line.find(text).map(|start| start + text.len());
+        for (header, value) in [
+            ("GiB", "16.4"),
+            ("bpw", "4.85"),
+            ("est tok/s", "30.2"),
+            ("decode hits", "92.3%"),
+            ("mean KL", "0.0453"),
+        ] {
+            assert_eq!(end(lines[0], header), end(lines[1], value), "{header}");
+        }
+        assert_eq!(end(lines[0], "GiB"), end(lines[2], "48.6"));
+        assert_eq!(lines[0].find("File"), Some(3));
+        assert_eq!(lines[1].find("unsloth/UD-Q4_K_XL"), Some(3));
+        assert_eq!(lines[2].find("ggml-org/BF16"), Some(3));
+    }
+
+    #[test]
+    fn duplicate_short_names_keep_the_repository() {
+        let row = |name: &str| TableRow {
+            name: name.into(),
+            gib: 1.0,
+            bits: Some(1.0),
+            speed: Some(1.0),
+            hits: Some(1.0),
+            kl: None,
+            note: None,
+            picked: false,
+        };
+        let table = render_table(&[
+            row("owner/first/Inkling-2-Mini-UD-Q4_K_XL.gguf"),
+            row("owner/second/Inkling-2-Mini-UD-Q4_K_XL.gguf"),
+        ]);
+        assert!(table.contains("owner/first/Inkling-2-Mini-UD-Q4_K_XL.gguf"));
+        assert!(table.contains("owner/second/Inkling-2-Mini-UD-Q4_K_XL.gguf"));
     }
 }
