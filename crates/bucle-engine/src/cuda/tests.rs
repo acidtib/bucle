@@ -731,6 +731,31 @@ fn greedy_decode_matches_host_argmax_of_the_same_row() -> Result<()> {
 
 #[test]
 #[ignore = "requires the Inkling 2 Mini GGUF and a CUDA device"]
+fn verify_uses_warm_expert_cache() -> Result<()> {
+    let path = std::env::var_os("BUCLE_TEST_MODEL").context("set BUCLE_TEST_MODEL to the GGUF")?;
+    let model = Model::load(path)?;
+    let mut state = CudaState::with_expert_cache(&model, 32, false, &[512])?;
+    let cache_hits = |state: &CudaState<'_>| -> Result<usize> {
+        let cache = state.stage.expert_cache.as_ref().context("expert cache")?;
+        Ok(cache.stats.hits)
+    };
+    state.prefill_last(&[13225, 11, 2375, 0, 198, 47, 787, 4328].repeat(3))?;
+    let tokens = [13225, 11, 2375, 0];
+    state.checkpoint()?;
+    let before_decode = cache_hits(&state)?;
+    for id in tokens {
+        state.decode(id)?;
+    }
+    assert!(cache_hits(&state)? > before_decode, "no cached decode hits");
+    state.rewind()?;
+    let before_verify = cache_hits(&state)?;
+    state.verify(&tokens)?;
+    assert!(cache_hits(&state)? > before_verify, "no cached verify hits");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the Inkling 2 Mini GGUF and a CUDA device"]
 fn wrapped_sliding_ring_matches_unwrapped_ring() -> Result<()> {
     let path = std::env::var_os("BUCLE_TEST_MODEL").context("set BUCLE_TEST_MODEL to the GGUF")?;
     let model = Model::load(path)?;
@@ -2727,7 +2752,52 @@ fn paged_attention_repeats_bit_for_bit() -> Result<()> {
     )
 }
 
+#[test]
+#[ignore = "requires a CUDA device"]
+fn q6_attention_matches_fp64() -> Result<()> {
+    let device = Device::new(0)?;
+    let width = KvFormat::Q6_HEAD_WIDTH;
+    for (rel_width, batch, position) in [(40, 3, 31), (16, 5, 34), (16, 13, 29)] {
+        check_attention_formats(
+            &device,
+            (width, 6, 2, rel_width, 19, 64, 64),
+            batch,
+            position,
+            32,
+            false,
+            &[KvFormat::Q6],
+        )?;
+    }
+    Ok(())
+}
+
 fn check_attention(
+    device: &Device,
+    shape: (usize, usize, usize, usize, usize, usize, usize),
+    batch: usize,
+    position: usize,
+    page_rows: usize,
+    repeat: bool,
+) -> Result<()> {
+    let (width, _, kv_heads, ..) = shape;
+    let formats = [KvFormat::F32, KvFormat::F16, KvFormat::Q8];
+    let count = if (width * kv_heads).is_multiple_of(KvFormat::Q8_BLOCK) {
+        3
+    } else {
+        2
+    };
+    check_attention_formats(
+        device,
+        shape,
+        batch,
+        position,
+        page_rows,
+        repeat,
+        &formats[..count],
+    )
+}
+
+fn check_attention_formats(
     device: &Device,
     (width, heads, kv_heads, rel_width, extent, capacity, window): (
         usize,
@@ -2742,6 +2812,7 @@ fn check_attention(
     position: usize,
     page_rows: usize,
     repeat: bool,
+    formats: &[KvFormat],
 ) -> Result<()> {
     let width_kv = width * kv_heads;
     let query = samples(40, width * heads * batch);
@@ -2770,28 +2841,28 @@ fn check_attention(
         pos,
     ] = [width, heads, kv_heads, rel_width, extent, window, position].map(|x| x as u32);
     let mut outputs = Vec::new();
-    let q8 = width_kv % KvFormat::Q8_BLOCK == 0;
-    let formats = [KvFormat::F32, KvFormat::F16, KvFormat::Q8];
     let sliding = capacity != window;
     let page_rows = if sliding { capacity } else { page_rows };
-    for format in &formats[..if q8 { 3 } else { 2 }] {
-        let kv = KvPages::new(
-            device,
-            *format,
-            width_kv,
-            capacity,
-            page_rows,
-            page_count(total.min(capacity), page_rows),
-        )?;
+    for &format in formats {
+        let pages = page_count(total.min(capacity), page_rows);
+        let kv = if format == KvFormat::Q6 {
+            rotated_pages(device, format, width, kv_heads, capacity, page_rows, pages)?
+        } else {
+            KvPages::new(device, format, width_kv, capacity, page_rows, pages)?
+        };
         for &(offset, batch) in chunks.iter().filter(|&&(_, batch)| batch > 0) {
             let range = offset * width_kv..(offset + batch) * width_kv;
             let k = stream.clone_htod(&keys[range.clone()])?;
             let v = stream.clone_htod(&values[range])?;
             device.append_kv(&k, &v, &kv, (offset as u32, batch as u32))?;
         }
+        let rotated = (format == KvFormat::Q6)
+            .then(|| device.rotate_q4(&q, &kv, head_count, batch as u32))
+            .transpose()?;
+        let q = rotated.as_ref().unwrap_or(&q);
         let run = || -> Result<Vec<f32>> {
             let out = device.attend(
-                [&q, &relative_gpu, &sinks_gpu, &table_gpu],
+                [q, &relative_gpu, &sinks_gpu, &table_gpu],
                 &kv,
                 [
                     channel_count,
@@ -2822,7 +2893,7 @@ fn check_attention(
             .map(|(&a, &b)| f64::from(a) * f64::from(b))
             .sum::<f64>()
     };
-    let reference = |keys: &[f32], values: &[f32]| {
+    let reference = |query: &[f32], keys: &[f32], values: &[f32]| {
         let mut expected = Vec::new();
         for token in 0..batch {
             for head in 0..heads {
@@ -2865,7 +2936,7 @@ fn check_attention(
         }
         expected
     };
-    let assert_relative = |actual: &[f32], expected: &[f64]| {
+    let assert_relative = |format: KvFormat, actual: &[f32], expected: &[f64]| {
         assert_eq!(actual.len(), expected.len());
         for (row, (actual, expected)) in actual
             .chunks_exact(width)
@@ -2879,16 +2950,32 @@ fn check_attention(
                 .sum::<f64>();
             let norm = expected.iter().map(|value| value.powi(2)).sum::<f64>();
             let relative_l2 = (error / norm).sqrt();
-            assert!(relative_l2 < 1e-5, "{row}: relative L2 error {relative_l2}");
+            assert!(
+                relative_l2 < 1e-5,
+                "{format:?}, batch {batch} at {position}, window {window}, row {row}: relative L2 error {relative_l2}"
+            );
         }
     };
-    assert_relative(&outputs[0], &reference(&keys, &values));
-    near_half(&outputs[1], &outputs[0]);
-    if q8 {
-        assert_relative(
-            &outputs[2],
-            &reference(&q8_round_trip(&keys), &q8_round_trip(&values)),
-        );
+    for (&format, actual) in formats.iter().zip(&outputs) {
+        match format {
+            KvFormat::F32 => assert_relative(format, actual, &reference(&query, &keys, &values)),
+            KvFormat::F16 => near_half(actual, &outputs[0]),
+            KvFormat::Q8 => assert_relative(
+                format,
+                actual,
+                &reference(&query, &q8_round_trip(&keys), &q8_round_trip(&values)),
+            ),
+            KvFormat::Q6 => assert_relative(
+                format,
+                actual,
+                &reference(
+                    &rotated_reference(&query, width),
+                    &q6_reference(&keys).2,
+                    &q6_reference(&values).2,
+                ),
+            ),
+            KvFormat::Q4 => bail!("no Q4 attention reference in this test"),
+        }
     }
     Ok(())
 }

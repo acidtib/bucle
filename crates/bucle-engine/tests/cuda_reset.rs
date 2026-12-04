@@ -1,7 +1,12 @@
 #![cfg(feature = "cuda")]
 
 use anyhow::{Context, Result};
-use bucle_engine::{Model, cuda::CudaState};
+use bucle_engine::{
+    Model,
+    cuda::{CudaState, LARGE_CHUNK_GROWTH},
+};
+
+const PREFILL_CHUNK: usize = 256;
 
 fn cuda_state(model: &Model, capacity: usize, expert_cache_mib: usize) -> Result<CudaState<'_>> {
     if expert_cache_mib == 0 {
@@ -34,10 +39,14 @@ fn reset_restores_byte_identical_logits() -> Result<()> {
     };
     let reference = decode(&mut state)?;
     let drafts = has_drafter.then(|| state.draft(198, 3)).transpose()?;
+    state.checkpoint()?;
+    assert_eq!(state.checkpoint_position(), Some(prompt.len()));
     state.record_routes();
     state.verify(&[198, 47])?;
     state.reset()?;
     assert!(state.take_routes().is_empty());
+    assert_eq!(state.checkpoint_position(), None);
+    assert!(state.rewind().is_err());
 
     let repeated = decode(&mut state)?;
     for (index, (expected, actual)) in reference.iter().zip(&repeated).enumerate() {
@@ -64,9 +73,32 @@ fn reset_with_a_warm_expert_cache() -> Result<()> {
     let path = std::env::var_os("BUCLE_TEST_MODEL").context("set BUCLE_TEST_MODEL to the GGUF")?;
     let model = Model::load(path)?;
     let mut state = cuda_state(&model, 132, 512)?;
-    state.prefill(&[13225; 129])?;
+    assert!(state.expert_pool().iter().any(|device| device.slots > 0));
+    let prompt = [13225, 11, 2375];
+    let fresh = prompt
+        .iter()
+        .map(|&id| state.decode(id))
+        .collect::<Result<Vec<_>>>()?;
+    state.prefill_last(&[13225; 128])?;
+    state.decode(13225)?;
     state.reset()?;
-    assert!(state.decode(13225)?.iter().all(|logit| logit.is_finite()));
+    for (position, (&id, expected)) in prompt.iter().zip(&fresh).enumerate() {
+        let actual = state.decode(id)?;
+        assert_eq!(actual.len(), expected.len());
+        let (diff, norm) =
+            expected
+                .iter()
+                .zip(&actual)
+                .fold((0.0, 0.0), |(diff, norm), (&expected, &actual)| {
+                    let (expected, actual) = (f64::from(expected), f64::from(actual));
+                    (diff + (expected - actual).powi(2), norm + expected.powi(2))
+                });
+        let error = (diff / norm).sqrt();
+        assert!(
+            error < 1e-4,
+            "warm-cache reset differs at position {position}: relative L2 {error:.3e}"
+        );
+    }
     Ok(())
 }
 
@@ -78,7 +110,11 @@ fn rewind_restores_byte_identical_logits() -> Result<()> {
     // Past the sliding ring (window + 63 rows, window 1,024 in the spec), so the tokens
     // after the checkpoint overwrite ring rows that the rewound sequence still attends to.
     let window = 1024;
-    let capacity = window + 200;
+    let ring = window + PREFILL_CHUNK + LARGE_CHUNK_GROWTH - 1;
+    let prompt = tokens(window + 76, 1);
+    let abandoned = tokens(ring - window + 32, 2);
+    let resumed = tokens(8, 3);
+    let capacity = prompt.len() + abandoned.len() + 2;
     let mut state = cuda_state(&model, capacity, 0)?;
     let has_drafter = if let Some(path) = std::env::var_os("BUCLE_TEST_DRAFT") {
         state.attach_drafter(path.as_ref())?;
@@ -86,39 +122,25 @@ fn rewind_restores_byte_identical_logits() -> Result<()> {
     } else {
         false
     };
-    let tokens = |count: usize, seed: usize| -> Vec<usize> {
-        (0..count)
-            .map(|index| 100 + (index * 7919 + seed) % 50_000)
-            .collect()
-    };
-    let prompt = tokens(window + 76, 1);
-    let abandoned = tokens(80, 2);
-    let resumed = tokens(8, 3);
     // Only the last row matters; whole-prompt logit rows would take gigabytes.
-    let prefill = |state: &mut CudaState<'_>, ids: &[usize]| -> Result<Vec<Vec<f32>>> {
-        let mut rows = Vec::new();
-        for chunk in ids.chunks(64) {
-            rows = state.prefill(chunk)?;
-        }
-        Ok(rows)
-    };
-
-    prefill(&mut state, &prompt)?;
+    state.prefill_last(&prompt)?;
     let fresh = state.prefill(&resumed)?;
     let fresh_drafts = has_drafter.then(|| state.draft(198, 3)).transpose()?;
 
     state.reset()?;
-    assert!(state.checkpoint_position().is_none());
-    prefill(&mut state, &prompt)?;
+    state.prefill_last(&prompt)?;
     state.checkpoint()?;
+    assert_eq!(state.checkpoint_position(), Some(prompt.len()));
     for _ in 0..2 {
-        prefill(&mut state, &abandoned)?;
+        state.prefill_last(&abandoned)?;
         state.verify(&[198, 47])?;
         state.commit(1)?;
         state.rewind()?;
         assert_eq!(state.checkpoint_position(), Some(prompt.len()));
         let rewound = state.prefill(&resumed)?;
+        assert_eq!(rewound.len(), fresh.len());
         for (index, (expected, actual)) in fresh.iter().zip(&rewound).enumerate() {
+            assert_eq!(actual.len(), expected.len());
             assert!(
                 expected
                     .iter()
@@ -135,12 +157,19 @@ fn rewind_restores_byte_identical_logits() -> Result<()> {
     Ok(())
 }
 
+fn tokens(count: usize, seed: usize) -> Vec<usize> {
+    (0..count)
+        .map(|index| 100 + (index * 7919 + seed) % 50_000)
+        .collect()
+}
+
 #[test]
 #[ignore = "requires the Inkling 2 Mini GGUF and a CUDA device"]
 fn prefill_last_matches_the_last_prefill_row() -> Result<()> {
     let path = std::env::var_os("BUCLE_TEST_MODEL").context("set BUCLE_TEST_MODEL to the GGUF")?;
     let model = Model::load(path)?;
-    let mut state = cuda_state(&model, 256, 0)?;
+    let prompt = tokens(2 * PREFILL_CHUNK + 8, 0);
+    let mut state = cuda_state(&model, prompt.len() + 16, 0)?;
     let has_drafter = if let Some(path) = std::env::var_os("BUCLE_TEST_DRAFT") {
         state.attach_drafter(path.as_ref())?;
         true
@@ -148,11 +177,10 @@ fn prefill_last_matches_the_last_prefill_row() -> Result<()> {
         false
     };
     // Three chunks, so the earlier ones skip the output projection.
-    let prompt: Vec<usize> = (0..150)
-        .map(|index| 100 + (index * 7919) % 50_000)
-        .collect();
-    let all = state.prefill(&prompt)?;
-    let expected = all.last().context("prefill rows")?.clone();
+    let mut rows = state.prefill(&prompt)?;
+    assert_eq!(rows.len(), prompt.len());
+    let expected = rows.pop().context("prefill rows")?;
+    drop(rows);
     let drafts = has_drafter.then(|| state.draft(198, 3)).transpose()?;
     state.reset()?;
     let last = state.prefill_last(&prompt)?;
