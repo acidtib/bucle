@@ -26,29 +26,28 @@ permissions:
 
 jobs:
   linux:
-    runs-on: ubuntu-latest
-    container: nvidia/cuda:12.4.1-devel-ubuntu20.04
+    runs-on: ubuntu-22.04
     env:
       CARGO_TERM_COLOR: always
-      DEBIAN_FRONTEND: noninteractive
     steps:
-      - name: System packages
-        run: apt-get update && apt-get install -y --no-install-recommends curl ca-certificates git build-essential
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
-      - name: Rust
-        run: |
-          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
-          "$HOME/.cargo/bin/rustup" component add rustfmt clippy
-          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - uses: Jimver/cuda-toolkit@v0.2.36
+        with:
+          cuda: '12.4.1'
+          method: network
+          sub-packages: '["nvcc", "cudart"]'
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
       - uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: x86_64-linux-ci-${{ hashFiles('Cargo.lock') }}
+          key: x86_64-linux-2204-ci-${{ hashFiles('Cargo.lock') }}
       - name: Format
         run: cargo fmt --check
       - name: Comment grep
@@ -58,7 +57,6 @@ jobs:
           BEFORE: ${{ github.event.before }}
         shell: bash
         run: |
-          git config --global --add safe.directory "$GITHUB_WORKSPACE"
           if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
             changed=$(git diff "origin/$BASE_REF...HEAD" -- crates tools ':!*.md')
           else
