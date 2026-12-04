@@ -5,15 +5,31 @@ use crate::{
     gguf::{Gguf, Reader, Value},
     model::{Metadata, kv_bytes_per_token},
     schedule::Schedule,
-    tensor::Kind,
+    tensor::{Kind, Tensor},
 };
 
-fn repacked_expert_bytes(kind: Kind, raw: usize, rows: usize) -> u64 {
+fn repacked_expert_bytes(kind: Kind, raw: u64, rows: usize) -> Result<u64> {
     let factors = matches!(
         kind,
         Kind::GgmlNv4 | Kind::Iq2Xxs | Kind::Iq2Xs | Kind::Iq2S | Kind::Iq3Xxs
     );
-    raw as u64 + if factors { 4 * rows as u64 } else { 0 }
+    let extra = if factors {
+        (rows as u64)
+            .checked_mul(4)
+            .context("expert tensor size overflow")?
+    } else {
+        0
+    };
+    raw.checked_add(extra)
+        .context("expert tensor size overflow")
+}
+
+fn value_count(dims: &[usize]) -> Result<u64> {
+    dims.iter().try_fold(1u64, |count, &dim| {
+        count
+            .checked_mul(dim as u64)
+            .context("tensor value count overflow")
+    })
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -64,16 +80,19 @@ impl ExpertLayout {
         let mut layers = Vec::with_capacity(count);
         let (mut expert_bytes, mut raw_expert_bytes, mut expert_values) = (0u64, 0u64, 0u64);
         for (layer, (used, visits)) in used.into_iter().zip(visits).enumerate() {
-            let tensor = |name: &str| {
+            let tensor = |name: &str| -> Result<(u64, Tensor)> {
                 let name = format!("blk.{layer}.{name}.weight");
-                gguf.tensors
+                let (dims, tensor) = gguf
+                    .tensors
                     .get(name.as_str())
-                    .map(|(dims, tensor)| (dims.iter().product::<usize>(), *tensor))
-                    .with_context(|| format!("missing tensor {name}"))
+                    .with_context(|| format!("missing tensor {name}"))?;
+                Ok((value_count(dims)?, *tensor))
             };
             let (gate_values, gate) = tensor("ffn_gate_up_exps")?;
             let (down_values, down) = tensor("ffn_down_exps")?;
-            let raw = (gate.range().len() + down.range().len()) as u64;
+            let raw = (gate.range().len() as u64)
+                .checked_add(down.range().len() as u64)
+                .context("expert tensor size overflow")?;
             ensure!(
                 gate.range().len().is_multiple_of(experts)
                     && down.range().len().is_multiple_of(experts),
@@ -82,16 +101,31 @@ impl ExpertLayout {
             let (gate_kind, down_kind) = (gate.kind(), down.kind());
             let bytes = repacked_expert_bytes(
                 gate_kind,
-                gate.range().len() / experts,
+                gate.range().len() as u64 / experts as u64,
                 gate.rows() / experts,
-            ) + repacked_expert_bytes(
+            )?
+            .checked_add(repacked_expert_bytes(
                 down_kind,
-                down.range().len() / experts,
+                down.range().len() as u64 / experts as u64,
                 down.rows() / experts,
-            );
-            raw_expert_bytes += raw;
-            expert_bytes += bytes * experts as u64;
-            expert_values += (gate_values + down_values) as u64;
+            )?)
+            .context("expert tensor size overflow")?;
+            raw_expert_bytes = raw_expert_bytes
+                .checked_add(raw)
+                .context("expert tensors exceed the file")?;
+            expert_bytes = expert_bytes
+                .checked_add(
+                    bytes
+                        .checked_mul(experts as u64)
+                        .context("expert tensor bytes overflow")?,
+                )
+                .context("expert tensor bytes overflow")?;
+            let values = gate_values
+                .checked_add(down_values)
+                .context("expert value count overflow")?;
+            expert_values = expert_values
+                .checked_add(values)
+                .context("expert value count overflow")?;
             layers.push(LayerExperts {
                 experts,
                 used,
@@ -110,14 +144,18 @@ impl ExpertLayout {
             .tensors
             .iter()
             .filter(|(name, _)| !name.ends_with("_exps.weight"))
-            .map(|(_, (dims, tensor))| {
-                if tensor.kind().dense_cuda_f32() {
-                    dims.iter().product::<usize>() as u64 * 4
+            .try_fold(0u64, |total, (_, (dims, tensor))| {
+                let bytes = if tensor.kind().dense_cuda_f32() {
+                    value_count(dims)?
+                        .checked_mul(4)
+                        .context("dense tensor size overflow")?
                 } else {
                     tensor.range().len() as u64
-                }
-            })
-            .sum();
+                };
+                total
+                    .checked_add(bytes)
+                    .context("dense tensor bytes overflow")
+            })?;
         let sliding = match metadata.get("attention.sliding_window_pattern") {
             Some(Value::List(7, length, bytes)) if *length == count => {
                 let mut reader = Reader(bytes);
@@ -141,16 +179,21 @@ impl ExpertLayout {
             } else {
                 key
             };
-            slots.push((
-                sliding,
-                kv_heads.get(layer).context("slot layer")? * head_width,
-            ));
+            let kv_width = (*kv_heads.get(layer).context("slot layer")?)
+                .checked_mul(head_width)
+                .context("KV head width overflow")?;
+            ensure!(kv_width <= usize::MAX / 4, "KV head width too large");
+            slots.push((sliding, kv_width));
         }
-        let sliding_row_bytes = slots
-            .iter()
-            .filter(|(sliding, _)| *sliding)
-            .map(|&(_, width)| 2 * KvFormat::F16.row_bytes(width) as u64)
-            .sum();
+        let sliding_row_bytes = slots.iter().try_fold(0u64, |total, &(sliding, width)| {
+            if !sliding {
+                return Ok(total);
+            }
+            let bytes = (KvFormat::F16.row_bytes(width) as u64)
+                .checked_mul(2)
+                .context("KV cache size overflow")?;
+            total.checked_add(bytes).context("KV cache size overflow")
+        })?;
         let kv_bytes_per_token = kv_bytes_per_token(slots, KvFormat::F16)? as u64;
         Ok(Self {
             file_bytes,
@@ -179,7 +222,7 @@ impl ExpertLayout {
 
 #[cfg(test)]
 mod tests {
-    use std::io::Read;
+    use std::{io::Read, panic::catch_unwind};
 
     use super::*;
     use crate::Model;
@@ -225,11 +268,17 @@ mod tests {
         bytes.extend(offset.to_le_bytes());
     }
 
-    fn nv4_header() -> Vec<u8> {
+    fn layout_header(
+        embedding: u32,
+        heads: [u32; 2],
+        kv_heads: [u32; 2],
+        key_length: Option<u32>,
+        tensors: &[(&str, &[u64], u32, u64)],
+    ) -> Vec<u8> {
         let mut bytes = b"GGUF".to_vec();
         bytes.extend(3u32.to_le_bytes());
-        bytes.extend(4u64.to_le_bytes());
-        bytes.extend(11u64.to_le_bytes());
+        bytes.extend((tensors.len() as u64).to_le_bytes());
+        bytes.extend((if key_length.is_some() { 12u64 } else { 11 }).to_le_bytes());
         key(&mut bytes, "general.architecture", 8);
         text(&mut bytes, "inkling2_loop");
         u32_value(&mut bytes, "inkling2_loop.block_count", 2);
@@ -243,38 +292,35 @@ mod tests {
             "inkling2_loop.attention.sliding_window_pattern",
             &[false, false],
         );
-        u32_value(&mut bytes, "inkling2_loop.embedding_length", 64);
-        u32_list(&mut bytes, "inkling2_loop.attention.head_count", &[8, 8]);
-        u32_list(&mut bytes, "inkling2_loop.attention.head_count_kv", &[2, 2]);
-        tensor(
+        u32_value(&mut bytes, "inkling2_loop.embedding_length", embedding);
+        u32_list(&mut bytes, "inkling2_loop.attention.head_count", &heads);
+        u32_list(
             &mut bytes,
-            "blk.0.ffn_gate_up_exps.weight",
-            &[64, 128, 2],
-            40,
-            0,
+            "inkling2_loop.attention.head_count_kv",
+            &kv_heads,
         );
-        tensor(
-            &mut bytes,
-            "blk.0.ffn_down_exps.weight",
-            &[64, 64, 2],
-            40,
-            9216,
-        );
-        tensor(
-            &mut bytes,
-            "blk.1.ffn_gate_up_exps.weight",
-            &[64, 128, 2],
-            40,
-            13824,
-        );
-        tensor(
-            &mut bytes,
-            "blk.1.ffn_down_exps.weight",
-            &[64, 64, 2],
-            40,
-            23040,
-        );
+        if let Some(key_length) = key_length {
+            u32_value(&mut bytes, "inkling2_loop.attention.key_length", key_length);
+        }
+        for &(name, dims, kind, offset) in tensors {
+            tensor(&mut bytes, name, dims, kind, offset);
+        }
         bytes
+    }
+
+    fn nv4_header() -> Vec<u8> {
+        layout_header(
+            64,
+            [8, 8],
+            [2, 2],
+            None,
+            &[
+                ("blk.0.ffn_gate_up_exps.weight", &[64, 128, 2], 40, 0),
+                ("blk.0.ffn_down_exps.weight", &[64, 64, 2], 40, 9216),
+                ("blk.1.ffn_gate_up_exps.weight", &[64, 128, 2], 40, 13824),
+                ("blk.1.ffn_down_exps.weight", &[64, 64, 2], 40, 23040),
+            ],
+        )
     }
 
     fn nv4_layout() -> Result<ExpertLayout> {
@@ -303,10 +349,199 @@ mod tests {
             Kind::Iq2S,
             Kind::Iq3Xxs,
         ] {
-            assert_eq!(repacked_expert_bytes(kind, 1000, 7), 1028);
+            assert_eq!(repacked_expert_bytes(kind, 1000, 7).unwrap(), 1028);
         }
         for kind in [Kind::Q8, Kind::Nv4, Kind::Mx8, Kind::Iq4Nl, Kind::Q5K] {
-            assert_eq!(repacked_expert_bytes(kind, 1000, 7), 1000);
+            assert_eq!(repacked_expert_bytes(kind, 1000, 7).unwrap(), 1000);
+        }
+    }
+
+    #[test]
+    fn rejects_dense_tensor_value_count_overflow() {
+        let header = layout_header(
+            64,
+            [8, 8],
+            [2, 2],
+            None,
+            &[
+                ("blk.0.ffn_gate_up_exps.weight", &[64, 128, 2], 40, 0),
+                ("blk.0.ffn_down_exps.weight", &[64, 64, 2], 40, 9216),
+                ("blk.1.ffn_gate_up_exps.weight", &[64, 128, 2], 40, 13824),
+                ("blk.1.ffn_down_exps.weight", &[64, 64, 2], 40, 23040),
+                ("token_embd.weight", &[256, 1 << 56], 11, 27648),
+            ],
+        );
+        assert!(ExpertLayout::read(&header, u64::MAX).is_err());
+    }
+
+    #[test]
+    fn rejects_dense_gpu_byte_count_overflow() {
+        let header = layout_header(
+            64,
+            [8, 8],
+            [2, 2],
+            None,
+            &[
+                ("blk.0.ffn_gate_up_exps.weight", &[64, 128, 2], 40, 0),
+                ("blk.0.ffn_down_exps.weight", &[64, 64, 2], 40, 9216),
+                ("blk.1.ffn_gate_up_exps.weight", &[64, 128, 2], 40, 13824),
+                ("blk.1.ffn_down_exps.weight", &[64, 64, 2], 40, 23040),
+                ("output.weight", &[256, 1 << 54], 11, 27648),
+            ],
+        );
+        assert!(ExpertLayout::read(&header, u64::MAX).is_err());
+    }
+
+    #[test]
+    fn rejects_dense_gpu_byte_sum_overflow() {
+        let second = 27648 + 110 * (1u64 << 53);
+        let header = layout_header(
+            64,
+            [8, 8],
+            [2, 2],
+            None,
+            &[
+                ("blk.0.ffn_gate_up_exps.weight", &[64, 128, 2], 40, 0),
+                ("blk.0.ffn_down_exps.weight", &[64, 64, 2], 40, 9216),
+                ("blk.1.ffn_gate_up_exps.weight", &[64, 128, 2], 40, 13824),
+                ("blk.1.ffn_down_exps.weight", &[64, 64, 2], 40, 23040),
+                ("token_embd.weight", &[256, 1 << 53], 11, 27648),
+                ("output.weight", &[256, 1 << 53], 11, second),
+            ],
+        );
+        assert!(ExpertLayout::read(&header, u64::MAX).is_err());
+    }
+
+    #[test]
+    fn rejects_expert_value_count_overflow() {
+        let gate_bytes = 18 * (1u64 << 57);
+        let header = layout_header(
+            64,
+            [8, 8],
+            [2, 2],
+            None,
+            &[
+                ("blk.0.ffn_gate_up_exps.weight", &[64, 1 << 56, 2], 42, 0),
+                (
+                    "blk.0.ffn_down_exps.weight",
+                    &[64, 1 << 56, 2],
+                    42,
+                    gate_bytes,
+                ),
+                (
+                    "blk.1.ffn_gate_up_exps.weight",
+                    &[64, 128, 2],
+                    40,
+                    2 * gate_bytes,
+                ),
+                (
+                    "blk.1.ffn_down_exps.weight",
+                    &[64, 64, 2],
+                    40,
+                    2 * gate_bytes + 9216,
+                ),
+            ],
+        );
+        assert!(ExpertLayout::read(&header, u64::MAX).is_err());
+    }
+
+    #[test]
+    fn rejects_expert_byte_count_overflow() {
+        let gate_bytes = 36 * 240_000_000_000_000_000u64;
+        let header = layout_header(
+            64,
+            [8, 8],
+            [2, 2],
+            None,
+            &[
+                (
+                    "blk.0.ffn_gate_up_exps.weight",
+                    &[64, 120_000_000_000_000_000, 2],
+                    40,
+                    0,
+                ),
+                (
+                    "blk.0.ffn_down_exps.weight",
+                    &[64, 120_000_000_000_000_000, 2],
+                    40,
+                    gate_bytes,
+                ),
+                (
+                    "blk.1.ffn_gate_up_exps.weight",
+                    &[64, 128, 2],
+                    40,
+                    2 * gate_bytes,
+                ),
+                (
+                    "blk.1.ffn_down_exps.weight",
+                    &[64, 64, 2],
+                    40,
+                    2 * gate_bytes + 9216,
+                ),
+            ],
+        );
+        assert!(ExpertLayout::read(&header, u64::MAX).is_err());
+    }
+
+    #[test]
+    fn rejects_kv_head_width_overflow() {
+        let header = layout_header(
+            u32::MAX,
+            [u32::MAX, u32::MAX],
+            [u32::MAX, u32::MAX],
+            Some(u32::MAX),
+            &[
+                ("blk.0.ffn_gate_up_exps.weight", &[64, 128, 2], 40, 0),
+                ("blk.0.ffn_down_exps.weight", &[64, 64, 2], 40, 9216),
+                ("blk.1.ffn_gate_up_exps.weight", &[64, 128, 2], 40, 13824),
+                ("blk.1.ffn_down_exps.weight", &[64, 64, 2], 40, 23040),
+            ],
+        );
+        assert!(ExpertLayout::read(&header, u64::MAX).is_err());
+    }
+
+    #[test]
+    fn malformed_headers_never_panic() {
+        let base = nv4_header();
+        for end in 0..=base.len() {
+            let result = catch_unwind(|| ExpertLayout::read(&base[..end], u64::MAX));
+            assert!(result.is_ok(), "layout panicked at truncation {end}");
+        }
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        for iteration in 0..4096 {
+            let mut bytes = base.clone();
+            let mut next = || {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state
+            };
+            match next() % 4 {
+                0 => {
+                    let at = (next() % (bytes.len() as u64 + 1)) as usize;
+                    bytes.truncate(at);
+                }
+                1 if !bytes.is_empty() => {
+                    let at = (next() % bytes.len() as u64) as usize;
+                    bytes[at] ^= 1 << (next() % 8);
+                }
+                2 if bytes.len() >= 8 => {
+                    let at = (next() % (bytes.len() / 8) as u64) as usize * 8;
+                    let extremes = [0, 1, u32::MAX as u64, u64::MAX, 1 << 40];
+                    let value = extremes[(next() % extremes.len() as u64) as usize];
+                    bytes[at..at + 8].copy_from_slice(&value.to_le_bytes());
+                }
+                _ if !bytes.is_empty() => {
+                    let at = (next() % bytes.len() as u64) as usize;
+                    let span = 1 + (next() % (bytes.len() - at).min(16) as u64) as usize;
+                    for byte in &mut bytes[at..at + span] {
+                        *byte = next() as u8;
+                    }
+                }
+                _ => {}
+            }
+            let result = catch_unwind(|| ExpertLayout::read(&bytes, u64::MAX));
+            assert!(result.is_ok(), "layout panicked at mutation {iteration}");
         }
     }
 
@@ -328,13 +563,13 @@ mod tests {
         for (header, layer) in layout.layers.iter().zip(&model.layers) {
             let bytes = repacked_expert_bytes(
                 layer.gate_up.kind(),
-                layer.gate_up.range().len() / header.experts,
+                layer.gate_up.range().len() as u64 / header.experts as u64,
                 layer.gate_up.rows() / header.experts,
-            ) + repacked_expert_bytes(
+            )? + repacked_expert_bytes(
                 layer.down.kind(),
-                layer.down.range().len() / header.experts,
+                layer.down.range().len() as u64 / header.experts as u64,
                 layer.down.rows() / header.experts,
-            );
+            )?;
             assert_eq!(header.expert_bytes, bytes);
             assert_eq!(header.used, layer.experts_used);
             expert_bytes += bytes * header.experts as u64;

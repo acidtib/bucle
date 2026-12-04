@@ -115,6 +115,10 @@ pub fn parse_header<'a>(bytes: &'a [u8]) -> Result<Header<'a>> {
     );
     let tensor_count = reader.size()?;
     let metadata_count = reader.size()?;
+    ensure!(
+        metadata_count <= reader.0.len() / 13,
+        "truncated GGUF metadata count"
+    );
     let mut metadata = HashMap::new();
     for _ in 0..metadata_count {
         let key = reader.text()?;
@@ -212,6 +216,19 @@ mod tests {
         let message = format!("{error:#}");
         assert!(message.contains("truncated GGUF"), "{message}");
         assert!(message.contains("read GGUF metadata name"), "{message}");
+    }
+
+    #[test]
+    fn rejects_metadata_count_larger_than_the_bytes_left() {
+        let mut bytes = empty(0, 2);
+        key(&mut bytes, "only", 4);
+        bytes.extend(1u32.to_le_bytes());
+        let error = parse_header(&bytes).unwrap_err();
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("truncated GGUF metadata count"),
+            "{message}"
+        );
     }
 
     #[test]
