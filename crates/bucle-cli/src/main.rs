@@ -12,7 +12,7 @@ use bucle_tokens::Sampler;
 use clap::{Args, Parser, Subcommand};
 
 #[derive(Parser)]
-#[command(about = "Inkling 2 Mini inference", version)]
+#[command(about = "Run looped transformers on old GPUs", version)]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -36,8 +36,10 @@ enum Command {
     #[command(hide = true)]
     DoctorWorker(bucle_cli::doctor::WorkerArgs),
     /// Dump one logit row per input token.
+    #[command(hide = true)]
     Logits(Input),
     /// Prefill and append one logit row per decode step.
+    #[command(hide = true)]
     Decode {
         #[command(flatten)]
         input: Input,
@@ -47,6 +49,7 @@ enum Command {
         decode_tokens: DecodeTokens,
     },
     /// Dump hidden-state rows in token order, then visit order.
+    #[command(hide = true)]
     Trace(Input),
     /// Measure prefill and greedy decode without writing logits.
     Bench {
@@ -87,6 +90,7 @@ enum Command {
         draft: bool,
     },
     /// Convert the native checkpoint's NVFP4/MXFP8 experts into a sidecar for --experts.
+    #[command(hide = true)]
     ConvertExperts {
         model: PathBuf,
         /// Directory holding model-00001-of-00001.safetensors.
@@ -94,6 +98,7 @@ enum Command {
         out: PathBuf,
     },
     /// Dump decoded expert weight rows as little-endian F32, for verifying a conversion.
+    #[command(hide = true)]
     ExpertRows {
         model: PathBuf,
         #[arg(long)]
