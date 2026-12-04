@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.1.6](https://github.com/acidtib/bucle/compare/v0.1.5...v0.1.6) (2026-12-04)
+
+
+### Bug Fixes
+
+* hide developer commands from bucle --help ([#228](https://github.com/acidtib/bucle/issues/228)) ([5945544](https://github.com/acidtib/bucle/commit/59455443957d531c45871c8e521decb5e99b81e5))
+* plan the Inkling 2 Mini repositories when bucle plan gets no source ([#225](https://github.com/acidtib/bucle/issues/225)) ([d3dc164](https://github.com/acidtib/bucle/commit/d3dc164b4dce7184a17c812182c766cbc79da6d2))
+
 ## [0.1.5](https://github.com/acidtib/bucle/compare/v0.1.4...v0.1.5) (2026-12-04)
 
 
