@@ -1,0 +1,41 @@
+# Changelog
+
+## [0.1.5](https://github.com/acidtib/bucle/compare/v0.1.4...v0.1.5) (2026-12-04)
+
+
+### Features
+
+* install script and a Quick start that uses it ([#219](https://github.com/acidtib/bucle/issues/219)) ([661a8d8](https://github.com/acidtib/bucle/commit/661a8d8f4a9e653bb774d00e96d6b5c21c8f7afe))
+
+
+### Bug Fixes
+
+* accept every safe GGUF file name in model references ([#192](https://github.com/acidtib/bucle/issues/192)) ([cbab76a](https://github.com/acidtib/bucle/commit/cbab76aac4d43b9c49865ace834926adcf6f74f4))
+* align the NVFP4 factor plane to 4 bytes ([#205](https://github.com/acidtib/bucle/issues/205)) ([fae0bd0](https://github.com/acidtib/bucle/commit/fae0bd06940493ec68bf6236d1b849aa2c637096))
+* apply one primary-GPU VRAM rule in plan and serve ([#210](https://github.com/acidtib/bucle/issues/210)) ([54c062b](https://github.com/acidtib/bucle/commit/54c062b6f0c2084d033bd652c3a4c8e65c4446c6))
+* bound prefix cache reads by the bytes remaining ([#193](https://github.com/acidtib/bucle/issues/193)) ([730c343](https://github.com/acidtib/bucle/commit/730c343f7a0d4f9056c308c64cad814a2fbde6f1))
+* cap --speculate below the verify limit ([#195](https://github.com/acidtib/bucle/issues/195)) ([1a84077](https://github.com/acidtib/bucle/commit/1a840770ae2da973d79d35aea5713655cb3a4c15))
+* count prefill and preload uploads as ready on the first decode token ([#214](https://github.com/acidtib/bucle/issues/214)) ([de8df2e](https://github.com/acidtib/bucle/commit/de8df2e49f88e4ad652a2dd8d1616e2e628fe103))
+* find the cgroup v1 memory limit inside a cgroup namespace ([#207](https://github.com/acidtib/bucle/issues/207)) ([72d6b96](https://github.com/acidtib/bucle/commit/72d6b96680da2d5450b65eeeae3b2626d39d8f3b))
+* harden pool hints, directory modes, DNS timeouts and refusal text ([#204](https://github.com/acidtib/bucle/issues/204)) ([0fbaafe](https://github.com/acidtib/bucle/commit/0fbaafe7d2af5a634b8ee83b36109609fd805a44))
+* include the applied device costs in the prefix cache identity ([#212](https://github.com/acidtib/bucle/issues/212)) ([729a415](https://github.com/acidtib/bucle/commit/729a41518537eac0b92438569cbceaaa073721e1))
+* keep every expert resident and use trimmed budget in the balanced split ([#167](https://github.com/acidtib/bucle/issues/167)) ([ea39c48](https://github.com/acidtib/bucle/commit/ea39c48a1c15e1259649392f1498ed4eecab4734))
+* keep pool join and link services up under idle connections ([#196](https://github.com/acidtib/bucle/issues/196)) ([bdf6357](https://github.com/acidtib/bucle/commit/bdf63575119486667270a859706cec9b5dc75261))
+* let the Windows check reuse the oracle copied from Linux ([#213](https://github.com/acidtib/bucle/issues/213)) ([c344e0f](https://github.com/acidtib/bucle/commit/c344e0fb29a69e8d9aa433f990567033156c3cf8))
+* make the compare_cuda gate checks able to fail and keep the old oracle ([#211](https://github.com/acidtib/bucle/issues/211)) ([d5dc1d6](https://github.com/acidtib/bucle/commit/d5dc1d64ec176d1a5de426d0bb4be3f892839913))
+* make the prefix cache and serve/bench checks fail on mismatch ([#197](https://github.com/acidtib/bucle/issues/197)) ([0d383c3](https://github.com/acidtib/bucle/commit/0d383c363590de7d8d1a5cdebc939dd84594c482))
+* poison the sequence when a prefill chunk fails part way ([#217](https://github.com/acidtib/bucle/issues/217)) ([d2c5711](https://github.com/acidtib/bucle/commit/d2c571119fa9a1535ec562f9e6d4f8f07d2a1129))
+* re-plan the balanced expert split from measured device costs ([#200](https://github.com/acidtib/bucle/issues/200)) ([4fb37ad](https://github.com/acidtib/bucle/commit/4fb37ad53bd4b990c1f97eba1d67273049489b2b))
+* recompute expert cache spare when the K/V loan returns ([#216](https://github.com/acidtib/bucle/issues/216)) ([d7e4927](https://github.com/acidtib/bucle/commit/d7e4927f30f4939bd80a4155014a601afd603ce2))
+* refuse oversized or invalid requests without draining their bodies ([#215](https://github.com/acidtib/bucle/issues/215)) ([1752b7c](https://github.com/acidtib/bucle/commit/1752b7c097139c63a6607be9899c5560a3627258))
+* report cached tokens only when the prefix was loaded ([#194](https://github.com/acidtib/bucle/issues/194)) ([da23f9d](https://github.com/acidtib/bucle/commit/da23f9dde761333916a290ea42c03a3ac4a08d36))
+* size planned expert slots as repacked and reject invalid Q8 K/V widths ([#209](https://github.com/acidtib/bucle/issues/209)) ([861c601](https://github.com/acidtib/bucle/commit/861c6017b1b7fdf0c0e080b478bc435467445890))
+* small bugs in run_tasks, route_table, bench.sh and watch-worker ([#198](https://github.com/acidtib/bucle/issues/198)) ([0785e01](https://github.com/acidtib/bucle/commit/0785e0177db32e54cd87b7f482b1cba94f7d3781))
+* stop the decode miss thread when a visit launch fails ([#220](https://github.com/acidtib/bucle/issues/220)) ([fd98bfc](https://github.com/acidtib/bucle/commit/fd98bfcb07979dc688ed95a22ef8bc4326e64e60))
+* validate draft anchors, keep the trace tap and drafter rewind consistent ([#206](https://github.com/acidtib/bucle/issues/206)) ([4b095bd](https://github.com/acidtib/bucle/commit/4b095bd29dabfb88cafffbfb769d30161386cfed))
+* validate DSpark head counts and saved prefix context at load ([#208](https://github.com/acidtib/bucle/issues/208)) ([4ab8aab](https://github.com/acidtib/bucle/commit/4ab8aab671945046ae51a444a33d4cc20b14dfd3))
+
+
+### Reverts
+
+* restore the AGENTS.md merge rule ([#203](https://github.com/acidtib/bucle/issues/203)) ([4839dd3](https://github.com/acidtib/bucle/commit/4839dd332d2518beddf611fef2301549ee1b8fac))
