@@ -385,27 +385,35 @@ async fn stalled_confirm_times_out_within_accept_timeout() {
             .unwrap()
             .await
             .unwrap();
-        tokio::time::sleep(ACCEPT_TIMEOUT + Duration::from_secs(5)).await;
-        drop(connection);
+        connection.closed().await
     });
     let incoming = timeout(Duration::from_secs(2), owner_endpoint.accept_incoming())
         .await
         .unwrap()
         .unwrap();
     let accepted = timeout(
-        ACCEPT_TIMEOUT + Duration::from_secs(1),
-        owner_endpoint.finish_accept(incoming),
+        Duration::from_secs(2),
+        owner_endpoint.finish_accept_within(incoming, Duration::from_millis(200)),
     )
     .await;
-    client.abort();
     let error = accepted
-        .expect("finish_accept hung past ACCEPT_TIMEOUT waiting on confirm")
+        .expect("finish_accept hung past the confirm timeout")
         .expect_err("finish_accept accepted a stalled confirm");
     assert!(
         error
             .to_string()
             .contains("authentication confirm timed out"),
         "{error}"
+    );
+    let closed = timeout(Duration::from_secs(2), client)
+        .await
+        .expect("server did not close the stalled confirm connection")
+        .unwrap();
+    assert!(
+        closed
+            .to_string()
+            .contains("authentication confirm timed out"),
+        "{closed}"
     );
     let links = owner_endpoint.pool.lock();
     let registered = links

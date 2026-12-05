@@ -229,7 +229,15 @@ impl LinkEndpoint {
     }
 
     pub(crate) async fn finish_accept(&self, incoming: Incoming) -> Result<Link> {
-        let deadline = tokio::time::Instant::now() + ACCEPT_TIMEOUT;
+        self.finish_accept_within(incoming, ACCEPT_TIMEOUT).await
+    }
+
+    pub(crate) async fn finish_accept_within(
+        &self,
+        incoming: Incoming,
+        limit: Duration,
+    ) -> Result<Link> {
+        let deadline = tokio::time::Instant::now() + limit;
         let address = incoming.remote_address();
         let connection = tokio::time::timeout_at(deadline, incoming)
             .await
@@ -350,7 +358,8 @@ impl Link {
             .open_bi()
             .await
             .map_err(|cause| self.error("opening request", cause))?;
-        wire::send(send, message)
+        SendGuard::new(send)
+            .send(message)
             .await
             .map_err(|cause| self.error("sending request", cause))?;
         let message = wire::receive(receive)
@@ -369,7 +378,7 @@ impl Link {
             .map_err(|cause| self.error("accepting request", cause))?;
         Ok(IncomingRequest {
             link: self.clone(),
-            send,
+            send: SendGuard::new(send),
             receive,
         })
     }
@@ -420,9 +429,39 @@ impl Link {
     }
 }
 
+struct SendGuard {
+    stream: SendStream,
+    finished: bool,
+}
+
+impl SendGuard {
+    fn new(stream: SendStream) -> Self {
+        Self {
+            stream,
+            finished: false,
+        }
+    }
+
+    async fn send(mut self, message: &Message) -> std::result::Result<(), String> {
+        wire::send(&mut self.stream, message).await?;
+        self.finished = true;
+        Ok(())
+    }
+}
+
+impl Drop for SendGuard {
+    fn drop(&mut self) {
+        if !self.finished {
+            match self.stream.reset(0u32.into()) {
+                Ok(()) | Err(quinn::ClosedStream { .. }) => {}
+            }
+        }
+    }
+}
+
 pub struct IncomingRequest {
     link: Link,
-    send: SendStream,
+    send: SendGuard,
     receive: RecvStream,
 }
 
@@ -444,13 +483,14 @@ impl IncomingRequest {
 
 pub struct Reply {
     link: Link,
-    send: SendStream,
+    send: SendGuard,
 }
 
 impl Reply {
     pub async fn send(self, message: &Message) -> Result<()> {
         self.link.check_open()?;
-        wire::send(self.send, message)
+        self.send
+            .send(message)
             .await
             .map_err(|cause| self.link.error("sending reply", cause))
     }

@@ -401,6 +401,18 @@ async fn respond_to_probes_within(link: &Link, limit: Duration) -> Result<()> {
     let mut streams = JoinSet::new();
     loop {
         tokio::select! {
+            biased;
+            Some(finished) = streams.join_next(), if !streams.is_empty() => {
+                match finished {
+                    Ok(result) => result?,
+                    Err(error) if error.is_cancelled() => {}
+                    Err(error) => {
+                        return Err(LinkError::Configuration(format!(
+                            "pool probe task failed: {error}"
+                        )));
+                    }
+                }
+            }
             accepted = link.accept_stream() => {
                 let request = accepted?;
                 streams.spawn(async move {
@@ -417,17 +429,6 @@ async fn respond_to_probes_within(link: &Link, limit: Duration) -> Result<()> {
                         Err(_) => Ok(()),
                     }
                 });
-            }
-            Some(finished) = streams.join_next(), if !streams.is_empty() => {
-                match finished {
-                    Ok(result) => result?,
-                    Err(error) if error.is_cancelled() => {}
-                    Err(error) => {
-                        return Err(LinkError::Configuration(format!(
-                            "pool probe task failed: {error}"
-                        )));
-                    }
-                }
             }
         }
     }
