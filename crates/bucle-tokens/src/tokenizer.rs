@@ -16,12 +16,42 @@ use crate::{
 // The pinned llama.cpp maps inkling2 to GPT4O, with ASCII case classes
 // inside the Unicode letter/mark look-aheads.
 const PRETOKENIZER: &str = concat!(
-    r"[^\r\n\p{L}\p{N}]?((?=[\p{L}\p{M}])[^a-z])*",
-    r"((?=[\p{L}\p{M}])[^A-Z])+(?:'(?i:s|t|re|ve|m|ll|d))?",
-    r"|[^\r\n\p{L}\p{N}]?((?=[\p{L}\p{M}])[^a-z])+",
-    r"((?=[\p{L}\p{M}])[^A-Z])*(?:'(?i:s|t|re|ve|m|ll|d))?",
-    r"|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+    r"\A(?:[^\r\n\p{L}\p{N}]?[\p{L}\p{M}--a-z]*",
+    r"[\p{L}\p{M}--A-Z]+(?:'(?i:s|t|re|ve|m|ll|d))?",
+    r"|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}--a-z]+",
+    r"[\p{L}\p{M}--A-Z]*(?:'(?i:s|t|re|ve|m|ll|d))?",
+    r"|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+)"
 );
+
+fn split_text<'r, 't>(
+    split: &'r Regex,
+    mut text: &'t str,
+) -> impl Iterator<Item = Result<&'t str>> + use<'r, 't> {
+    std::iter::from_fn(move || {
+        if text.is_empty() {
+            return None;
+        }
+        let rest = std::mem::take(&mut text);
+        Some((|| {
+            let fragment = split
+                .find(rest)
+                .context("Inkling 2 pre-tokenizer")?
+                .context("pre-tokenizer skipped input")?;
+            let mut end = fragment.end();
+            if end < rest.len()
+                && let Some((offset, last)) = fragment.as_str().char_indices().next_back()
+                && offset > 0
+                && last.is_whitespace()
+                && !matches!(last, '\r' | '\n')
+            {
+                end = offset;
+            }
+            let (piece, remaining) = rest.split_at_checked(end).context("invalid split offset")?;
+            text = remaining;
+            Ok(piece)
+        })())
+    })
+}
 
 #[derive(Clone, Copy)]
 struct Merge {
@@ -235,14 +265,9 @@ impl Tokenizer {
     }
 
     fn encode_text(&self, text: &str, ids: &mut Vec<usize>) -> Result<()> {
-        let mut end = 0;
-        for fragment in self.split.find_iter(text) {
-            let fragment = fragment.context("Inkling 2 pre-tokenizer")?;
-            ensure!(fragment.start() == end, "pre-tokenizer skipped input");
-            self.encode_piece(fragment.as_str().as_bytes(), ids)?;
-            end = fragment.end();
+        for fragment in split_text(&self.split, text) {
+            self.encode_piece(fragment?.as_bytes(), ids)?;
         }
-        ensure!(end == text.len(), "pre-tokenizer skipped trailing input");
         Ok(())
     }
 
@@ -320,6 +345,101 @@ mod tests {
 
     use super::*;
     use crate::ChatTemplate;
+
+    const OLD_PRETOKENIZER: &str = concat!(
+        r"[^\r\n\p{L}\p{N}]?((?=[\p{L}\p{M}])[^a-z])*",
+        r"((?=[\p{L}\p{M}])[^A-Z])+(?:'(?i:s|t|re|ve|m|ll|d))?",
+        r"|[^\r\n\p{L}\p{N}]?((?=[\p{L}\p{M}])[^a-z])+",
+        r"((?=[\p{L}\p{M}])[^A-Z])*(?:'(?i:s|t|re|ve|m|ll|d))?",
+        r"|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+    );
+
+    #[test]
+    fn pretokenizer_handles_long_uppercase_run() -> Result<()> {
+        let split = Regex::new(PRETOKENIZER)?;
+        let input = "A".repeat(1_100_000);
+        assert_eq!(
+            split_text(&split, &input).collect::<Result<String>>()?,
+            input
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn pretokenizer_handles_other_long_runs() -> Result<()> {
+        let split = Regex::new(PRETOKENIZER)?;
+        for input in [
+            "ÉéΩωЯя中א\u{0301}".repeat(100_000),
+            "1٢Ⅲ".repeat(185_000),
+            "\t ".repeat(550_000),
+            format!("{}x", "\u{2003}".repeat(370_000)),
+            "!".repeat(1_100_000),
+        ] {
+            assert!(input.len() > 1 << 20);
+            assert_eq!(
+                split_text(&split, &input).collect::<Result<String>>()?,
+                input
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn pretokenizer_matches_old_pattern() -> Result<()> {
+        let split = Regex::new(PRETOKENIZER)?;
+        let old = Regex::new(OLD_PRETOKENIZER)?;
+        let compare = |input: &str| -> Result<()> {
+            let expected = old
+                .find_iter(input)
+                .map(|fragment| fragment.map(|fragment| fragment.as_str()))
+                .collect::<fancy_regex::Result<Vec<_>>>()?;
+            assert_eq!(
+                split_text(&split, input).collect::<Result<Vec<_>>>()?,
+                expected,
+                "{input:?}"
+            );
+            Ok(())
+        };
+        for input in [
+            "",
+            "DON'T",
+            "'S",
+            "HTTPServer",
+            "camelCase",
+            " \n\n  x",
+            "trailing whitespace \t\u{2003}",
+            "we's n't we're we've I'm I'll I'd",
+            "WE'S N'T WE'RE WE'VE I'M I'LL I'D",
+            "a'ſ ABC'ſ a'ReX",
+            " !/\r\n/  \t\n \r\u{2003}x",
+            " 123456 ١٢٣٤Ⅲ",
+            "a\u{2003}\u{00A0}1  \u{0085}!",
+            "\u{0301}aA\u{0301}Aé中Аא",
+            "   \u{0301}\u{0301}A",
+            "x\u{2003}🙂👩\u{200D}💻",
+        ] {
+            compare(input)?;
+        }
+
+        let alphabet: Vec<_> =
+            "ABSTREVMLDabstrevmld093٢ \t\r\n''/!?.,\u{0301}ÉéΩωЯя中🙂א\u{2003}\u{00A0}"
+                .chars()
+                .collect();
+        let mut seed = 0x36a2_890d_f576_c41bu64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed as usize
+        };
+        for length in (0..=64).cycle().take(6_500) {
+            let input: String = (0..length)
+                .map(|_| alphabet[next() % alphabet.len()])
+                .collect();
+            compare(&input)?;
+        }
+        Ok(())
+    }
 
     #[test]
     #[ignore = "requires the Inkling 2 Mini GGUF"]
