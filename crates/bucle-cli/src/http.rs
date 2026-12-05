@@ -51,7 +51,7 @@ impl ChatRequest {
         if let Api::Anthropic = api {
             messages = from_anthropic(messages)?;
             ensure!(!messages.is_empty(), "messages must not be empty");
-            if let Some(content) = body.remove("system") {
+            if let Some(content) = body.remove("system").filter(|value| !value.is_null()) {
                 messages.insert(0, json!({"role": "system", "content": content}));
             }
         } else {
@@ -102,6 +102,15 @@ impl ChatRequest {
             }
         }
         unsupported_controls(body, api)?;
+        let mut effort = body
+            .remove("reasoning_effort")
+            .filter(|value| !value.is_null());
+        if let Api::Anthropic = api
+            && effort.is_none()
+            && let Some(thinking) = body.remove("thinking").filter(|value| !value.is_null())
+        {
+            effort = thinking_effort(&thinking)?;
+        }
         let stops = match body.remove(match api {
             Api::OpenAi => "stop",
             Api::Anthropic => "stop_sequences",
@@ -142,9 +151,10 @@ impl ChatRequest {
             min_p: float("min_p", 0.0)?,
             seed: number("seed")?.unwrap_or_else(|| RandomState::new().hash_one(())),
         };
-        let stream = body.get("stream").map_or(Ok(false), |value| {
-            value.as_bool().context("stream must be boolean")
-        })?;
+        let stream = match body.get("stream") {
+            None | Some(Value::Null) => false,
+            Some(value) => value.as_bool().context("stream must be boolean")?,
+        };
         let include_usage = match body
             .get("stream_options")
             .and_then(|options| options.get("include_usage"))
@@ -167,7 +177,7 @@ impl ChatRequest {
         Ok(Self {
             messages: Value::Array(messages),
             tools,
-            effort: body.remove("reasoning_effort"),
+            effort,
             options: Options {
                 max_tokens: limit,
                 sampling,
@@ -217,7 +227,7 @@ fn from_anthropic(messages: Vec<Value>) -> Result<Vec<Value>> {
                 Some("tool_result") => converted.push(json!({
                     "role": "tool",
                     "tool_call_id": block.get("tool_use_id"),
-                    "content": tool_result_text(block)?,
+                    "content": tool_result_content(block)?,
                 })),
                 other => bail!("unsupported Anthropic content block {}", other.unwrap_or("without a type")),
             }
@@ -238,6 +248,38 @@ fn from_anthropic(messages: Vec<Value>) -> Result<Vec<Value>> {
         converted.push(Value::Object(fields));
     }
     Ok(converted)
+}
+
+fn tool_result_content(block: &Value) -> Result<Value> {
+    let error = match block.get("is_error") {
+        None => false,
+        Some(Value::Bool(error)) => *error,
+        Some(_) => bail!("is_error must be boolean"),
+    };
+    let content = tool_result_text(block)?;
+    if !error {
+        return Ok(content);
+    }
+    match content {
+        Value::String(text) => Ok(json!(format!("Error: {text}"))),
+        Value::Array(mut parts) => {
+            match parts.first_mut() {
+                Some(part) => {
+                    let text = part
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .context("invalid tool result text")?;
+                    let text = json!(format!("Error: {text}"));
+                    part.as_object_mut()
+                        .context("invalid tool result content")?
+                        .insert("text".to_owned(), text);
+                }
+                None => parts.push(json!({"type": "text", "text": "Error: "})),
+            }
+            Ok(Value::Array(parts))
+        }
+        _ => bail!("invalid tool result content"),
+    }
 }
 
 fn tool_result_text(block: &Value) -> Result<Value> {
@@ -800,6 +842,25 @@ fn unsupported_controls(body: &Map<String, Value>, api: Api) -> Result<()> {
     Ok(())
 }
 
+fn thinking_effort(thinking: &Value) -> Result<Option<Value>> {
+    let kind = thinking
+        .get("type")
+        .and_then(Value::as_str)
+        .with_context(|| format!("thinking must have a string type: {thinking}"))?;
+    match kind {
+        "disabled" => Ok(Some(json!("none"))),
+        "enabled" => {
+            ensure!(
+                thinking.get("budget_tokens").is_some_and(Value::is_u64),
+                "thinking.budget_tokens must be a nonnegative integer"
+            );
+            Ok(None)
+        }
+        "adaptive" => Ok(None),
+        other => bail!("unsupported thinking type {other}; use disabled, enabled or adaptive"),
+    }
+}
+
 fn error_body(api: Api, code: u16, message: &str) -> Value {
     let kind = match (api, code) {
         (Api::Anthropic, 413) => "request_too_large",
@@ -891,6 +952,11 @@ impl Reply {
             }
             Api::Anthropic => {
                 let mut content = Vec::new();
+                if !result.reasoning.is_empty() {
+                    content.push(json!({
+                        "type": "thinking", "thinking": result.reasoning, "signature": ""
+                    }));
+                }
                 if !result.answer.is_empty() || calls.is_empty() {
                     content.push(json!({"type": "text", "text": result.answer}));
                 }
@@ -952,6 +1018,7 @@ impl Reply {
                 event(sender, None, self.chunk(delta, None))
             }
             Api::Anthropic if channel == Channel::Answer => {
+                sender.close_thinking()?;
                 let index = sender.open_text()?;
                 event(
                     sender,
@@ -961,7 +1028,18 @@ impl Reply {
                     }),
                 )
             }
-            Api::Anthropic => Ok(()),
+            Api::Anthropic => {
+                sender.close_text()?;
+                let index = sender.open_thinking()?;
+                event(
+                    sender,
+                    Some("content_block_delta"),
+                    json!({
+                        "type": "content_block_delta", "index": index,
+                        "delta": {"type": "thinking_delta", "thinking": text}
+                    }),
+                )
+            }
         }
     }
 
@@ -979,6 +1057,7 @@ impl Reply {
                 )
             }
             Api::Anthropic => {
+                sender.close_thinking()?;
                 sender.close_text()?;
                 let block = sender.blocks;
                 sender.blocks += 1;
@@ -1022,6 +1101,7 @@ impl Reply {
                 sender.send("data: [DONE]\n\n")
             }
             Api::Anthropic => {
+                sender.close_thinking()?;
                 // Clients expect at least one content block.
                 if sender.blocks == 0 {
                     sender.open_text()?;
@@ -1060,6 +1140,7 @@ fn stream_request(
         writer,
         blocks: 0,
         text: None,
+        thinking: None,
     };
     // tiny_http's response reader buffers output. Flush each chunk explicitly
     // so a client sees short deltas before the end of generation.
@@ -1094,6 +1175,7 @@ struct Events {
     blocks: usize,
     /// The index of the open Anthropic text block.
     text: Option<usize>,
+    thinking: Option<usize>,
 }
 
 impl Events {
@@ -1127,11 +1209,48 @@ impl Events {
         }
         Ok(())
     }
+
+    fn open_thinking(&mut self) -> Result<usize> {
+        if let Some(index) = self.thinking {
+            return Ok(index);
+        }
+        let index = self.blocks;
+        self.blocks += 1;
+        self.thinking = Some(index);
+        let start = json!({
+            "type": "content_block_start", "index": index,
+            "content_block": {"type": "thinking", "thinking": "", "signature": ""}
+        });
+        event(self, Some("content_block_start"), start)?;
+        Ok(index)
+    }
+
+    fn close_thinking(&mut self) -> Result<()> {
+        if let Some(index) = self.thinking.take() {
+            event(
+                self,
+                Some("content_block_delta"),
+                json!({
+                    "type": "content_block_delta", "index": index,
+                    "delta": {"type": "signature_delta", "signature": ""}
+                }),
+            )?;
+            event(
+                self,
+                Some("content_block_stop"),
+                json!({"type": "content_block_stop", "index": index}),
+            )?;
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::io::Cursor;
+    use std::{
+        io::Cursor,
+        sync::{Arc, Mutex},
+    };
 
     use super::*;
 
@@ -1141,6 +1260,247 @@ mod tests {
             body.extend(fields);
         }
         ChatRequest::parse(body, api)
+    }
+
+    #[derive(Clone)]
+    struct Capture(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for Capture {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0
+                .lock()
+                .map_err(|_| io::Error::other("capture is poisoned"))?
+                .extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn sse_events(bytes: &[u8]) -> Result<Vec<(String, Value)>> {
+        let text = std::str::from_utf8(bytes).context("stream is not UTF-8")?;
+        let mut name = String::new();
+        let mut events = Vec::new();
+        for line in text.lines() {
+            if let Some(event) = line.strip_prefix("event: ") {
+                name = event.to_owned();
+            } else if let Some(data) = line.strip_prefix("data: ") {
+                events.push((std::mem::take(&mut name), serde_json::from_str(data)?));
+            }
+        }
+        Ok(events)
+    }
+
+    #[test]
+    fn stream_null_and_anthropic_system_null_are_accepted() -> Result<()> {
+        let parsed = request(Api::OpenAi, json!({"stream": null}))?;
+        assert!(!parsed.stream);
+        let anthropic = request(Api::Anthropic, json!({"system": null}))?;
+        let messages = anthropic.messages.as_array().unwrap();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0]["role"], "user");
+        Ok(())
+    }
+
+    #[test]
+    fn anthropic_reply_includes_reasoning() {
+        let reply = Reply {
+            api: Api::Anthropic,
+            stamp: 0,
+            id: "msg_1".into(),
+            serial: "1".into(),
+            prompt: 4,
+            include_usage: false,
+        };
+        let completion = Completion {
+            reasoning: "step by step".into(),
+            answer: "42".into(),
+            tool_calls: Vec::new(),
+            stop: None,
+            length_limited: false,
+            generated: 5,
+            cached_prompt: 0,
+            rejected_tool_blocks: Vec::new(),
+        };
+        let response = reply.response(&completion);
+        let content = response["content"].as_array().unwrap();
+        assert!(
+            content
+                .iter()
+                .any(|block| block["type"] == "thinking" && block["thinking"] == "step by step"),
+            "{content:?}"
+        );
+    }
+
+    #[test]
+    fn anthropic_stream_sends_thinking_before_text_and_tools() -> Result<()> {
+        let reply = Reply {
+            api: Api::Anthropic,
+            stamp: 0,
+            id: "msg_1".into(),
+            serial: "1".into(),
+            prompt: 4,
+            include_usage: false,
+        };
+        let completion = Completion {
+            reasoning: "step by step".into(),
+            answer: "42".into(),
+            tool_calls: vec![ToolCall {
+                name: "forecast".into(),
+                arguments: json!({}),
+            }],
+            stop: None,
+            length_limited: false,
+            generated: 7,
+            cached_prompt: 0,
+            rejected_tool_blocks: Vec::new(),
+        };
+        let output = Arc::new(Mutex::new(Vec::new()));
+        let mut sender = Events {
+            writer: Box::new(Capture(output.clone())),
+            blocks: 0,
+            text: None,
+            thinking: None,
+        };
+        reply.start(&mut sender)?;
+        reply.text(&mut sender, Channel::Reasoning, "step ")?;
+        reply.text(&mut sender, Channel::Reasoning, "by step")?;
+        reply.text(&mut sender, Channel::Answer, "42")?;
+        reply.tool(&mut sender, 0, &completion.tool_calls[0])?;
+        reply.finish(&mut sender, &completion)?;
+        sender.writer.flush()?;
+        let bytes = output.lock().expect("capture").clone();
+        let events = sse_events(&bytes)?;
+        let sequence: Vec<_> = events
+            .iter()
+            .map(|(name, value)| {
+                value["delta"]["type"]
+                    .as_str()
+                    .map_or_else(|| name.clone(), |delta| format!("{name}:{delta}"))
+            })
+            .collect();
+        assert_eq!(
+            sequence,
+            [
+                "message_start",
+                "content_block_start",
+                "content_block_delta:thinking_delta",
+                "content_block_delta:thinking_delta",
+                "content_block_delta:signature_delta",
+                "content_block_stop",
+                "content_block_start",
+                "content_block_delta:text_delta",
+                "content_block_stop",
+                "content_block_start",
+                "content_block_delta:input_json_delta",
+                "content_block_stop",
+                "message_delta",
+                "message_stop",
+            ]
+        );
+        let values: Vec<_> = events.iter().map(|(_, value)| value).collect();
+        assert_eq!(values[1]["index"], 0);
+        assert_eq!(
+            values[1]["content_block"],
+            json!({"type": "thinking", "thinking": "", "signature": ""})
+        );
+        assert_eq!(values[2]["index"], 0);
+        assert_eq!(values[2]["delta"]["thinking"], "step ");
+        assert_eq!(values[3]["index"], 0);
+        assert_eq!(values[3]["delta"]["thinking"], "by step");
+        assert_eq!(values[4]["index"], 0);
+        assert_eq!(values[4]["delta"]["signature"], "");
+        assert_eq!(values[5]["index"], 0);
+        assert_eq!(values[6]["index"], 1);
+        assert_eq!(values[6]["content_block"]["type"], "text");
+        assert_eq!(values[7]["index"], 1);
+        assert_eq!(values[7]["delta"]["text"], "42");
+        assert_eq!(values[8]["index"], 1);
+        assert_eq!(values[9]["index"], 2);
+        assert_eq!(values[9]["content_block"]["type"], "tool_use");
+        assert_eq!(values[10]["index"], 2);
+        assert_eq!(values[11]["index"], 2);
+        assert_eq!(values[12]["delta"]["stop_reason"], "tool_use");
+        assert_eq!(values[12]["usage"]["output_tokens"], 7);
+        Ok(())
+    }
+
+    #[test]
+    fn anthropic_thinking_controls_map_to_effort() -> Result<()> {
+        assert_eq!(
+            request(Api::Anthropic, json!({"thinking": {"type": "disabled"}}))?.effort,
+            Some(json!("none"))
+        );
+        assert_eq!(
+            request(
+                Api::Anthropic,
+                json!({"thinking": {"type": "enabled", "budget_tokens": 1024}})
+            )?
+            .effort,
+            None
+        );
+        assert_eq!(
+            request(Api::Anthropic, json!({"thinking": {"type": "adaptive"}}))?.effort,
+            None
+        );
+        assert_eq!(
+            request(
+                Api::Anthropic,
+                json!({"thinking": {"type": "disabled"}, "reasoning_effort": "high"})
+            )?
+            .effort,
+            Some(json!("high"))
+        );
+        let error = request(Api::Anthropic, json!({"thinking": {"type": "sometimes"}}))
+            .err()
+            .map(|error| error.to_string());
+        assert!(
+            error
+                .as_deref()
+                .is_some_and(|error| error.contains("thinking")),
+            "{error:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn anthropic_tool_result_errors_are_prefixed_and_validated() -> Result<()> {
+        let tool_result = |is_error: Value| {
+            let mut block = json!({
+                "type": "tool_result", "tool_use_id": "toolu_1", "content": "boom"
+            });
+            block
+                .as_object_mut()
+                .expect("tool result")
+                .insert("is_error".to_owned(), is_error);
+            request(
+                Api::Anthropic,
+                json!({"messages": [{"role": "user", "content": [block]}]}),
+            )
+        };
+        let parsed = tool_result(json!(true))?;
+        assert_eq!(parsed.messages[0]["role"], "tool");
+        assert_eq!(parsed.messages[0]["content"], "Error: boom");
+        assert_eq!(tool_result(json!(false))?.messages[0]["content"], "boom");
+        let parsed = request(
+            Api::Anthropic,
+            json!({"messages": [{"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "toolu_1", "content": "boom"}
+            ]}]}),
+        )?;
+        assert_eq!(parsed.messages[0]["content"], "boom");
+        let error = tool_result(json!("yes"))
+            .err()
+            .map(|error| error.to_string());
+        assert!(
+            error
+                .as_deref()
+                .is_some_and(|error| error.contains("is_error")),
+            "{error:?}"
+        );
+        Ok(())
     }
 
     #[test]
