@@ -20,6 +20,7 @@ use sha2::{Digest, Sha256};
 
 const MAGIC: &[u8; 8] = b"BUCLEPF2";
 const TRAILER: &[u8; 8] = b"BUCLEEND";
+const FIXED_BYTES: u64 = MAGIC.len() as u64 + 32 + 8 + 8 + 8 + 8 + 32 + TRAILER.len() as u64 + 8;
 const EXTENSION: &str = "prefix";
 /// Shorter prefixes are cheap to prefill and not worth a file.
 pub(crate) const MIN_TOKENS: usize = 64;
@@ -188,8 +189,9 @@ impl PrefixCache {
     }
 
     /// Writes `state` for `tokens` in the background, unless a file already exists.
-    pub fn admits(&self, bytes: u64) -> bool {
-        bytes <= self.max_bytes
+    pub fn admits(&self, tokens: &[usize], shape: &[u64], payload_bytes: u64) -> bool {
+        serialized_bytes(tokens.len(), shape.len(), 0, payload_bytes)
+            .is_some_and(|size| size <= self.max_bytes)
     }
 
     pub fn discard(&mut self, tokens: &[usize], shape: &[u64]) {
@@ -208,12 +210,19 @@ impl PrefixCache {
         if path.exists() {
             return;
         }
-        let size = state.blobs.iter().map(|blob| blob.len() as u64).sum();
-        if !self.admits(size) {
+        let Some(size) = state_file_bytes(&tokens, &state) else {
+            eprintln!(
+                "prefix cache: {} tokens exceed the {} MiB budget; not saved",
+                tokens.len(),
+                self.max_bytes >> 20
+            );
+            return;
+        };
+        if size > self.max_bytes {
             eprintln!(
                 "prefix cache: {} tokens need {} MiB, over the {} MiB budget; not saved",
                 tokens.len(),
-                size >> 20,
+                size.div_ceil(1 << 20),
                 self.max_bytes >> 20
             );
             return;
@@ -223,16 +232,22 @@ impl PrefixCache {
         let target = path.clone();
         let handle = thread::spawn(move || {
             let start = Instant::now();
-            match write_file(&path, &identity, &tokens, &state) {
-                Ok(bytes) => eprintln!(
-                    "prefix cache: saved {} tokens ({} MiB) in {:.2} s",
-                    tokens.len(),
-                    bytes >> 20,
-                    start.elapsed().as_secs_f64()
-                ),
-                Err(error) => eprintln!("prefix cache: could not save: {error:#}"),
-            }
-            if let Err(error) = evict(&dir, max_bytes) {
+            let saved = match write_file(&path, &identity, &tokens, &state) {
+                Ok(bytes) => {
+                    eprintln!(
+                        "prefix cache: saved {} tokens ({} MiB) in {:.2} s",
+                        tokens.len(),
+                        bytes >> 20,
+                        start.elapsed().as_secs_f64()
+                    );
+                    Some(path.as_path())
+                }
+                Err(error) => {
+                    eprintln!("prefix cache: could not save: {error:#}");
+                    None
+                }
+            };
+            if let Err(error) = evict(&dir, max_bytes, saved) {
                 eprintln!("prefix cache: could not trim {}: {error:#}", dir.display());
             }
         });
@@ -269,6 +284,30 @@ fn drop_cached_pages(file: &File) {
     }
     #[cfg(not(unix))]
     let _ = file;
+}
+
+fn serialized_bytes(tokens: usize, shape: usize, blobs: usize, payload_bytes: u64) -> Option<u64> {
+    let token_bytes = u64::try_from(tokens).ok()?.checked_mul(4)?;
+    let shape_bytes = u64::try_from(shape).ok()?.checked_mul(8)?;
+    let blob_headers = u64::try_from(blobs).ok()?.checked_mul(8)?;
+    FIXED_BYTES
+        .checked_add(token_bytes)?
+        .checked_add(shape_bytes)?
+        .checked_add(blob_headers)?
+        .checked_add(payload_bytes)
+}
+
+fn state_file_bytes(tokens: &[usize], state: &PrefixState) -> Option<u64> {
+    let mut payload_bytes = 0u64;
+    for blob in &state.blobs {
+        payload_bytes = payload_bytes.checked_add(u64::try_from(blob.len()).ok()?)?;
+    }
+    serialized_bytes(
+        tokens.len(),
+        state.shape.len(),
+        state.blobs.len(),
+        payload_bytes,
+    )
 }
 
 fn write_file(
@@ -461,7 +500,8 @@ fn read_file(path: &Path, identity: &[u8; 32], tokens: &[usize]) -> Result<Prefi
 }
 
 /// Removes the least recently used files until the directory fits `max_bytes`.
-fn evict(dir: &Path, max_bytes: u64) -> Result<()> {
+fn evict(dir: &Path, max_bytes: u64, keep: Option<&Path>) -> Result<()> {
+    let keep = keep.and_then(Path::file_name);
     let mut files = Vec::new();
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
@@ -474,12 +514,13 @@ fn evict(dir: &Path, max_bytes: u64) -> Result<()> {
                 Err(error) if error.kind() == ErrorKind::NotFound => continue,
                 metadata => metadata?,
             };
-            files.push((metadata.modified()?, metadata.len(), path));
+            let preserve = keep.is_some_and(|name| path.file_name() == Some(name));
+            files.push((preserve, metadata.modified()?, metadata.len(), path));
         }
     }
     files.sort();
-    let mut total: u64 = files.iter().map(|(_, len, _)| len).sum();
-    for (_, len, path) in files {
+    let mut total: u64 = files.iter().map(|(_, _, len, _)| len).sum();
+    for (_, _, len, path) in files {
         if total <= max_bytes {
             break;
         }
@@ -755,10 +796,118 @@ mod tests {
             blobs: vec![vec![0; 2 << 20]],
             ..state()
         };
-        assert!(!cache.admits(2 << 20));
+        assert!(!cache.admits(&[1, 2, 3], &large.shape, 2 << 20));
         cache.store(vec![1, 2, 3], large);
         assert!(cache.writer.is_none());
         assert!(!cache.path(&[1, 2, 3], &state().shape).exists());
+        fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn admitted_state_at_the_budget_survives_its_own_eviction() -> Result<()> {
+        let dir = temp_dir("budget-exact")?;
+        let budget = 1u64 << 20;
+        let mut cache = cache(&dir, 1)?;
+        let tokens = vec![1, 2, 3];
+        let shape = state().shape;
+        let path = cache.path(&tokens, &shape);
+
+        let raw_budget = PrefixState {
+            position: tokens.len(),
+            shape: shape.clone(),
+            blobs: vec![vec![0xab; budget as usize]],
+        };
+        assert!(!cache.admits(&tokens, &shape, budget));
+        cache.store(tokens.clone(), raw_budget);
+        assert!(cache.writer.is_none());
+        assert!(!path.exists());
+
+        let overhead = serialized_bytes(tokens.len(), shape.len(), 3, 0).context("overhead")?;
+        let payload = usize::try_from(budget - overhead)?;
+        let over_by_one = PrefixState {
+            position: tokens.len(),
+            shape: shape.clone(),
+            blobs: vec![vec![1; 10], Vec::new(), vec![2; payload - 9]],
+        };
+        assert_eq!(state_file_bytes(&tokens, &over_by_one), Some(budget + 1));
+        assert!(cache.admits(&tokens, &shape, (payload + 1) as u64));
+        cache.store(tokens.clone(), over_by_one);
+        assert!(cache.writer.is_none());
+        assert!(!path.exists());
+
+        let exact = PrefixState {
+            position: tokens.len(),
+            shape: shape.clone(),
+            blobs: vec![vec![1; 10], Vec::new(), vec![2; payload - 10]],
+        };
+        assert_eq!(state_file_bytes(&tokens, &exact), Some(budget));
+        assert!(cache.admits(&tokens, &shape, payload as u64));
+        let expected_blobs = exact.blobs.clone();
+        cache.store(tokens.clone(), exact);
+        assert!(cache.writer.is_some());
+        cache.wait_for_writer();
+        assert!(path.exists());
+        assert_eq!(fs::metadata(&path)?.len(), budget);
+        let loaded = cache.load(&tokens, &shape).context("exact budget state")?;
+        assert_eq!(loaded.blobs, expected_blobs);
+        fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn serialized_size_matches_written_file_and_rejects_overflow() -> Result<()> {
+        let dir = temp_dir("size")?;
+        let cache = cache(&dir, 64)?;
+        let cases = [
+            (
+                Vec::new(),
+                PrefixState {
+                    position: 0,
+                    shape: Vec::new(),
+                    blobs: Vec::new(),
+                },
+            ),
+            (vec![1, 2, 3], state()),
+            (
+                vec![42; 17],
+                PrefixState {
+                    position: 17,
+                    shape: vec![1, 2, 3, 4, 5],
+                    blobs: vec![Vec::new(), vec![7; 33], vec![8; 99], vec![9; 1]],
+                },
+            ),
+        ];
+        for (index, (tokens, sample)) in cases.iter().enumerate() {
+            let path = dir.join(format!("case-{index}.prefix"));
+            let written = write_file(&path, &cache.identity, tokens, sample)?;
+            assert_eq!(state_file_bytes(tokens, sample), Some(written));
+            assert_eq!(fs::metadata(&path)?.len(), written);
+        }
+        assert_eq!(serialized_bytes(1, 1, 1, u64::MAX), None);
+        let huge = PrefixCache {
+            dir: dir.join("huge"),
+            max_bytes: u64::MAX,
+            identity: cache.identity,
+            writer: None,
+        };
+        assert!(!huge.admits(&[1, 2, 3], &[1, 3, 64], u64::MAX));
+        let mut zero = PrefixCache {
+            dir: dir.join("zero"),
+            max_bytes: 0,
+            identity: cache.identity,
+            writer: None,
+        };
+        assert!(!zero.admits(&[], &[], 0));
+        zero.store(
+            Vec::new(),
+            PrefixState {
+                position: 0,
+                shape: Vec::new(),
+                blobs: Vec::new(),
+            },
+        );
+        assert!(zero.writer.is_none());
         fs::remove_dir_all(&dir)?;
         Ok(())
     }
@@ -776,9 +925,46 @@ mod tests {
             .open(&old)?
             .set_modified(SystemTime::UNIX_EPOCH)?;
         fs::write(&new, vec![0; 700 << 10])?;
-        evict(&cache_dir, 1 << 20)?;
+        evict(&cache_dir, 1 << 20, None)?;
         assert!(!old.exists());
         assert!(new.exists());
+        fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn eviction_preserves_newly_saved_file_with_equal_timestamps() -> Result<()> {
+        let dir = temp_dir("evict-keep")?;
+        let cache_dir = dir.join("cache");
+        fs::create_dir_all(&cache_dir)?;
+        let existing = cache_dir.join("zzz.prefix");
+        let fresh = cache_dir.join("aaa.prefix");
+        let now = SystemTime::now();
+        for path in [&existing, &fresh] {
+            fs::write(path, vec![0; 700 << 10])?;
+            File::options().append(true).open(path)?.set_modified(now)?;
+        }
+        evict(&cache_dir, 1 << 20, Some(&fresh))?;
+        assert!(!existing.exists());
+        assert!(fresh.exists());
+
+        let mut cache = cache(&dir, 1)?;
+        let stale = dir.join("cache/stale.prefix");
+        fs::write(&stale, vec![0; 512 << 10])?;
+        let tokens = vec![9, 8, 7];
+        let shape = state().shape;
+        let overhead = serialized_bytes(tokens.len(), shape.len(), 1, 0).context("overhead")?;
+        let exact = PrefixState {
+            position: tokens.len(),
+            shape: shape.clone(),
+            blobs: vec![vec![5; usize::try_from((1u64 << 20) - overhead)?]],
+        };
+        let target = cache.path(&tokens, &shape);
+        cache.store(tokens.clone(), exact);
+        cache.wait_for_writer();
+        assert!(!stale.exists());
+        assert!(target.exists());
+        assert!(cache.load(&tokens, &shape).is_some());
         fs::remove_dir_all(&dir)?;
         Ok(())
     }
