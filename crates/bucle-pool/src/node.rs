@@ -13,6 +13,7 @@ use crate::{NodeId, VerifiedMembership};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const PROFILE_TIMEOUT: Duration = Duration::from_secs(4);
+const PROBE_STREAM_TIMEOUT: Duration = Duration::from_secs(10);
 const ONCE_WINDOW: Duration = Duration::from_secs(8);
 const RETRY_INITIAL: Duration = Duration::from_millis(500);
 const RETRY_LIMIT: Duration = Duration::from_secs(30);
@@ -393,13 +394,42 @@ async fn serve_link(link: Link, send: mpsc::Sender<Event>) {
 }
 
 async fn respond_to_probes(link: &Link) -> Result<()> {
+    respond_to_probes_within(link, PROBE_STREAM_TIMEOUT).await
+}
+
+async fn respond_to_probes_within(link: &Link, limit: Duration) -> Result<()> {
+    let mut streams = JoinSet::new();
     loop {
-        let (message, reply) = link.accept_request().await?;
-        let response = match message {
-            Message::Ping(bytes) => Message::Pong(bytes),
-            _ => Message::Error("pool node only answers link probes".into()),
-        };
-        reply.send(&response).await?;
+        tokio::select! {
+            accepted = link.accept_stream() => {
+                let request = accepted?;
+                streams.spawn(async move {
+                    let respond = async {
+                        let (message, reply) = request.receive().await?;
+                        let response = match message {
+                            Message::Ping(bytes) => Message::Pong(bytes),
+                            _ => Message::Error("pool node only answers link probes".into()),
+                        };
+                        reply.send(&response).await
+                    };
+                    match timeout(limit, respond).await {
+                        Ok(result) => result,
+                        Err(_) => Ok(()),
+                    }
+                });
+            }
+            Some(finished) = streams.join_next(), if !streams.is_empty() => {
+                match finished {
+                    Ok(result) => result?,
+                    Err(error) if error.is_cancelled() => {}
+                    Err(error) => {
+                        return Err(LinkError::Configuration(format!(
+                            "pool probe task failed: {error}"
+                        )));
+                    }
+                }
+            }
+        }
     }
 }
 

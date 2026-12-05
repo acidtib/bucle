@@ -497,3 +497,104 @@ async fn stalled_handshake_does_not_block_other_links() {
     drop(release);
     client.join().unwrap();
 }
+
+#[tokio::test]
+async fn stalled_probe_stream_does_not_block_later_probes() {
+    let owner_id = NodeIdentity::generate().unwrap();
+    let member_id = NodeIdentity::generate().unwrap();
+    let mut owner = OwnerState::create(&owner_id, "owner", Vec::new(), "127.0.0.1:7741").unwrap();
+    let token = owner.issue_token(0, 10, 1).unwrap();
+    let nonce = generate_nonce().unwrap();
+    let request = JoinRequest::new(&token, nonce, &member_id, "member", Vec::new()).unwrap();
+    owner.admit(&request, &nonce, 0).unwrap();
+    let held = owner.membership().clone();
+    let loopback = "127.0.0.1:0".parse().unwrap();
+    let owner_ep = LinkEndpoint::bind(loopback, &owner_id, held.clone()).unwrap();
+    let member_ep = LinkEndpoint::bind(loopback, &member_id, held).unwrap();
+    let (client, server) = tokio::join!(
+        member_ep.connect(owner_ep.local_addr().unwrap(), owner_id.id()),
+        owner_ep.accept()
+    );
+    let (client, server) = (client.unwrap(), server.unwrap());
+    let responder = tokio::spawn(async move { respond_to_probes(&server).await });
+    let (mut stalled_send, _stalled_recv) = client.raw_connection().open_bi().await.unwrap();
+    stalled_send.write_all(&[1]).await.unwrap();
+    let reply = timeout(
+        Duration::from_secs(2),
+        client.request(&crate::link::Message::Ping(b"ok".to_vec())),
+    )
+    .await;
+    responder.abort();
+    assert!(
+        reply.is_ok(),
+        "a stalled bidi stream wedged respond_to_probes"
+    );
+}
+
+async fn linked_pair() -> (Link, Link, LinkEndpoint, LinkEndpoint) {
+    let owner_id = NodeIdentity::generate().unwrap();
+    let member_id = NodeIdentity::generate().unwrap();
+    let mut owner = OwnerState::create(&owner_id, "owner", Vec::new(), "127.0.0.1:7741").unwrap();
+    let token = owner.issue_token(0, 10, 1).unwrap();
+    let nonce = generate_nonce().unwrap();
+    let request = JoinRequest::new(&token, nonce, &member_id, "member", Vec::new()).unwrap();
+    owner.admit(&request, &nonce, 0).unwrap();
+    let held = owner.membership().clone();
+    let loopback = "127.0.0.1:0".parse().unwrap();
+    let owner_ep = LinkEndpoint::bind(loopback, &owner_id, held.clone()).unwrap();
+    let member_ep = LinkEndpoint::bind(loopback, &member_id, held).unwrap();
+    let (client, server) = tokio::join!(
+        member_ep.connect(owner_ep.local_addr().unwrap(), owner_id.id()),
+        owner_ep.accept()
+    );
+    (client.unwrap(), server.unwrap(), member_ep, owner_ep)
+}
+
+#[tokio::test]
+async fn probe_stream_timeout_drops_only_the_stalled_stream() {
+    let (client, server, _member_ep, _owner_ep) = linked_pair().await;
+    let responder =
+        tokio::spawn(
+            async move { respond_to_probes_within(&server, Duration::from_millis(200)).await },
+        );
+    let (mut stalled_send, mut stalled_receive) = client.raw_connection().open_bi().await.unwrap();
+    stalled_send.write_all(&[1]).await.unwrap();
+    let mut prefix = [0u8; 4];
+    let dropped = timeout(
+        Duration::from_secs(2),
+        stalled_receive.read_exact(&mut prefix),
+    )
+    .await
+    .expect("the stalled probe stream was not dropped after the limit");
+    assert!(
+        dropped.is_err(),
+        "the stalled receiver half did not fail after the timeout"
+    );
+    assert!(client.is_open(), "a stalled probe closed the link");
+    let reply = timeout(
+        Duration::from_secs(2),
+        client.request(&Message::Ping(b"ok".to_vec())),
+    )
+    .await
+    .expect("a stalled probe stream blocked a later probe")
+    .unwrap();
+    assert_eq!(reply, Message::Pong(b"ok".to_vec()));
+    responder.abort();
+}
+
+#[tokio::test]
+async fn malformed_probe_frame_fails_respond_to_probes() {
+    let (client, server, _member_ep, _owner_ep) = linked_pair().await;
+    let (mut send, _receive) = client.raw_connection().open_bi().await.unwrap();
+    let mut frame = 3u32.to_le_bytes().to_vec();
+    frame.extend_from_slice(&[1, 0, 255]);
+    send.write_all(&frame).await.unwrap();
+    send.finish().unwrap();
+    let result = timeout(
+        Duration::from_secs(2),
+        respond_to_probes_within(&server, Duration::from_secs(1)),
+    )
+    .await
+    .expect("respond_to_probes did not return on a malformed probe frame");
+    assert!(result.is_err(), "a malformed probe frame was accepted");
+}
