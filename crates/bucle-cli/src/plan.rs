@@ -126,6 +126,7 @@ struct Gpu {
     ordinal: usize,
     name: String,
     total_bytes: u64,
+    bandwidth: Option<u64>,
     display: bool,
     free: usize,
     total: usize,
@@ -156,6 +157,7 @@ fn probe_devices() -> Result<Vec<Gpu>> {
                 ordinal: probe.ordinal,
                 name: probe.name.clone(),
                 total_bytes: probe.total_bytes,
+                bandwidth: probe.bandwidth,
                 display: probe.display,
                 free,
                 total,
@@ -234,6 +236,13 @@ impl Pool {
                     .context("GPU budget too large for this platform")
             })
             .collect()
+    }
+
+    fn bandwidths(&self) -> Vec<Option<u64>> {
+        match &self.gpus {
+            Gpus::Given(bytes) => vec![None; bytes.len()],
+            Gpus::Detected(devices) => devices.iter().map(|device| device.bandwidth).collect(),
+        }
     }
 }
 
@@ -345,7 +354,28 @@ const MORE_CARDS: Speed = Speed {
     ms_per_missed_mib: 0.0457,
 };
 
-fn decode_ms(estimate: &Estimate) -> f64 {
+const REFERENCE_BANDWIDTH: f64 = 320_320_000_000.0;
+const MIN_BANDWIDTH_SCALE: f64 = 0.1;
+const MAX_BANDWIDTH_SCALE: f64 = 10.0;
+
+fn bandwidth_scale(slots: &[usize], bandwidths: &[Option<u64>]) -> f64 {
+    let mut slowest: Option<u64> = None;
+    for (&used, bandwidth) in slots.iter().zip(bandwidths) {
+        if used == 0 {
+            continue;
+        }
+        let Some(bandwidth) = bandwidth else {
+            return 1.0;
+        };
+        slowest = Some(slowest.map_or(*bandwidth, |slowest| slowest.min(*bandwidth)));
+    }
+    let Some(slowest) = slowest.filter(|&slowest| slowest > 0) else {
+        return 1.0;
+    };
+    (REFERENCE_BANDWIDTH / slowest as f64).clamp(MIN_BANDWIDTH_SCALE, MAX_BANDWIDTH_SCALE)
+}
+
+fn decode_ms(estimate: &Estimate, bandwidths: &[Option<u64>]) -> f64 {
     let cards = estimate.slots.iter().filter(|&&slots| slots > 0).count();
     let speed = if cards > 1 { MORE_CARDS } else { ONE_CARD };
     let missed_mib: f64 = estimate
@@ -353,7 +383,8 @@ fn decode_ms(estimate: &Estimate) -> f64 {
         .iter()
         .map(|class| (class.routes - class.hits) * class.expert_bytes as f64 / MIB as f64)
         .sum();
-    speed.base_ms + speed.ms_per_missed_mib * missed_mib
+    speed.base_ms * bandwidth_scale(&estimate.slots, bandwidths)
+        + speed.ms_per_missed_mib * missed_mib
 }
 
 struct Row {
@@ -559,6 +590,7 @@ fn candidates(
     let quality = measured_quality()?;
     let rows = rows(sources)?;
     let pool = Pool::detect(ram_gib, gpu_mib)?;
+    let bandwidths = pool.bandwidths();
     let mut candidates = Vec::new();
     let mut estimates = Vec::new();
     for row in rows {
@@ -578,7 +610,7 @@ fn candidates(
                 .iter()
                 .find(|quality| quality.size == row.size)
                 .map(|quality| (quality.name.clone(), quality.kl));
-            let speed = 1000.0 / decode_ms(&estimate);
+            let speed = 1000.0 / decode_ms(&estimate, &bandwidths);
             let bits = layout.bits_per_expert_weight();
             estimates.push(estimate);
             Ok(Usable {
@@ -972,6 +1004,7 @@ mod tests {
             ordinal: 0,
             name: "test card".to_owned(),
             total_bytes: 8 << 30,
+            bandwidth: None,
             display: false,
             free: 7 << 30,
             total: 8 << 30,
@@ -1012,8 +1045,73 @@ mod tests {
         assert!(0.0 < one.decode_hits && one.decode_hits < two.decode_hits);
         assert_eq!(all.decode_hits, 1.0);
         assert_eq!(all.slots, vec![24 * 128]);
-        assert!(decode_ms(&none) > decode_ms(&one) && decode_ms(&one) > decode_ms(&all));
+        assert!(
+            decode_ms(&none, &[None]) > decode_ms(&one, &[None])
+                && decode_ms(&one, &[None]) > decode_ms(&all, &[None])
+        );
         Ok(())
+    }
+
+    fn decode_estimate(slots: Vec<usize>, routes: f64, hits: f64) -> Estimate {
+        Estimate {
+            slots,
+            gpu_expert_bytes: 0,
+            decode_hits: 0.0,
+            classes: vec![Class {
+                expert_bytes: MIB as u64,
+                routes,
+                hits,
+            }],
+        }
+    }
+
+    #[test]
+    fn bandwidth_scales_the_base_decode_time_and_leaves_misses() {
+        let estimate = decode_estimate(vec![1], 2.0, 0.0);
+        let miss = ONE_CARD.ms_per_missed_mib * 2.0;
+        let at_reference = decode_ms(&estimate, &[Some(REFERENCE_BANDWIDTH as u64)]);
+        assert!((at_reference - ONE_CARD.base_ms - miss).abs() < 1e-9);
+        let twice = decode_ms(&estimate, &[Some(2 * 320_320_000_000)]);
+        assert!((twice - ONE_CARD.base_ms / 2.0 - miss).abs() < 1e-9);
+        assert!((at_reference - twice - ONE_CARD.base_ms / 2.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn unknown_bandwidth_keeps_todays_numbers() {
+        let estimate = decode_estimate(vec![1], 2.0, 2.0);
+        let today = decode_ms(&estimate, &[None]);
+        assert_eq!(today, ONE_CARD.base_ms);
+        assert_eq!(decode_ms(&estimate, &[]), today);
+        let given = Pool {
+            gpus: Gpus::Given(vec![MIB as u64]),
+            host_available: 0,
+            headroom: 0,
+        };
+        assert_eq!(given.bandwidths(), vec![None]);
+    }
+
+    #[test]
+    fn slowest_card_holding_slots_sets_the_scale() {
+        let estimate = decode_estimate(vec![1, 1], 1.0, 1.0);
+        let bandwidths = [Some(2 * 320_320_000_000), Some(160_160_000_000)];
+        let slow = decode_ms(&estimate, &bandwidths);
+        assert!((slow - 2.0 * MORE_CARDS.base_ms).abs() < 1e-9);
+        let idle_fast = decode_estimate(vec![1, 0], 1.0, 1.0);
+        let fast = decode_ms(&idle_fast, &bandwidths);
+        assert!((fast - ONE_CARD.base_ms / 2.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn bandwidth_scale_is_clamped() {
+        let estimate = decode_estimate(vec![1], 1.0, 1.0);
+        assert_eq!(
+            decode_ms(&estimate, &[Some(1)]),
+            ONE_CARD.base_ms * MAX_BANDWIDTH_SCALE
+        );
+        assert_eq!(
+            decode_ms(&estimate, &[Some(u64::MAX)]),
+            ONE_CARD.base_ms * MIN_BANDWIDTH_SCALE
+        );
     }
 
     #[test]
