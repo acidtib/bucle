@@ -34,6 +34,7 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const CHUNK_SIZE: u64 = 64 << 20;
 const DOWNLOAD_CONNECTIONS: &str = "BUCLE_DOWNLOAD_CONNECTIONS";
 const DEFAULT_CONNECTIONS: usize = 8;
+const RETRY_BASE: Duration = Duration::from_secs(1);
 
 /// What a reference is fetched for, which decides the files it may pick.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -771,6 +772,26 @@ fn download_with(
     chunk_size: u64,
     connections: usize,
 ) -> Result<()> {
+    download_with_backoff(
+        client,
+        url,
+        remote,
+        blob,
+        chunk_size,
+        connections,
+        RETRY_BASE,
+    )
+}
+
+fn download_with_backoff(
+    client: &Client,
+    url: &str,
+    remote: &RemoteFile,
+    blob: &Path,
+    chunk_size: u64,
+    connections: usize,
+    retry_base: Duration,
+) -> Result<()> {
     let dir = blob.parent().context("blob path without a directory")?;
     fs::create_dir_all(dir).with_context(|| format!("could not create {}", dir.display()))?;
     let part = incomplete_path(blob);
@@ -782,16 +803,19 @@ fn download_with(
         let journal = ChunkJournal::open(&parallel_part, &journal_path, remote, chunk_size)?;
         let have = journal.completed_bytes();
         let missing = journal.count() - journal.finished.len() as u64;
+        let ranges_supported = !journal.finished.is_empty();
         let parallel = ParallelDownload {
             client,
             url,
             part: &parallel_part,
             journal_path: &journal_path,
+            retry_base,
             changed: Condvar::new(),
             state: Mutex::new(ParallelState {
                 journal,
                 next: 0,
                 have,
+                ranges_supported,
                 progress: Progress::new(name, have, remote.size),
                 stop: None,
             }),
@@ -1014,6 +1038,7 @@ struct ParallelState<'a> {
     journal: ChunkJournal,
     next: u64,
     have: u64,
+    ranges_supported: bool,
     progress: Progress<'a>,
     stop: Option<ParallelStop>,
 }
@@ -1023,6 +1048,7 @@ struct ParallelDownload<'a> {
     url: &'a str,
     part: &'a Path,
     journal_path: &'a Path,
+    retry_base: Duration,
     changed: Condvar,
     state: Mutex<ParallelState<'a>>,
 }
@@ -1126,7 +1152,7 @@ impl<'a> ParallelDownload<'a> {
                             .changed
                             .wait_timeout_while(
                                 self.state()?,
-                                Duration::from_secs(1 << failures),
+                                self.retry_base.saturating_mul(1 << failures),
                                 |state| state.stop.is_none(),
                             )
                             .map_err(|_| anyhow!("download worker panicked"))?;
@@ -1160,13 +1186,31 @@ impl<'a> ParallelDownload<'a> {
             }
             state.journal.size
         };
-        let Some(mut body) = self
+        let mut body = match self
             .client
             .get_range(self.url, chunk.clone(), size)
             .map_err(Stopped::request)?
-        else {
-            self.stop(ParallelStop::Fallback).map_err(Stopped::fatal)?;
-            return Ok(false);
+        {
+            RangeReply::Body(body) => {
+                let mut state = self.state().map_err(Stopped::fatal)?;
+                if state.stop.is_some() {
+                    return Ok(false);
+                }
+                state.ranges_supported = true;
+                body
+            }
+            RangeReply::Unsupported(reason) => {
+                let mut state = self.state().map_err(Stopped::fatal)?;
+                if state.stop.is_some() {
+                    return Ok(false);
+                }
+                if state.ranges_supported {
+                    return Err(Stopped::Network(anyhow!(reason)));
+                }
+                state.stop = Some(ParallelStop::Fallback);
+                self.changed.notify_all();
+                return Ok(false);
+            }
         };
         while !chunk.is_empty() {
             if self.state().map_err(Stopped::fatal)?.stop.is_some() {
@@ -1286,6 +1330,11 @@ impl<'a> Progress<'a> {
     }
 }
 
+enum RangeReply {
+    Body(ureq::BodyReader<'static>),
+    Unsupported(String),
+}
+
 struct Client {
     agent: ureq::Agent,
     /// `HF_ENDPOINT` (a mirror), else huggingface.co.
@@ -1344,12 +1393,7 @@ impl Client {
             .with_context(|| format!("could not read {repo}'s file list"))
     }
 
-    fn get_range(
-        &self,
-        url: &str,
-        chunk: Range<u64>,
-        size: u64,
-    ) -> Result<Option<ureq::BodyReader<'static>>> {
+    fn get_range(&self, url: &str, chunk: Range<u64>, size: u64) -> Result<RangeReply> {
         let range = format!("{}-{}", chunk.start, chunk.end - 1);
         let response = self
             .request(url)
@@ -1357,15 +1401,23 @@ impl Client {
             .call()?;
         let status = response.status().as_u16();
         check_status(status, url)?;
+        if status != 206 {
+            return Ok(RangeReply::Unsupported(format!(
+                "Hugging Face answered {status} instead of 206 for bytes={range} of {url}"
+            )));
+        }
         let expected = format!("bytes {range}/{size}");
         let actual = response
             .headers()
             .get("content-range")
             .and_then(|value| value.to_str().ok());
-        if status != 206 || actual != Some(expected.as_str()) {
-            return Ok(None);
+        if actual != Some(expected.as_str()) {
+            return Ok(RangeReply::Unsupported(format!(
+                "Hugging Face answered Content-Range {} instead of {expected} for {url}",
+                actual.unwrap_or("none")
+            )));
         }
-        Ok(Some(response.into_body().into_reader()))
+        Ok(RangeReply::Body(response.into_body().into_reader()))
     }
 
     /// The body from byte `start` on, and whether the server honored the range. A partial
@@ -1710,6 +1762,8 @@ mod tests {
         /// Answers a range request with 206 from byte 0, as a broken mirror might.
         WrongRange,
         StatusAfter(usize, u16),
+        IgnoreAt(usize),
+        WrongRangeAt(usize),
     }
 
     /// Answers GETs with `body` as `mode` says; returns the URL, and the server thread with
@@ -1789,6 +1843,12 @@ mod tests {
                         Some((0, body.len() - 1)),
                         &body[..],
                     ),
+                    (Mode::WrongRangeAt(at), Some(_)) if request == at => (
+                        "206 Partial Content".into(),
+                        Some((0, body.len() - 1)),
+                        &body[..],
+                    ),
+                    (Mode::IgnoreAt(at), _) if request == at => ("200 OK".into(), None, &body[..]),
                     (Mode::IgnoreRanges, _) | (_, None) => ("200 OK".into(), None, &body[..]),
                     (_, Some((start, end))) => {
                         let end = end.unwrap_or(body.len() - 1);
@@ -2019,6 +2079,147 @@ mod tests {
             assert!(!part.exists() && !with_suffix(&part, ".chunks").exists());
             assert!(!incomplete_path(&blob).exists());
         }
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    fn write_finished_chunks(
+        part: &Path,
+        path: &Path,
+        remote: &RemoteFile,
+        body: &[u8],
+        chunk_size: u64,
+        indices: &[u64],
+    ) -> Result<()> {
+        let mut journal = ChunkJournal::open(part, path, remote, chunk_size)?;
+        let mut file = OpenOptions::new().write(true).open(part)?;
+        for &index in indices {
+            let range = journal.chunk(index);
+            write_at(
+                &mut file,
+                &body[range.start as usize..range.end as usize],
+                range.start,
+            )?;
+            journal.finished.insert(index);
+        }
+        file.sync_data()?;
+        drop(file);
+        journal.save(path, &with_suffix(path, ".tmp"))
+    }
+
+    #[test]
+    fn one_ignored_range_keeps_the_finished_chunks() -> Result<()> {
+        let dir = scratch("range-transient");
+        let client = local_client();
+        let body = b"abcdefghi";
+        let remote = remote(body);
+        let blob = dir.join("transient");
+        let part = with_suffix(&blob, ".parallel.incomplete");
+        let path = with_suffix(&part, ".chunks");
+        write_finished_chunks(&part, &path, &remote, body, 4, &[0, 1])?;
+        let (url, server) = serve_requests(body.to_vec(), Mode::IgnoreAt(0), 2, 1);
+        download_with(&client, &url, &remote, &blob, 4, 1)?;
+        assert_eq!(
+            server.join().unwrap(),
+            [Some((8, Some(8))), Some((8, Some(8)))]
+        );
+        assert_eq!(fs::read(&blob)?, body);
+        assert!(!part.exists() && !path.exists());
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn mid_download_unexpected_range_retries_without_wiping_progress() -> Result<()> {
+        let dir = scratch("range-mid-transient");
+        let client = local_client();
+        let body = b"abcdefghi";
+        let remote = remote(body);
+        for (case, mode) in [
+            ("ignored", Mode::IgnoreAt(1)),
+            ("wrong", Mode::WrongRangeAt(1)),
+        ] {
+            let blob = dir.join(case);
+            let part = with_suffix(&blob, ".parallel.incomplete");
+            let path = with_suffix(&part, ".chunks");
+            let expected = vec![
+                Some((0, Some(3))),
+                Some((4, Some(7))),
+                Some((4, Some(7))),
+                Some((8, Some(8))),
+            ];
+            let (url, server) = serve_requests(body.to_vec(), mode, expected.len(), 1);
+            download_with_backoff(&client, &url, &remote, &blob, 4, 1, Duration::ZERO)?;
+            assert_eq!(server.join().unwrap(), expected, "{case}");
+            assert_eq!(fs::read(&blob)?, body, "{case}");
+            assert!(!part.exists() && !path.exists(), "{case}");
+            assert!(!incomplete_path(&blob).exists(), "{case}");
+        }
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn persistent_range_failure_after_progress_preserves_finished_chunks() -> Result<()> {
+        let dir = scratch("range-persistent");
+        let client = local_client();
+        let body = b"abcdefghi";
+        let remote = remote(body);
+        for (case, mode, needle) in [
+            ("ignored", Mode::IgnoreRanges, "answered 200 instead of 206"),
+            ("wrong", Mode::WrongRange, "Content-Range bytes 0-8/9"),
+        ] {
+            let blob = dir.join(case);
+            let part = with_suffix(&blob, ".parallel.incomplete");
+            let path = with_suffix(&part, ".chunks");
+            write_finished_chunks(&part, &path, &remote, body, 4, &[0, 1])?;
+            let attempts = RETRIES as usize + 1;
+            let (url, server) = serve_requests(body.to_vec(), mode, attempts, 1);
+            let error = download_with_backoff(&client, &url, &remote, &blob, 4, 1, Duration::ZERO)
+                .unwrap_err();
+            assert_eq!(
+                server.join().unwrap(),
+                vec![Some((8, Some(8))); attempts],
+                "{case}"
+            );
+            assert!(format!("{error:#}").contains(needle), "{case}: {error:#}");
+            assert!(
+                error.to_string().contains("run again to resume"),
+                "{case}: {error:#}"
+            );
+            assert!(!blob.exists() && !incomplete_path(&blob).exists(), "{case}");
+            assert!(part.exists() && path.exists(), "{case}");
+            let journal = ChunkJournal::open(&part, &path, &remote, 4)?;
+            assert_eq!(journal.finished, BTreeSet::from([0, 1]), "{case}");
+            let (url, server) = serve_requests(body.to_vec(), Mode::Ranges, 1, 1);
+            download_with_backoff(&client, &url, &remote, &blob, 4, 1, Duration::ZERO)?;
+            assert_eq!(server.join().unwrap(), [Some((8, Some(8)))], "{case}");
+            assert_eq!(fs::read(&blob)?, body, "{case}");
+            assert!(!part.exists() && !path.exists(), "{case}");
+        }
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_resume_retries_transient_range_fallback() -> Result<()> {
+        let dir = scratch("range-concurrent");
+        let client = local_client();
+        let body = b"abcdefghijklmn";
+        let remote = remote(body);
+        let blob = dir.join("concurrent");
+        let part = with_suffix(&blob, ".parallel.incomplete");
+        let path = with_suffix(&part, ".chunks");
+        write_finished_chunks(&part, &path, &remote, body, 4, &[0, 3])?;
+        let (url, server) = serve_requests(body.to_vec(), Mode::IgnoreAt(0), 3, 2);
+        download_with_backoff(&client, &url, &remote, &blob, 4, 2, Duration::ZERO)?;
+        let seen = server.join().unwrap();
+        assert_eq!(seen.len(), 3);
+        assert!(seen.contains(&Some((4, Some(7)))));
+        assert!(seen.contains(&Some((8, Some(11)))));
+        assert!(seen.iter().all(Option::is_some));
+        assert_eq!(fs::read(&blob)?, body);
+        assert!(!part.exists() && !path.exists());
         fs::remove_dir_all(dir)?;
         Ok(())
     }
