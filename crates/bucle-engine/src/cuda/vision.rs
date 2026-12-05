@@ -6,8 +6,8 @@ use std::sync::Arc;
 
 use super::{Device, Half, THREADS, Vector, grid, launch};
 use crate::vision::{
-    FFN_WIDTH, HEAD_WIDTH, HEADS, MAX_TOKENS, MERGE, MERGED_WIDTH, NORM_EPSILON, OUTPUT_WIDTH,
-    PATCH, PATCH_WIDTH, POSITION_EDGE, Pixels, Projector, WIDTH,
+    BLOCKS, FFN_WIDTH, HEAD_WIDTH, HEADS, MAX_TOKENS, MERGE, MERGED_WIDTH, NORM_EPSILON,
+    OUTPUT_WIDTH, PATCH, PATCH_WIDTH, POSITION_EDGE, Pixels, Projector, WIDTH,
     encoder::{patchify, rope_cache},
     weights::{Block, Linear, Norm, PANEL_WIDTH},
 };
@@ -56,6 +56,51 @@ struct ImageGrid {
     columns: usize,
     rows: usize,
     tokens: usize,
+}
+
+const fn work_bytes(image_tokens: usize) -> usize {
+    let patch_tokens = image_tokens * MERGE * MERGE;
+    let tokens = patch_tokens + 1;
+    let patch = patch_tokens * PATCH_WIDTH + tokens * WIDTH;
+    let blocks = tokens * (3 * WIDTH + FFN_WIDTH + HEAD_WIDTH);
+    let projector = tokens * (WIDTH + FFN_WIDTH) + image_tokens * OUTPUT_WIDTH;
+    let largest = if patch > blocks { patch } else { blocks };
+    let largest = if projector > largest {
+        projector
+    } else {
+        largest
+    };
+    largest * size_of::<f32>()
+}
+
+const fn matrix_bytes(inner: usize, rows: usize, bias: bool) -> usize {
+    rows.next_multiple_of(WEIGHT_PANEL) * inner * size_of::<Half>()
+        + if bias { rows * size_of::<f32>() } else { 0 }
+}
+
+const fn resident_bytes() -> usize {
+    let vector = WIDTH * size_of::<f32>();
+    let norm = 2 * vector;
+    let block = 2 * norm
+        + 4 * matrix_bytes(WIDTH, WIDTH, true)
+        + matrix_bytes(WIDTH, FFN_WIDTH, true)
+        + matrix_bytes(FFN_WIDTH, WIDTH, true)
+        + 2 * vector;
+    matrix_bytes(PATCH_WIDTH, WIDTH, true)
+        + 2 * vector
+        + POSITION_EDGE * POSITION_EDGE * vector
+        + norm
+        + BLOCKS * block
+        + matrix_bytes(MERGED_WIDTH, MERGED_WIDTH, false)
+        + matrix_bytes(MERGED_WIDTH, OUTPUT_WIDTH, false)
+}
+
+pub const fn planned_vram_bytes() -> usize {
+    resident_bytes() + work_bytes(MAX_TOKENS)
+}
+
+pub const fn planned_weight_bytes() -> usize {
+    resident_bytes()
 }
 
 impl ImageGrid {
@@ -126,11 +171,7 @@ impl VisionEncoder {
 
     pub fn peak_vram_bytes(&self, pixels: &Pixels) -> Result<usize> {
         let image = ImageGrid::new(pixels)?;
-        let tokens = image.patch_tokens() + 1;
-        let patch = image.patch_tokens() * PATCH_WIDTH + tokens * WIDTH;
-        let blocks = tokens * (3 * WIDTH + FFN_WIDTH + HEAD_WIDTH);
-        let projector = tokens * (WIDTH + FFN_WIDTH) + image.tokens * OUTPUT_WIDTH;
-        Ok(self.vram_bytes() + patch.max(blocks).max(projector) * size_of::<f32>())
+        Ok(self.vram_bytes() + work_bytes(image.tokens))
     }
 
     pub fn encode(&self, pixels: &Pixels) -> Result<Vec<f32>> {

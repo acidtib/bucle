@@ -69,9 +69,10 @@ def base_stem(stem):
     return stem
 
 
-def run_dump(example, mmproj, image, prefix):
+def run_dump(example, mmproj, image, prefix, cuda=False):
+    flags = ["--cuda"] if cuda else []
     result = subprocess.run(
-        [str(example), str(mmproj), str(image), str(prefix)],
+        [str(example), *flags, str(mmproj), str(image), str(prefix)],
         capture_output=True,
         text=True,
     )
@@ -161,9 +162,8 @@ def main():
     parser.add_argument(
         "--images-dir", type=Path, default=ROOT / "compare-output/vision/images"
     )
-    parser.add_argument(
-        "--bucle-dir", type=Path, default=ROOT / "compare-output/vision/bucle"
-    )
+    parser.add_argument("--bucle-dir", type=Path, default=None)
+    parser.add_argument("--cuda", action="store_true")
     parser.add_argument(
         "--mmproj-dir", type=Path, default=ROOT / "compare-output/mmproj"
     )
@@ -183,10 +183,18 @@ def main():
             else "compare-output/vision/llama-fp32"
         )
 
+    if args.bucle_dir is None:
+        args.bucle_dir = ROOT / (
+            "compare-output/vision/bucle-cuda"
+            if args.cuda
+            else "compare-output/vision/bucle"
+        )
+
     if not args.example.is_file():
+        features = " --features cuda" if args.cuda else ""
         raise SystemExit(
             f"{args.example} is missing; build it with "
-            "cargo build --release -p bucle-engine --example vision_dump"
+            f"cargo build --release -p bucle-engine{features} --example vision_dump"
         )
     args.bucle_dir.mkdir(parents=True, exist_ok=True)
 
@@ -198,7 +206,7 @@ def main():
         mmproj = projector_for(stem, args.mmproj_dir)
         image = image_for(stem, args.images_dir)
         prefix = args.bucle_dir / stem
-        run_dump(args.example, mmproj, image, prefix)
+        run_dump(args.example, mmproj, image, prefix, args.cuda)
         actual = load_json(args.bucle_dir / f"{stem}.json")
 
         different, pixel_max_abs = compare_pixels(
@@ -232,7 +240,7 @@ def main():
 
     selected = set(args.stems)
     quality_stems = [stem for stem in QUALITY_STEMS if base_stem(stem) in selected]
-    if not args.no_quality and quality_stems:
+    if not args.no_quality and not args.cuda and quality_stems:
         print(flush=True)
         print("quality against Bucle F32", flush=True)
         print_quality_header()

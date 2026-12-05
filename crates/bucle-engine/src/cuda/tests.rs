@@ -3677,6 +3677,20 @@ fn vision_encode_matches_f16_cpu_oracle() -> Result<()> {
         );
         assert!(worst < 1e-4, "{width}x{height}: relative L2 error {worst}");
     }
+    let resident = encoder.vram_bytes();
+    let planned = super::vision::planned_weight_bytes();
+    assert!(resident <= planned && planned - resident <= crate::vision::WIDTH * 4);
+    let edge = crate::vision::MAX_TOKENS.isqrt() * 40;
+    let cap = preprocess(&RgbImage {
+        width: edge,
+        height: edge,
+        data: vec![0; edge * edge * 3],
+    })?;
+    assert_eq!(tokens(edge, edge)?, crate::vision::MAX_TOKENS);
+    assert_eq!(
+        encoder.peak_vram_bytes(&cap)? + planned - resident,
+        super::vision::planned_vram_bytes()
+    );
     let pixels = preprocess(&RgbImage {
         width: 1,
         height: 1,

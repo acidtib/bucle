@@ -421,10 +421,22 @@ when the maximum per-token relative L2 exceeds `--max-rel-l2` (default `5e-4`). 
 projector is used for the parity stems. Use `--stems` to run a subset; the quality report
 runs only for base images selected in that run.
 
-The 4047-token `over3000x2400` stem has a maximum per-token relative L2 of about `4e-4`,
-against `4.9e-5` at 400 tokens. A second FP32 llama.cpp build without llamafile differs from
-this reference by only `3e-5` at the same size, so the gap is F32 accumulation order in Bucle's
-attention and matmuls (llama.cpp sums the softmax denominator in double), not a lossy reference.
+The 4047-token `over3000x2400` stem had a maximum per-token relative L2 of about `4e-4`
+on the CPU, against `4.9e-5` at 400 tokens. A second FP32 llama.cpp build without llamafile
+differs from this reference by only `3e-5` at the same size, so the gap is F32 accumulation
+order in Bucle's attention and matmuls (llama.cpp sums the softmax denominator in double),
+not a lossy reference.
+
+`--cuda` runs the CUDA encoder instead, writes to `compare-output/vision/bucle-cuda/` and
+skips the quality report. Build the example with `--features cuda`. The CUDA encoder keeps
+its weights in F16 and does the math in FP32. The JSON also records its resident and peak
+VRAM. On a GTX 1080 the 4047-token stem has a maximum per-token relative L2 of `2.2e-4` and
+encodes in 15 s:
+
+```sh
+cargo build --release -p bucle-engine --features cuda --example vision_dump
+python3 tools/compare/compare_vision.py --cuda
+```
 
 The stock comparison is still available with `--stock`, which reads
 `compare-output/vision/llama/`. Those dumps use F16 im2col and F16 flash attention, so

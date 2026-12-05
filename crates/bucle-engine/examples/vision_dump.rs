@@ -9,10 +9,14 @@ use bucle_engine::vision::{self, Projector};
 use serde_json::json;
 
 fn main() -> Result<()> {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let cuda = args.first().is_some_and(|arg| arg == "--cuda");
+    if cuda {
+        args.remove(0);
+    }
     ensure!(
         args.len() == 3,
-        "usage: vision_dump MMPROJ IMAGE OUT_PREFIX"
+        "usage: vision_dump [--cuda] MMPROJ IMAGE OUT_PREFIX"
     );
     let mmproj = Path::new(&args[0]);
     let image_path = Path::new(&args[1]);
@@ -39,9 +43,13 @@ fn main() -> Result<()> {
 
     let model = Projector::load(mmproj)?;
     let n_embd = model.output_width();
-    let encode_start = Instant::now();
-    let embeddings = model.encode(&pixels);
-    let encode_seconds = encode_start.elapsed().as_secs_f64();
+    let (embeddings, encode_seconds, vram) = if cuda {
+        encode_cuda(&model, &pixels)?
+    } else {
+        let encode_start = Instant::now();
+        let embeddings = model.encode(&pixels);
+        (embeddings, encode_start.elapsed().as_secs_f64(), None)
+    };
     ensure!(
         embeddings.len() == n_tokens * n_embd,
         "expected {} embedding values for {n_tokens} tokens of width {n_embd}, got {}",
@@ -61,6 +69,9 @@ fn main() -> Result<()> {
 
     let document = json!({
         "image": image_path.display().to_string(),
+        "backend": if cuda { "cuda" } else { "cpu" },
+        "vram_bytes": vram.map(|(resident, _)| resident),
+        "peak_vram_bytes": vram.map(|(_, peak)| peak),
         "mmproj": mmproj.display().to_string(),
         "width": image.width,
         "height": image.height,
@@ -103,6 +114,24 @@ fn main() -> Result<()> {
         encode_seconds
     );
     Ok(())
+}
+
+type Encoded = (Vec<f32>, f64, Option<(usize, usize)>);
+
+#[cfg(feature = "cuda")]
+fn encode_cuda(model: &Projector, pixels: &vision::Pixels) -> Result<Encoded> {
+    let encoder = bucle_engine::cuda::vision::VisionEncoder::new(model, 0)?;
+    encoder.encode(pixels)?;
+    let start = Instant::now();
+    let embeddings = encoder.encode(pixels)?;
+    let seconds = start.elapsed().as_secs_f64();
+    let vram = (encoder.vram_bytes(), encoder.peak_vram_bytes(pixels)?);
+    Ok((embeddings, seconds, Some(vram)))
+}
+
+#[cfg(not(feature = "cuda"))]
+fn encode_cuda(_: &Projector, _: &vision::Pixels) -> Result<Encoded> {
+    bail!("vision_dump --cuda needs a build with --features cuda")
 }
 
 fn appended(prefix: &Path, suffix: &str) -> PathBuf {

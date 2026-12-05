@@ -1,8 +1,8 @@
 use rayon::prelude::*;
 
 use super::{
-    CHANNELS, HEAD_WIDTH, NORM_EPSILON, PATCH, PATCH_WIDTH, POSITION_EDGE, Pixels, Projector,
-    WIDTH,
+    CHANNELS, HEAD_WIDTH, HEADS, NORM_EPSILON, PATCH, PATCH_WIDTH, POSITION_EDGE, Pixels,
+    Projector, WIDTH,
     weights::{Linear, Norm, PANEL_WIDTH},
 };
 
@@ -202,79 +202,227 @@ fn apply_rope(values: &mut [f32], cache: &[(f32, f32)], width: usize, head_width
         });
 }
 
-fn head_major(values: &[f32]) -> Vec<f32> {
-    let tokens = values.len() / WIDTH;
-    let mut result = vec![0.0; values.len()];
-    result
-        .par_chunks_exact_mut(tokens * HEAD_WIDTH)
+const QUERY_BLOCK: usize = 64;
+const KEY_BLOCK: usize = 256;
+const HEAD_PANELS: usize = HEAD_WIDTH / PANEL_WIDTH;
+
+fn pack_keys(key: &[f32], tokens: usize, panels: usize) -> Vec<Panel> {
+    let mut packed = vec![[0.0; PANEL_WIDTH]; HEADS * panels * HEAD_WIDTH];
+    packed
+        .par_chunks_exact_mut(panels * HEAD_WIDTH)
         .enumerate()
         .for_each(|(head, dst)| {
-            let source = values
-                .as_chunks::<HEAD_WIDTH>()
-                .0
-                .iter()
-                .skip(head)
-                .step_by(WIDTH / HEAD_WIDTH);
-            for (dst, src) in dst.as_chunks_mut::<HEAD_WIDTH>().0.iter_mut().zip(source) {
-                *dst = *src;
+            for (panel, dst) in dst.as_chunks_mut::<HEAD_WIDTH>().0.iter_mut().enumerate() {
+                for lane in 0..PANEL_WIDTH {
+                    let token = panel * PANEL_WIDTH + lane;
+                    if token >= tokens {
+                        continue;
+                    }
+                    let start = token * WIDTH + head * HEAD_WIDTH;
+                    let source = key.get(start..start + HEAD_WIDTH).unwrap_or_default();
+                    for (dst, &value) in dst.iter_mut().zip(source) {
+                        if let Some(dst) = dst.get_mut(lane) {
+                            *dst = value;
+                        }
+                    }
+                }
             }
         });
-    result
+    packed
+}
+
+fn pack_values(value: &[f32], padded: usize) -> Vec<Panel> {
+    let mut packed = vec![[0.0; PANEL_WIDTH]; HEADS * HEAD_PANELS * padded];
+    packed
+        .par_chunks_exact_mut(padded)
+        .enumerate()
+        .for_each(|(index, dst)| {
+            let column = index * PANEL_WIDTH;
+            for (dst, token) in dst.iter_mut().zip(value.as_chunks::<WIDTH>().0) {
+                if let Some(source) = token.get(column..column + PANEL_WIDTH) {
+                    dst.copy_from_slice(source);
+                }
+            }
+        });
+    packed
+}
+
+struct Scratch {
+    query: Vec<f32>,
+    scores: Vec<f32>,
+    product: Vec<f32>,
+    accumulator: Vec<f32>,
+    max: Vec<f32>,
+    sum: Vec<f64>,
+}
+
+impl Scratch {
+    fn new() -> Self {
+        Self {
+            query: vec![0.0; QUERY_BLOCK * HEAD_WIDTH],
+            scores: vec![0.0; QUERY_BLOCK * KEY_BLOCK],
+            product: vec![0.0; QUERY_BLOCK * HEAD_WIDTH],
+            accumulator: vec![0.0; QUERY_BLOCK * HEAD_WIDTH],
+            max: vec![0.0; QUERY_BLOCK],
+            sum: vec![0.0; QUERY_BLOCK],
+        }
+    }
 }
 
 fn attention(query: &[f32], key: &[f32], value: &[f32]) -> Vec<f32> {
     let tokens = query.len() / WIDTH;
-    let stride = tokens * HEAD_WIDTH;
-    let keys = head_major(key);
-    let values = head_major(value);
+    let key_panels = tokens.div_ceil(PANEL_WIDTH);
+    let padded = key_panels * PANEL_WIDTH;
+    let keys = pack_keys(key, tokens, key_panels);
+    let values = pack_values(value, padded);
     let scale = (HEAD_WIDTH as f32).sqrt().recip();
+    let tile = tile_kernel();
     let mut output = vec![0.0; query.len()];
     output
-        .par_chunks_exact_mut(WIDTH)
-        .zip(query.par_chunks_exact(WIDTH))
-        .for_each_init(
-            || vec![0.0; tokens],
-            |scores, (out, query)| {
-                let query_heads = query.as_chunks::<HEAD_WIDTH>().0;
-                let output_heads = out.as_chunks_mut::<HEAD_WIDTH>().0;
-                for ((dst, q), (keys, values)) in output_heads
+        .par_chunks_mut(QUERY_BLOCK * WIDTH)
+        .zip(query.par_chunks(QUERY_BLOCK * WIDTH))
+        .for_each_init(Scratch::new, |scratch, (out, query)| {
+            let rows = query.len() / WIDTH;
+            for head in 0..HEADS {
+                attend_head(
+                    scratch,
+                    AttentionHead {
+                        tile,
+                        query,
+                        rows,
+                        head,
+                        tokens,
+                        keys: keys
+                            .get(head * key_panels * HEAD_WIDTH..)
+                            .unwrap_or_default(),
+                        values: values
+                            .get(head * HEAD_PANELS * padded..)
+                            .unwrap_or_default(),
+                        padded,
+                        scale,
+                    },
+                );
+                for ((out, accumulated), &sum) in out
+                    .as_chunks_mut::<WIDTH>()
+                    .0
                     .iter_mut()
-                    .zip(query_heads)
-                    .zip(keys.chunks_exact(stride).zip(values.chunks_exact(stride)))
+                    .zip(scratch.accumulator.as_chunks::<HEAD_WIDTH>().0)
+                    .zip(&scratch.sum)
                 {
-                    let mut max = f32::NEG_INFINITY;
-                    for (score, key) in scores.iter_mut().zip(keys.as_chunks::<HEAD_WIDTH>().0) {
-                        *score = dot_head(q, key) * scale;
-                        max = max.max(*score);
-                    }
-                    let sum: f32 = scores
-                        .iter_mut()
-                        .map(|score| {
-                            *score = (*score - max).exp();
-                            *score
-                        })
-                        .sum();
-                    let inverse = sum.recip();
-                    for (&score, value) in scores.iter().zip(values.as_chunks::<HEAD_WIDTH>().0) {
-                        let probability = score * inverse;
-                        for (output, &value) in dst.iter_mut().zip(value) {
-                            *output += probability * value;
+                    let inverse = (1.0 / sum) as f32;
+                    let start = head * HEAD_WIDTH;
+                    if let Some(out) = out.get_mut(start..start + HEAD_WIDTH) {
+                        for (out, &value) in out.iter_mut().zip(accumulated) {
+                            *out = value * inverse;
                         }
                     }
                 }
-            },
-        );
+            }
+        });
     output
 }
 
-fn dot_head(a: &[f32; HEAD_WIDTH], b: &[f32; HEAD_WIDTH]) -> f32 {
-    let mut lanes = [0.0; 8];
-    for (a, b) in a.as_chunks::<8>().0.iter().zip(b.as_chunks::<8>().0) {
-        for ((sum, &x), &y) in lanes.iter_mut().zip(a).zip(b) {
-            *sum += x * y;
+struct AttentionHead<'a> {
+    tile: Tile,
+    query: &'a [f32],
+    rows: usize,
+    head: usize,
+    tokens: usize,
+    keys: &'a [Panel],
+    values: &'a [Panel],
+    padded: usize,
+    scale: f32,
+}
+
+fn attend_head(scratch: &mut Scratch, job: AttentionHead) {
+    let Scratch {
+        query,
+        scores,
+        product,
+        accumulator,
+        max,
+        sum,
+    } = scratch;
+    let query = query.get_mut(..job.rows * HEAD_WIDTH).unwrap_or_default();
+    for (dst, source) in query
+        .as_chunks_mut::<HEAD_WIDTH>()
+        .0
+        .iter_mut()
+        .zip(job.query.as_chunks::<WIDTH>().0)
+    {
+        let start = job.head * HEAD_WIDTH;
+        if let Some(source) = source.get(start..start + HEAD_WIDTH) {
+            dst.copy_from_slice(source);
         }
     }
-    lanes.into_iter().sum()
+    max.fill(f32::NEG_INFINITY);
+    sum.fill(0.0);
+    accumulator.fill(0.0);
+    let product = product.get_mut(..job.rows * HEAD_WIDTH).unwrap_or_default();
+
+    for start in (0..job.padded).step_by(KEY_BLOCK) {
+        let block = KEY_BLOCK.min(job.padded - start);
+        let valid = job.tokens.saturating_sub(start).min(block);
+        let first_panel = start / PANEL_WIDTH;
+        let scores = scores.get_mut(..job.rows * block).unwrap_or_default();
+        multiply_into(
+            job.tile,
+            query,
+            HEAD_WIDTH,
+            block / PANEL_WIDTH,
+            |panel| {
+                let start = (first_panel + panel) * HEAD_WIDTH;
+                job.keys.get(start..start + HEAD_WIDTH).unwrap_or_default()
+            },
+            scores,
+        );
+        for (((row, max), sum), accumulated) in scores
+            .chunks_exact_mut(block)
+            .zip(max.iter_mut())
+            .zip(sum.iter_mut())
+            .zip(accumulator.as_chunks_mut::<HEAD_WIDTH>().0)
+        {
+            let Some((live, padding)) = row.split_at_mut_checked(valid) else {
+                continue;
+            };
+            padding.fill(0.0);
+            let block_max = live
+                .iter_mut()
+                .map(|score| {
+                    *score *= job.scale;
+                    *score
+                })
+                .fold(f32::NEG_INFINITY, f32::max);
+            let new_max = max.max(block_max);
+            let alpha = (*max - new_max).exp();
+            let partial: f64 = live
+                .iter_mut()
+                .map(|score| {
+                    *score = (*score - new_max).exp();
+                    f64::from(*score)
+                })
+                .sum();
+            *sum = *sum * f64::from(alpha) + partial;
+            *max = new_max;
+            for value in accumulated {
+                *value *= alpha;
+            }
+        }
+        multiply_into(
+            job.tile,
+            scores,
+            block,
+            HEAD_PANELS,
+            |panel| {
+                let start = panel * job.padded + start;
+                job.values.get(start..start + block).unwrap_or_default()
+            },
+            product,
+        );
+        for (accumulated, &value) in accumulator.iter_mut().zip(product.iter()) {
+            *accumulated += value;
+        }
+    }
 }
 
 impl Norm {
@@ -319,47 +467,40 @@ pub(crate) fn gelu(values: &mut [f32]) {
     });
 }
 
+const ROW_BLOCK: usize = 64;
+
 impl Linear {
     fn apply(&self, input: &[f32]) -> Vec<f32> {
-        let rows = input.len() / self.input_width;
+        let inner = self.input_width;
+        let rows = input.len() / inner;
         let width = self.output_width();
-        let mut panels = vec![[0.0; PANEL_WIDTH]; rows * width / PANEL_WIDTH];
-        let multiply = panel_multiply();
-        panels
-            .par_chunks_exact_mut(rows)
-            .zip(self.weights.par_chunks_exact(self.input_width))
-            .for_each(|(output, weights)| {
-                let (groups, tail) = output.as_chunks_mut::<4>();
-                let mut inputs = input.chunks_exact(4 * self.input_width);
-                for (output, source) in groups.iter_mut().zip(&mut inputs) {
-                    let mut source = source.chunks_exact(self.input_width);
-                    let rows = std::array::from_fn(|_| source.next().unwrap_or_default());
-                    *output = multiply(weights, rows);
-                }
-                for (output, source) in tail
-                    .iter_mut()
-                    .zip(inputs.remainder().chunks_exact(self.input_width))
-                {
-                    *output = multiply_row(weights, source);
-                }
-            });
-
+        let panel_count = width / PANEL_WIDTH;
+        let row_block = rows
+            .div_ceil(2 * rayon::current_num_threads())
+            .next_multiple_of(TILE_ROWS)
+            .clamp(TILE_ROWS, ROW_BLOCK);
+        let tile = tile_kernel();
         let mut output = vec![0.0; rows * width];
         output
-            .par_chunks_exact_mut(width)
-            .enumerate()
-            .for_each(|(row, out)| {
-                for (dst, src) in out
-                    .as_chunks_mut::<PANEL_WIDTH>()
-                    .0
-                    .iter_mut()
-                    .zip(panels.iter().skip(row).step_by(rows))
-                {
-                    *dst = *src;
-                }
+            .par_chunks_mut(row_block * width)
+            .zip(input.par_chunks(row_block * inner))
+            .for_each(|(out, input)| {
+                multiply_into(
+                    tile,
+                    input,
+                    inner,
+                    panel_count,
+                    |panel| {
+                        let start = panel * inner;
+                        self.weights.get(start..start + inner).unwrap_or_default()
+                    },
+                    out,
+                );
                 if let Some(bias) = &self.bias {
-                    for (value, &bias) in out.iter_mut().zip(bias) {
-                        *value += bias;
+                    for row in out.chunks_exact_mut(width) {
+                        for (value, &bias) in row.iter_mut().zip(bias) {
+                            *value += bias;
+                        }
                     }
                 }
             });
@@ -368,49 +509,98 @@ impl Linear {
 }
 
 type Panel = [f32; PANEL_WIDTH];
-type Multiply = fn(&[Panel], [&[f32]; 4]) -> [Panel; 4];
+const TILE_ROWS: usize = 4;
+const TILE_PANELS: usize = 2;
+type Tile = fn([&[f32]; TILE_ROWS], [&[Panel]; TILE_PANELS]) -> [[Panel; TILE_PANELS]; TILE_ROWS];
 
-fn multiply_row(weights: &[Panel], input: &[f32]) -> Panel {
-    let mut output = [0.0; PANEL_WIDTH];
-    for (weight, &input) in weights.iter().zip(input) {
-        for (sum, &weight) in output.iter_mut().zip(weight) {
-            *sum += weight * input;
+fn multiply_into<'a>(
+    tile: Tile,
+    input: &[f32],
+    inner: usize,
+    panel_count: usize,
+    panel: impl Fn(usize) -> &'a [Panel],
+    output: &mut [f32],
+) {
+    let width = panel_count * PANEL_WIDTH;
+    for first in (0..panel_count).step_by(TILE_PANELS) {
+        let columns: [usize; TILE_PANELS] =
+            std::array::from_fn(|offset| (first + offset).min(panel_count - 1));
+        let panels = columns.map(&panel);
+        for (source, out) in input
+            .chunks(TILE_ROWS * inner)
+            .zip(output.chunks_mut(TILE_ROWS * width))
+        {
+            let first_row = source.get(..inner).unwrap_or_default();
+            let mut source = source.chunks_exact(inner);
+            let rows = std::array::from_fn(|_| source.next().unwrap_or(first_row));
+            let result = tile(rows, panels);
+            for (out, result) in out.chunks_exact_mut(width).zip(result) {
+                for (&column, values) in columns.iter().zip(result) {
+                    let start = column * PANEL_WIDTH;
+                    if let Some(out) = out.get_mut(start..start + PANEL_WIDTH) {
+                        out.copy_from_slice(&values);
+                    }
+                }
+            }
         }
     }
-    output
 }
 
-fn multiply_portable(weights: &[Panel], rows: [&[f32]; 4]) -> [Panel; 4] {
-    rows.map(|row| multiply_row(weights, row))
+fn tile_portable(
+    rows: [&[f32]; TILE_ROWS],
+    panels: [&[Panel]; TILE_PANELS],
+) -> [[Panel; TILE_PANELS]; TILE_ROWS] {
+    rows.map(|row| {
+        panels.map(|weights| {
+            let mut output = [0.0; PANEL_WIDTH];
+            for (weight, &input) in weights.iter().zip(row) {
+                for (sum, &weight) in output.iter_mut().zip(weight) {
+                    *sum += weight * input;
+                }
+            }
+            output
+        })
+    })
 }
 
-fn panel_multiply() -> Multiply {
+fn tile_kernel() -> Tile {
     #[cfg(target_arch = "x86_64")]
     if std::is_x86_feature_detected!("avx") && std::is_x86_feature_detected!("fma") {
-        return |weights, rows| unsafe { multiply_fma(weights, rows) };
+        return |rows, panels| unsafe { tile_fma(rows, panels) };
     }
-    multiply_portable
+    tile_portable
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx,fma")]
-fn multiply_fma(weights: &[Panel], [a, b, c, d]: [&[f32]; 4]) -> [Panel; 4] {
+fn tile_fma(
+    [a, b, c, d]: [&[f32]; TILE_ROWS],
+    [left, right]: [&[Panel]; TILE_PANELS],
+) -> [[Panel; TILE_PANELS]; TILE_ROWS] {
     use std::arch::x86_64::*;
 
-    let mut row_a = _mm256_setzero_ps();
-    let mut row_b = _mm256_setzero_ps();
-    let mut row_c = _mm256_setzero_ps();
-    let mut row_d = _mm256_setzero_ps();
-    for ((weight, (&a, &b)), (&c, &d)) in weights.iter().zip(a.iter().zip(b)).zip(c.iter().zip(d)) {
-        let weight = unsafe { _mm256_loadu_ps(weight.as_ptr()) };
-        row_a = _mm256_fmadd_ps(weight, _mm256_set1_ps(a), row_a);
-        row_b = _mm256_fmadd_ps(weight, _mm256_set1_ps(b), row_b);
-        row_c = _mm256_fmadd_ps(weight, _mm256_set1_ps(c), row_c);
-        row_d = _mm256_fmadd_ps(weight, _mm256_set1_ps(d), row_d);
+    let mut sums = [_mm256_setzero_ps(); TILE_ROWS * TILE_PANELS];
+    for ((left, right), ((&a, &b), (&c, &d))) in left
+        .iter()
+        .zip(right)
+        .zip(a.iter().zip(b).zip(c.iter().zip(d)))
+    {
+        let left = unsafe { _mm256_loadu_ps(left.as_ptr()) };
+        let right = unsafe { _mm256_loadu_ps(right.as_ptr()) };
+        for (sums, input) in sums
+            .as_chunks_mut::<TILE_PANELS>()
+            .0
+            .iter_mut()
+            .zip([a, b, c, d])
+        {
+            let input = _mm256_set1_ps(input);
+            sums[0] = _mm256_fmadd_ps(left, input, sums[0]);
+            sums[1] = _mm256_fmadd_ps(right, input, sums[1]);
+        }
     }
-    let mut output = [[0.0; PANEL_WIDTH]; 4];
-    for (dst, row) in output.iter_mut().zip([row_a, row_b, row_c, row_d]) {
-        unsafe { _mm256_storeu_ps(dst.as_mut_ptr(), row) };
+    let mut output = [[[0.0; PANEL_WIDTH]; TILE_PANELS]; TILE_ROWS];
+    for (dst, sum) in output.as_flattened_mut().iter_mut().zip(sums) {
+        unsafe { _mm256_storeu_ps(dst.as_mut_ptr(), sum) };
     }
     output
 }
