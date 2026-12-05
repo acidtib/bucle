@@ -18,6 +18,11 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 use crate::session::{Channel, Completion, GenerationEvent, Options, Prepared, Session, ToolCall};
 
 const MODEL: &str = "inkling-2-mini";
+const IMAGE_OMITTED: &str = "[image omitted: this server has no vision encoder loaded]";
+
+fn image_note() -> Value {
+    json!({"type": "text", "text": IMAGE_OMITTED})
+}
 
 #[derive(Clone, Copy)]
 enum Api {
@@ -67,15 +72,18 @@ impl ChatRequest {
                 matches!(role, "system" | "user" | "assistant" | "tool"),
                 "unsupported message role {role}"
             );
-            if let Some(parts) = message.get("content").and_then(Value::as_array) {
-                ensure!(
-                    parts.iter().all(|part| part.is_string()
-                        || matches!(
-                            part.get("type").and_then(Value::as_str),
-                            Some("text" | "input_text")
-                        )),
-                    "only text content is supported"
-                );
+            if let Some(parts) = message.get_mut("content").and_then(Value::as_array_mut) {
+                for part in parts {
+                    if part.is_string() {
+                        continue;
+                    }
+                    match part.get("type").and_then(Value::as_str) {
+                        Some("text" | "input_text") => {}
+                        Some("image_url" | "input_image" | "image") => *part = image_note(),
+                        Some(kind) => bail!("unsupported content part {kind}"),
+                        None => bail!("unsupported content part without a type"),
+                    }
+                }
             }
             if let Some(calls) = message.get_mut("tool_calls").and_then(Value::as_array_mut) {
                 for call in calls {
@@ -197,6 +205,7 @@ fn from_anthropic(messages: Vec<Value>) -> Result<Vec<Value>> {
         for block in blocks {
             match block.get("type").and_then(Value::as_str) {
                 Some("text") => text.push(json!({"type": "text", "text": block.get("text")})),
+                Some("image") => text.push(image_note()),
                 Some("thinking") => {
                     reasoning.push_str(block.get("thinking").and_then(Value::as_str).unwrap_or_default());
                 }
@@ -239,7 +248,9 @@ fn tool_result_text(block: &Value) -> Result<Value> {
             .iter()
             .map(|part| match part.get("type").and_then(Value::as_str) {
                 Some("text") => Ok(json!({"type": "text", "text": part.get("text")})),
-                _ => bail!("only text tool results are supported"),
+                Some("image") => Ok(image_note()),
+                Some(kind) => bail!("unsupported content part {kind}"),
+                None => bail!("unsupported content part without a type"),
             })
             .collect::<Result<_>>()
             .map(Value::Array),
@@ -1312,6 +1323,119 @@ mod tests {
     }
 
     #[test]
+    fn openai_image_parts_become_a_text_note() -> Result<()> {
+        let parsed = request(
+            Api::OpenAi,
+            json!({"messages": [{"role": "user", "content": [
+                {"type": "text", "text": "before"},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
+                {"type": "text", "text": "middle"},
+                {"type": "input_image", "image_url": "data:image/png;base64,BBBB"},
+                {"type": "text", "text": "after"},
+            ]}]}),
+        )?;
+        assert_eq!(
+            parsed.messages.pointer("/0/content"),
+            Some(&json!([
+                {"type": "text", "text": "before"},
+                {"type": "text", "text": IMAGE_OMITTED},
+                {"type": "text", "text": "middle"},
+                {"type": "text", "text": IMAGE_OMITTED},
+                {"type": "text", "text": "after"},
+            ]))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn openai_tool_image_parts_become_a_text_note() -> Result<()> {
+        let parsed = request(
+            Api::OpenAi,
+            json!({"messages": [
+                {"role": "user", "content": "capture the screen"},
+                {"role": "assistant", "content": "", "tool_calls": [
+                    {"id": "call", "type": "function",
+                     "function": {"name": "screenshot", "arguments": "{}"}}
+                ]},
+                {"role": "tool", "tool_call_id": "call", "content": [
+                    {"type": "image", "image": "data:image/png;base64,CCCC"},
+                ]},
+            ]}),
+        )?;
+        assert_eq!(
+            parsed.messages.pointer("/2/content"),
+            Some(&json!([{"type": "text", "text": IMAGE_OMITTED}]))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn anthropic_user_images_become_a_text_note() -> Result<()> {
+        let parsed = request(
+            Api::Anthropic,
+            json!({"messages": [{"role": "user", "content": [
+                {"type": "text", "text": "before"},
+                {"type": "image", "source": {
+                    "type": "base64", "media_type": "image/png", "data": "AAAA"
+                }},
+                {"type": "text", "text": "after"},
+            ]}]}),
+        )?;
+        assert_eq!(
+            parsed.messages.pointer("/0/content"),
+            Some(&json!([
+                {"type": "text", "text": "before"},
+                {"type": "text", "text": IMAGE_OMITTED},
+                {"type": "text", "text": "after"},
+            ]))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn anthropic_tool_result_images_become_a_text_note() -> Result<()> {
+        let parsed = request(
+            Api::Anthropic,
+            json!({"messages": [{"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "call", "content": [
+                    {"type": "text", "text": "before"},
+                    {"type": "image", "source": {
+                        "type": "base64", "media_type": "image/png", "data": "BBBB"
+                    }},
+                    {"type": "text", "text": "after"},
+                ]},
+            ]}]}),
+        )?;
+        assert_eq!(
+            parsed.messages,
+            json!([{"role": "tool", "tool_call_id": "call", "content": [
+                {"type": "text", "text": "before"},
+                {"type": "text", "text": IMAGE_OMITTED},
+                {"type": "text", "text": "after"},
+            ]}])
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn unsupported_content_parts_are_rejected_by_type() {
+        for kind in ["input_audio", "audio", "file", "document", "video"] {
+            let error = request(
+                Api::OpenAi,
+                json!({"messages": [{"role": "user", "content": [{"type": kind}]}]}),
+            )
+            .err()
+            .map(|error| error.to_string());
+            assert!(
+                error.as_deref().is_some_and(
+                    |error| error.contains(&format!("unsupported content part {kind}"))
+                ),
+                "{kind}: {error:?}"
+            );
+        }
+    }
+
+    #[test]
     fn only_known_post_endpoints_read_the_body() {
         let head = |method, url: &str| Head {
             method,
@@ -1488,7 +1612,7 @@ mod tests {
         for body in [
             r#"{"messages": "hi"}"#,
             r#"{"messages": [{"role": 7, "content": "hi"}]}"#,
-            r#"{"messages": [{"role": "user", "content": [{"type": "image"}]}]}"#,
+            r#"{"messages": [{"role": "user", "content": [{"type": "input_audio"}]}]}"#,
             r#"{"messages": [{"role": "user", "content": "hi"}], "max_tokens": "10"}"#,
             r#"{"messages": [{"role": "user", "content": "hi"}], "temperature": "hot"}"#,
             r#"{"messages": [{"role": "user", "content": "hi"}], "stream": 1}"#,
