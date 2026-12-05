@@ -3697,3 +3697,254 @@ extern "C" __global__ void swiglu(const float *gate, const float *up, float *out
     const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i < len) out[i] = gate[i] / (1.0f + expf(-gate[i])) * up[i];
 }
+
+template <uint Tokens, uint Rows>
+__device__ void vision_gemm_tile(
+    const float *input, const __half *weights, const float *bias, float *output,
+    uint tokens, uint inner, uint rows, uint has_bias, uint gelu
+) {
+    constexpr uint depth = 16;
+    constexpr uint token_registers = Tokens / 4;
+    constexpr uint row_registers = Rows / warp;
+    __shared__ float activations[depth][Tokens + 2];
+    __shared__ float matrix[depth][Rows];
+    const uint lane = threadIdx.x % warp;
+    const uint group = threadIdx.x / warp;
+    const uint token_start = blockIdx.y * Tokens;
+    const uint row_start = blockIdx.x * Rows;
+    float accum[token_registers][row_registers] = {};
+
+    for (uint start = 0; start < inner; start += depth) {
+        for (uint i = threadIdx.x; i < Tokens * depth; i += threads) {
+            const uint t = token_start + i / depth;
+            const uint k = start + i % depth;
+            activations[i % depth][i / depth] = t < tokens && k < inner
+                ? input[t * inner + k] : 0.0f;
+        }
+        for (uint i = threadIdx.x; i < depth * Rows; i += threads) {
+            const uint r = row_start + i % Rows;
+            const uint k = start + i / Rows;
+            matrix[i / Rows][i % Rows] = r < rows && k < inner
+                ? __half2float(weights[(r / warp * inner + k) * warp + r % warp]) : 0.0f;
+        }
+        __syncthreads();
+        #pragma unroll
+        for (uint k = 0; k < depth; ++k) {
+            float b[row_registers];
+            #pragma unroll
+            for (uint r = 0; r < row_registers; ++r)
+                b[r] = matrix[k][lane + r * warp];
+            #pragma unroll
+            for (uint t = 0; t < token_registers; ++t) {
+                const float a = activations[k][group * token_registers + t];
+                #pragma unroll
+                for (uint r = 0; r < row_registers; ++r)
+                    accum[t][r] = fmaf(a, b[r], accum[t][r]);
+            }
+        }
+        __syncthreads();
+    }
+
+    #pragma unroll
+    for (uint r = 0; r < row_registers; ++r) {
+        const uint row = row_start + lane + r * warp;
+        if (row >= rows) continue;
+        const float offset = has_bias ? bias[row] : 0.0f;
+        #pragma unroll
+        for (uint t = 0; t < token_registers; ++t) {
+            const uint token = token_start + group * token_registers + t;
+            if (token >= tokens) continue;
+            float result = accum[t][r] + offset;
+            if (gelu)
+                result = 0.5f * result * (1.0f + erff(result * 0.7071067811865475f));
+            output[token * rows + row] = result;
+        }
+    }
+}
+
+extern "C" __global__ void vision_gemm(
+    const float *input, const __half *weights, const float *bias, float *output,
+    uint tokens, uint inner, uint rows, uint has_bias, uint gelu
+) {
+    if (tokens <= 8)
+        vision_gemm_tile<8, 32>(input, weights, bias, output, tokens, inner, rows, has_bias, gelu);
+    else
+        vision_gemm_tile<32, 64>(input, weights, bias, output, tokens, inner, rows, has_bias, gelu);
+}
+
+struct VisionAxis {
+    uint start;
+    uint end;
+    float fraction;
+};
+
+__device__ VisionAxis vision_position_axis(uint i, uint source, uint target) {
+    const float coordinate = (float(i) + 0.5f) / (float(target) / float(source)) - 0.5f;
+    const int lower = int(floorf(coordinate));
+    const int start = min(max(lower, 0), int(source) - 1);
+    const int end = min(max(lower + 1, 0), int(source) - 1);
+    return {uint(start), uint(end), fminf(fmaxf(coordinate - float(start), 0.0f), 1.0f)};
+}
+
+extern "C" __global__ void vision_init(
+    float *hidden, const float *cls, const float *cls_position, const float *positions,
+    uint columns, uint rows, uint source, uint width
+) {
+    const uint i = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint token = i / width;
+    const uint channel = i % width;
+    if (token > columns * rows) return;
+    if (token == 0) {
+        hidden[i] = cls[channel] + cls_position[channel];
+    } else if (columns == source && rows == source) {
+        hidden[i] += positions[i - width];
+    } else {
+        const VisionAxis x = vision_position_axis((token - 1) % columns, source, columns);
+        const VisionAxis y = vision_position_axis((token - 1) / columns, source, rows);
+        const float a = positions[(y.start * source + x.start) * width + channel];
+        const float b = positions[(y.start * source + x.end) * width + channel];
+        const float c = positions[(y.end * source + x.start) * width + channel];
+        const float d = positions[(y.end * source + x.end) * width + channel];
+        hidden[i] += a * (1.0f - x.fraction) * (1.0f - y.fraction)
+                   + b * x.fraction * (1.0f - y.fraction)
+                   + c * (1.0f - x.fraction) * y.fraction
+                   + d * x.fraction * y.fraction;
+    }
+}
+
+extern "C" __global__ void vision_layer_norm(
+    const float *input, const float *weight, const float *bias, float *output,
+    uint width, float epsilon
+) {
+    __shared__ float reduce[threads / warp];
+    const uint start = blockIdx.x * width;
+    float sum = 0.0f;
+    for (uint i = threadIdx.x; i < width; i += blockDim.x) sum += input[start + i];
+    const float mean = block_sum(sum, reduce) / float(width);
+    float squares = 0.0f;
+    for (uint i = threadIdx.x; i < width; i += blockDim.x) {
+        const float centered = input[start + i] - mean;
+        squares += centered * centered;
+    }
+    const float scale = 1.0f / sqrtf(block_sum(squares, reduce) / float(width) + epsilon);
+    for (uint i = threadIdx.x; i < width; i += blockDim.x)
+        output[start + i] = (input[start + i] - mean) * scale * weight[i] + bias[i];
+}
+
+extern "C" __global__ void vision_rope(
+    float *qkv, const float2 *rotation, uint elements, uint width, uint head_width
+) {
+    const uint i = 2 * (blockIdx.x * blockDim.x + threadIdx.x);
+    if (i >= elements) return;
+    const float2 angle = rotation[(i / width) * (head_width / 2) + (i % head_width) / 2];
+    for (uint offset = i; offset < i + 2 * elements; offset += elements) {
+        const float a = qkv[offset];
+        const float b = qkv[offset + 1];
+        qkv[offset] = a * angle.x - b * angle.y;
+        qkv[offset + 1] = a * angle.y + b * angle.x;
+    }
+}
+
+extern "C" __global__ void vision_attention(
+    const float *qkv, float *output, uint tokens, uint width
+) {
+    constexpr uint query_tile = 16;
+    constexpr uint head_width = 64;
+    constexpr uint queries_per_warp = query_tile / 4;
+    __shared__ float query[query_tile][head_width];
+    __shared__ float keys[head_width][warp + 1];
+    __shared__ float values[warp][head_width];
+    __shared__ float probabilities[query_tile][warp];
+    const uint lane = threadIdx.x % warp;
+    const uint query_row = (threadIdx.x / warp) * queries_per_warp;
+    const uint first_query = blockIdx.x * query_tile;
+    const uint head = blockIdx.y * head_width;
+    const uint plane = tokens * width;
+
+    for (uint i = threadIdx.x; i < query_tile * head_width; i += threads) {
+        const uint token = first_query + i / head_width;
+        query[i / head_width][i % head_width] = token < tokens
+            ? qkv[token * width + head + i % head_width] : 0.0f;
+    }
+    float maximum[queries_per_warp];
+    float sums[queries_per_warp] = {};
+    float accum[queries_per_warp][2] = {};
+    #pragma unroll
+    for (uint q = 0; q < queries_per_warp; ++q) maximum[q] = -INFINITY;
+
+    for (uint first_key = 0; first_key < tokens; first_key += warp) {
+        for (uint i = threadIdx.x; i < warp * head_width; i += threads) {
+            const uint token = first_key + i / head_width;
+            const uint offset = token * width + head + i % head_width;
+            keys[i % head_width][i / head_width] = token < tokens ? qkv[plane + offset] : 0.0f;
+            values[i / head_width][i % head_width] = token < tokens ? qkv[2 * plane + offset] : 0.0f;
+        }
+        __syncthreads();
+
+        float scores[queries_per_warp] = {};
+        #pragma unroll 4
+        for (uint d = 0; d < head_width; ++d) {
+            const float key = keys[d][lane];
+            #pragma unroll
+            for (uint q = 0; q < queries_per_warp; ++q)
+                scores[q] = fmaf(query[query_row + q][d], key, scores[q]);
+        }
+        #pragma unroll
+        for (uint q = 0; q < queries_per_warp; ++q) {
+            const float score = first_key + lane < tokens ? scores[q] * 0.125f : -INFINITY;
+            float next = score;
+            for (uint step = warp / 2; step > 0; step /= 2)
+                next = fmaxf(next, __shfl_xor_sync(0xffffffff, next, step));
+            next = fmaxf(next, maximum[q]);
+            const float carry = expf(maximum[q] - next);
+            const float weight = expf(score - next);
+            maximum[q] = next;
+            sums[q] = sums[q] * carry + __shfl_sync(0xffffffff, warp_sum(weight), 0);
+            accum[q][0] *= carry;
+            accum[q][1] *= carry;
+            probabilities[query_row + q][lane] = weight;
+        }
+        __syncwarp();
+        #pragma unroll 4
+        for (uint k = 0; k < warp; ++k) {
+            const float a = values[k][lane];
+            const float b = values[k][lane + warp];
+            #pragma unroll
+            for (uint q = 0; q < queries_per_warp; ++q) {
+                const float weight = probabilities[query_row + q][k];
+                accum[q][0] = fmaf(weight, a, accum[q][0]);
+                accum[q][1] = fmaf(weight, b, accum[q][1]);
+            }
+        }
+        __syncthreads();
+    }
+
+    #pragma unroll
+    for (uint q = 0; q < queries_per_warp; ++q) {
+        const uint token = first_query + query_row + q;
+        if (token >= tokens) continue;
+        const uint offset = token * width + head + lane;
+        const float inverse = 1.0f / sums[q];
+        output[offset] = accum[q][0] * inverse;
+        output[offset + warp] = accum[q][1] * inverse;
+    }
+}
+
+extern "C" __global__ void vision_residual(
+    float *hidden, const float *update, const float *scale, uint elements, uint width
+) {
+    const uint i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < elements) hidden[i] += update[i] * scale[i % width];
+}
+
+extern "C" __global__ void vision_merge(
+    const float *hidden, float *output, uint elements, uint columns, uint width
+) {
+    const uint i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= elements) return;
+    const uint patch = i / width;
+    const uint merged = patch / 4;
+    const uint top_left = 1 + 2 * (merged / (columns / 2) * columns + merged % (columns / 2));
+    const uint source = top_left + patch % 2 + (patch % 4 / 2) * columns;
+    output[i] = hidden[source * width + i % width];
+}

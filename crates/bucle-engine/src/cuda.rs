@@ -249,6 +249,7 @@ mod pool;
 mod prefix;
 mod profile;
 mod timing;
+pub mod vision;
 mod weights;
 mod workers;
 
