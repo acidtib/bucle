@@ -1,4 +1,4 @@
-use std::net::{IpAddr, SocketAddr, TcpListener, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, UdpSocket};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -182,12 +182,8 @@ pub fn start_services(args: &PoolArgs) -> Result<()> {
         return Ok(());
     }
     if let Some(owner) = owner {
-        let (_, port) = owner
-            .addr()
-            .rsplit_once(':')
-            .context("owner address has no port")?;
-        let listen = format!("0.0.0.0:{port}");
-        let listener = TcpListener::bind(&listen)
+        let listen = request_bind_addr(owner.addr())?;
+        let listener = TcpListener::bind(listen)
             .with_context(|| format!("listen for pool requests on {listen}"))?;
         eprintln!(
             "Pool {}: owner, answering join and membership requests on {}",
@@ -222,6 +218,20 @@ pub fn start_services(args: &PoolArgs) -> Result<()> {
     Ok(())
 }
 
+fn request_bind_addr(owner: &str) -> Result<SocketAddr> {
+    let port = owner
+        .rsplit_once(':')
+        .context("owner address has no port")?
+        .1
+        .parse::<u16>()
+        .context("owner address has an invalid port")?;
+    let ip = match owner.parse::<SocketAddr>() {
+        Ok(addr) if addr.is_ipv6() => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+        _ => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+    };
+    Ok(SocketAddr::new(ip, port))
+}
+
 fn run_node(dir: PoolDir, listen: SocketAddr, advertise: Option<IpAddr>, mdns: bool) -> Result<()> {
     let dir = Arc::new(dir);
     let (identity, held) = {
@@ -249,13 +259,13 @@ fn run_node(dir: PoolDir, listen: SocketAddr, advertise: Option<IpAddr>, mdns: b
             let ip = match advertise {
                 Some(ip) => ip,
                 None if bound.ip().is_unspecified() => {
-                    lan_ip().context("pass --advertise IP to select the published address")?
+                    lan_ip().context("pass --pool-advertise IP to select the published address")?
                 }
                 None => bound.ip(),
             };
             ensure!(
                 ip.is_ipv4() == bound.is_ipv4(),
-                "advertised IP family does not match the listen address; pass --advertise IP"
+                "advertised IP family does not match the listen address; pass --pool-advertise IP"
             );
             let addr = match (advertise, bound.ip().is_unspecified()) {
                 (None, false) => bound,
@@ -602,4 +612,34 @@ fn cuda_devices(mut devices: Vec<Device>) -> Result<Vec<Device>> {
         });
     }
     Ok(devices)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn request_bind_addr_binds_any_address_in_the_owner_family() {
+        for (owner, bind) in [
+            ("192.168.1.5:7741", "0.0.0.0:7741"),
+            ("0.0.0.0:7741", "0.0.0.0:7741"),
+            ("myhost:7741", "0.0.0.0:7741"),
+            ("[::1]:7741", "[::]:7741"),
+            ("[fe80::1]:9000", "[::]:9000"),
+            ("[2001:db8::1]:7741", "[::]:7741"),
+        ] {
+            assert_eq!(
+                request_bind_addr(owner).unwrap().to_string(),
+                bind,
+                "owner {owner}"
+            );
+        }
+    }
+
+    #[test]
+    fn request_bind_addr_rejects_addresses_without_a_valid_port() {
+        for owner in ["myhost", "myhost:", "myhost:http"] {
+            assert!(request_bind_addr(owner).is_err(), "accepted {owner}");
+        }
+    }
 }
