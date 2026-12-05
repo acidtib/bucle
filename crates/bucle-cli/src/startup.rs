@@ -1,4 +1,7 @@
-use std::{ffi::OsString, path::PathBuf};
+use std::{
+    ffi::OsString,
+    path::{Path, PathBuf},
+};
 
 use anyhow::{Context, Result, ensure};
 use bucle_engine::{
@@ -6,8 +9,10 @@ use bucle_engine::{
     cuda::{
         AttentionFormat, CudaState, DRAFTER_VRAM_MIB, INITIAL_KV_TOKENS, KvDevice, KvFormat,
         KvLocation, KvPlan, PrefillActivations, is_driver_too_old, plan_kv,
+        vision::{VisionEncoder, planned_vram_bytes},
     },
     layout::ExpertLayout,
+    vision::Projector,
 };
 use bucle_tokens::{ChatTemplate, Tokenizer};
 use clap::Args;
@@ -17,8 +22,58 @@ use crate::{
     device_costs::{self, DeviceCostsArgs},
     hub::{self, Role},
     prefix_cache::{self, PrefixCache},
-    session::Session,
+    session::{Session, Vision},
 };
+
+#[derive(Clone, Copy, Default)]
+pub struct Reserve {
+    pub draft: bool,
+    pub vision_bytes: usize,
+}
+
+#[derive(Args)]
+pub(crate) struct VisionArgs {
+    #[arg(
+        long,
+        value_name = "PATH",
+        conflicts_with = "no_vision",
+        help = "Vision projector GGUF for image input; by default an mmproj GGUF next to the model"
+    )]
+    mmproj: Option<PathBuf>,
+    #[arg(
+        long,
+        help = "Load no vision projector; images in requests become a text note"
+    )]
+    no_vision: bool,
+}
+
+impl VisionArgs {
+    fn projector(&self, model: &Path) -> Result<Option<PathBuf>> {
+        if self.no_vision {
+            return Ok(None);
+        }
+        if let Some(path) = &self.mmproj {
+            ensure!(path.is_file(), "missing projector GGUF: {}", path.display());
+            return Ok(Some(path.clone()));
+        }
+        let Some(dir) = model.parent() else {
+            return Ok(None);
+        };
+        let dir = if dir.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            dir
+        };
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return Ok(None);
+        };
+        let names: Vec<String> = entries
+            .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+            .filter(|name| dir.join(name).is_file())
+            .collect();
+        Ok(hub::pick_projector(&names).map(|name| dir.join(name)))
+    }
+}
 
 /// K/V cache storage format selected by `--kv-format`.
 #[derive(Clone, Copy, Debug, clap::ValueEnum)]
@@ -129,6 +184,7 @@ fn default_prefix_dir() -> Result<PathBuf> {
 pub(crate) fn with_session(
     args: &ModelArgs,
     prefix_args: &PrefixCacheArgs,
+    vision: Option<&VisionArgs>,
     run: impl FnOnce(&mut Session<'_>, &[usize]) -> Result<()>,
 ) -> Result<()> {
     crate::gpus::report_startup()?;
@@ -152,6 +208,18 @@ pub(crate) fn with_session(
         .chain(args.experts.as_deref())
         .chain(draft.as_deref())
         .collect();
+    let projector = match vision {
+        Some(vision) => vision.projector(&model_path)?,
+        None => None,
+    };
+    let projector = projector
+        .map(|path| -> Result<_> {
+            let projector = Projector::load(&path)
+                .with_context(|| format!("load vision projector {}", path.display()))?;
+            projector.check_output_width(model.width())?;
+            Ok((path, projector))
+        })
+        .transpose()?;
     let tokenizer = Tokenizer::load(&model_path)?;
     let template = ChatTemplate::new(tokenizer.chat_template())?;
     let format = args.kv_format.into();
@@ -160,7 +228,14 @@ pub(crate) fn with_session(
     let plan = plan_memory(
         &model,
         layout.dense_bytes(),
-        draft.is_some(),
+        Reserve {
+            draft: draft.is_some(),
+            vision_bytes: if projector.is_some() {
+                planned_vram_bytes()
+            } else {
+                0
+            },
+        },
         args.context,
         args.expert_cache_mib,
         format,
@@ -210,6 +285,21 @@ pub(crate) fn with_session(
     );
     print_expert_pool(&state, &model, args.attn_format, args.prefill_activations)?;
     let mut session = Session::new(state, tokenizer, template, context, draft.is_some());
+    match projector {
+        Some((path, projector)) => {
+            let encoder = VisionEncoder::new(&projector, 0)
+                .context("load the vision encoder on GPU 0; --no-vision skips it")?;
+            drop(projector);
+            eprintln!(
+                "Vision encoder: {} ({} MiB on GPU 0, up to {} MiB while encoding)",
+                path.display(),
+                encoder.vram_bytes() / MIB,
+                planned_vram_bytes() / MIB
+            );
+            session.set_vision(Vision::new(encoder, model.width()));
+        }
+        None => eprintln!("Vision encoder: off; images in requests become a text note"),
+    }
     if !prefix_args.no_prefix_cache && prefix_args.prefix_cache_mib == 0 {
         eprintln!("Prefix cache: off (--prefix-cache-mib 0)");
     }
@@ -252,6 +342,7 @@ pub(crate) fn fixed_bytes(
     draft: bool,
     large_chunk_ring_bytes: usize,
     attention_bytes_saved: usize,
+    vision_bytes: usize,
 ) -> Result<usize> {
     let dense = usize::try_from(dense_bytes).context("dense model too large for this platform")?;
     let work = ENGINE_WORK_MIB
@@ -265,6 +356,7 @@ pub(crate) fn fixed_bytes(
         .checked_add(work)
         .and_then(|bytes| bytes.checked_add(drafter))
         .and_then(|bytes| bytes.checked_add(large_chunk_ring_bytes))
+        .and_then(|bytes| bytes.checked_add(vision_bytes))
         .and_then(|bytes| bytes.checked_sub(attention_bytes_saved))
         .context("GPU 0 fixed VRAM reserve overflow")
 }
@@ -395,16 +487,17 @@ fn kv_devices(
     probes: &[crate::gpus::GpuProbe],
     model: &Model,
     dense_bytes: u64,
-    draft: bool,
+    reserve: Reserve,
     attention: AttentionFormat,
     format: KvFormat,
     context: Option<usize>,
 ) -> Result<Vec<KvDevice>> {
     let fixed = fixed_bytes(
         dense_bytes,
-        draft,
+        reserve.draft,
         CudaState::large_chunk_ring_bytes(model, format)?,
         attention.bytes_saved(model),
+        reserve.vision_bytes,
     )?;
     let bytes_per_token = CudaState::context_bytes_per_token(model, format)?;
     let mut readings = Vec::with_capacity(probes.len());
@@ -546,7 +639,7 @@ fn page_counts(pages: &[KvLocation], devices: usize) -> Result<String> {
 pub fn plan_memory(
     model: &Model,
     dense_bytes: u64,
-    draft: bool,
+    reserve: Reserve,
     context: Option<usize>,
     expert_cache_mib: Option<usize>,
     format: KvFormat,
@@ -561,7 +654,7 @@ pub fn plan_memory(
         probes,
         model,
         dense_bytes,
-        draft,
+        reserve,
         attention,
         format,
         context,
@@ -632,11 +725,11 @@ mod tests {
     const FIRST_PAGE: usize = INITIAL_KV_TOKENS * TOKEN_BYTES;
 
     fn q8_fixed() -> usize {
-        fixed_bytes((Q8_DENSE_MIB * MIB) as u64, false, 0, 0).expect("Q8 fixed size")
+        fixed_bytes((Q8_DENSE_MIB * MIB) as u64, false, 0, 0, 0).expect("Q8 fixed size")
     }
 
     fn q8_fixed_with_ring() -> usize {
-        fixed_bytes((Q8_DENSE_MIB * MIB) as u64, false, Q8_RING_MIB * MIB, 0)
+        fixed_bytes((Q8_DENSE_MIB * MIB) as u64, false, Q8_RING_MIB * MIB, 0, 0)
             .expect("Q8 fixed size")
     }
 
@@ -711,15 +804,19 @@ mod tests {
     fn fixed_bytes_covers_dense_weights_engine_work_ring_and_drafter() -> Result<()> {
         let dense = (Q8_DENSE_MIB * MIB) as u64;
         let ring = Q8_RING_MIB * MIB;
-        let fixed = fixed_bytes(dense, false, ring, 0)?;
+        let fixed = fixed_bytes(dense, false, ring, 0, 0)?;
         assert_eq!(fixed, (Q8_DENSE_MIB + ENGINE_WORK_MIB) * MIB + ring);
         assert_eq!(
-            fixed_bytes(dense, true, ring, 0)?,
+            fixed_bytes(dense, true, ring, 0, 0)?,
             fixed + DRAFTER_VRAM_MIB * MIB
         );
         assert_eq!(
-            fixed_bytes(dense, false, ring, 100 * MIB)?,
+            fixed_bytes(dense, false, ring, 100 * MIB, 0)?,
             fixed - 100 * MIB
+        );
+        assert_eq!(
+            fixed_bytes(dense, false, ring, 0, 300 * MIB)?,
+            fixed + 300 * MIB
         );
         Ok(())
     }

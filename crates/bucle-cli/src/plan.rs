@@ -209,7 +209,13 @@ impl Pool {
             .context("sliding-window ring too large")?
             .checked_mul(LARGE_CHUNK_GROWTH)
             .context("sliding-window ring too large")?;
-        let fixed = fixed_bytes(layout.dense_bytes(), false, ring_bytes, 0)?;
+        let fixed = fixed_bytes(
+            layout.dense_bytes(),
+            false,
+            ring_bytes,
+            0,
+            planned_vram_bytes(),
+        )?;
         let bytes_per_token = usize::try_from(layout.kv_bytes_per_token)
             .context("K/V row too large for this platform")?;
         devices

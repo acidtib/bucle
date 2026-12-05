@@ -164,25 +164,77 @@ fn pull_ref(reference: &ModelRef) -> Result<PathBuf> {
         }
     };
     let remote = reference.select(&revision.files, true)?;
-    let snapshot = cache.snapshot(&revision.commit).join(&remote.path);
-    // A snapshot file (a link, or a copy where symlinks are unavailable) already holds it.
+    let snapshot = fetch(&client, &cache, &reference.repo, &revision.commit, remote)?;
+    if reference.role == Role::Model
+        && let Some(projector) = pick_projector(&revision.files)
+        && let Err(error) = fetch(
+            &client,
+            &cache,
+            &reference.repo,
+            &revision.commit,
+            projector,
+        )
+    {
+        eprintln!(
+            "warning: could not download the vision projector {}: {error:#}; images will be \
+             replaced with a note",
+            projector.path
+        );
+    }
+    cache.write_ref(&revision.commit)?;
+    Ok(snapshot)
+}
+
+fn fetch(
+    client: &Client,
+    cache: &RepoCache,
+    repo: &str,
+    commit: &str,
+    remote: &RemoteFile,
+) -> Result<PathBuf> {
+    let snapshot = cache.snapshot(commit).join(&remote.path);
     if !file_has_size(&snapshot, remote.size) {
         let _lock = cache.lock(&remote.etag)?;
         let blob = cache.blob(&remote.etag);
         if !file_has_size(&blob, remote.size) {
             let url = format!(
-                "{}/{}/resolve/{}/{}",
+                "{}/{repo}/resolve/{commit}/{}",
                 client.endpoint,
-                reference.repo,
-                revision.commit,
                 encode_path(&remote.path)
             );
-            download(&client, &url, remote, &blob)?;
+            download(client, &url, remote, &blob)?;
         }
-        cache.link(&revision.commit, remote)?;
+        cache.link(commit, remote)?;
     }
-    cache.write_ref(&revision.commit)?;
     Ok(snapshot)
+}
+
+pub(crate) fn pick_projector<F: AsRef<str>>(files: &[F]) -> Option<&F> {
+    let rank = |name: &str| {
+        let name = name.to_ascii_lowercase();
+        if name.contains("bf16") {
+            1
+        } else if name.contains("f16") {
+            0
+        } else if name.contains("f32") {
+            2
+        } else if name.contains("q8_0") {
+            3
+        } else {
+            4
+        }
+    };
+    files
+        .iter()
+        .filter(|file| {
+            let name = file.as_ref().to_ascii_lowercase();
+            !name.contains('/') && name.starts_with("mmproj") && name.ends_with(".gguf")
+        })
+        .min_by(|left, right| {
+            rank(left.as_ref())
+                .cmp(&rank(right.as_ref()))
+                .then_with(|| left.as_ref().cmp(right.as_ref()))
+        })
 }
 
 const MAX_HEADER: u64 = 128 << 20;
@@ -1667,6 +1719,26 @@ mod tests {
             "dspark-Inkling-2-Mini-Q8_0.gguf"
         );
         Ok(())
+    }
+
+    #[test]
+    fn picks_the_f16_projector_first() {
+        assert_eq!(pick_projector(&UNSLOTH).copied(), Some("mmproj-F16.gguf"));
+        let files = [
+            "mmproj-Inkling-2-Mini-Q8_0.gguf",
+            "mmproj-BF16.gguf",
+            "mmproj-F32.gguf",
+            "mmproj-F16.gguf",
+            "sub/mmproj-F16.gguf",
+            "Inkling-2-Mini-F16.gguf",
+        ];
+        assert_eq!(pick_projector(&files).copied(), Some("mmproj-F16.gguf"));
+        assert_eq!(
+            pick_projector(&files[..3]).copied(),
+            Some("mmproj-BF16.gguf")
+        );
+        assert_eq!(pick_projector(&files[..1]).copied(), Some(files[0]));
+        assert_eq!(pick_projector(&files[4..]).copied(), None);
     }
 
     #[test]

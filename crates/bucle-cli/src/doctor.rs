@@ -126,7 +126,7 @@ mod cuda {
     use cudarc::driver::{CudaContext, sys};
 
     use super::*;
-    use crate::{gpus, model_dense_bytes, plan, plan_memory, print_expert_pool};
+    use crate::{Reserve, gpus, model_dense_bytes, plan, plan_memory, print_expert_pool};
 
     const PROMPT: [usize; 16] = [
         13225, 11, 2375, 0, 198, 47, 787, 4328, 13225, 11, 2375, 0, 198, 47, 787, 4328,
@@ -260,7 +260,15 @@ mod cuda {
         let format = KvFormat::F16;
         let attention = AttentionFormat::default();
         let activations = PrefillActivations::default();
-        let plan = plan_memory(model, dense, false, None, None, format, attention)?;
+        let plan = plan_memory(
+            model,
+            dense,
+            Reserve::default(),
+            None,
+            None,
+            format,
+            attention,
+        )?;
         let state = plan.build(model, false, format, attention, activations)?;
         print_expert_pool(&state, model, attention, activations)
     }
@@ -371,7 +379,7 @@ mod cuda {
         let plan = plan_memory(
             model,
             dense,
-            false,
+            Reserve::default(),
             Some(PROMPT.len() + STEPS),
             cache_off.then_some(0),
             format,

@@ -6,6 +6,10 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail, ensure};
+use base64::{
+    Engine, alphabet,
+    engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig},
+};
 use bucle_tokens::Sampling;
 use serde_json::{Map, Value, json};
 use tiny_http::{HTTPVersion, Method, StatusCode};
@@ -20,8 +24,80 @@ use crate::session::{Channel, Completion, GenerationEvent, Options, Prepared, Se
 const MODEL: &str = "inkling-2-mini";
 const IMAGE_OMITTED: &str = "[image omitted: this server has no vision encoder loaded]";
 
+const REMOTE_IMAGE: &str =
+    "remote image URLs are not fetched; send the image as a base64 data: URL";
+const BASE64: GeneralPurpose = GeneralPurpose::new(
+    &alphabet::STANDARD,
+    GeneralPurposeConfig::new().with_decode_padding_mode(DecodePaddingMode::Indifferent),
+);
+
 fn image_note() -> Value {
     json!({"type": "text", "text": IMAGE_OMITTED})
+}
+
+#[derive(Clone, Copy)]
+enum Images {
+    Note,
+    Accept { max: usize },
+}
+
+fn image_bytes(part: &Value) -> Result<Vec<u8>> {
+    if let Some(source) = part.get("source") {
+        return match source.get("type").and_then(Value::as_str) {
+            Some("base64") => decode_base64(
+                source
+                    .get("data")
+                    .and_then(Value::as_str)
+                    .context("image source has no base64 data")?,
+            ),
+            Some("url") => bail!(REMOTE_IMAGE),
+            Some(kind) => bail!("unsupported image source type {kind}"),
+            None => bail!("image source has no type"),
+        };
+    }
+    let url = match part.get("image_url").or_else(|| part.get("image")) {
+        Some(Value::String(url)) => url.as_str(),
+        Some(Value::Object(fields)) => fields
+            .get("url")
+            .and_then(Value::as_str)
+            .context("image_url has no url")?,
+        _ => bail!("image part has no image_url or source"),
+    };
+    data_url(url)
+}
+
+fn data_url(url: &str) -> Result<Vec<u8>> {
+    let scheme = url
+        .split_once(':')
+        .map(|(scheme, _)| scheme.to_ascii_lowercase());
+    if matches!(scheme.as_deref(), Some("http" | "https")) {
+        bail!(REMOTE_IMAGE);
+    }
+    let rest = url
+        .strip_prefix("data:")
+        .context("image URL must be a base64 data: URL")?;
+    let (header, data) = rest
+        .split_once(',')
+        .context("image data: URL has no comma")?;
+    ensure!(
+        header
+            .split(';')
+            .any(|parameter| parameter.eq_ignore_ascii_case("base64")),
+        "image data: URL must be base64"
+    );
+    decode_base64(data)
+}
+
+fn decode_base64(data: &str) -> Result<Vec<u8>> {
+    let compact: Vec<u8> = data
+        .bytes()
+        .filter(|byte| !byte.is_ascii_whitespace())
+        .collect();
+    let bytes = BASE64
+        .decode(compact)
+        .context("invalid base64 image data")?;
+    ensure!(!bytes.is_empty(), "image data is empty");
+    Ok(bytes)
 }
 
 #[derive(Clone, Copy)]
@@ -38,10 +114,12 @@ struct ChatRequest {
     stream: bool,
     /// OpenAI `stream_options.include_usage`: send token counts in a final chunk.
     include_usage: bool,
+    images: Vec<Vec<u8>>,
 }
 
 impl ChatRequest {
-    fn parse(mut body: Value, api: Api) -> Result<Self> {
+    fn parse(mut body: Value, api: Api, accept: Images) -> Result<Self> {
+        let mut images = Vec::new();
         let body = body.as_object_mut().context("expected a JSON object")?;
         let messages = body.remove("messages").context("missing messages")?;
         let mut messages = messages
@@ -79,7 +157,20 @@ impl ChatRequest {
                     }
                     match part.get("type").and_then(Value::as_str) {
                         Some("text" | "input_text") => {}
-                        Some("image_url" | "input_image" | "image") => *part = image_note(),
+                        Some("image_url" | "input_image" | "image") => match accept {
+                            Images::Note => *part = image_note(),
+                            Images::Accept { max } => {
+                                ensure!(
+                                    images.len() < max,
+                                    "a request may carry at most {max} images"
+                                );
+                                let number = images.len() + 1;
+                                images.push(
+                                    image_bytes(part).with_context(|| format!("image {number}"))?,
+                                );
+                                *part = json!({"type": "image"});
+                            }
+                        },
                         Some(kind) => bail!("unsupported content part {kind}"),
                         None => bail!("unsupported content part without a type"),
                     }
@@ -185,14 +276,15 @@ impl ChatRequest {
             },
             stream,
             include_usage,
+            images,
         })
     }
 }
 
-fn parse_request(api: Api, body: &[u8]) -> Result<ChatRequest> {
+fn parse_request(api: Api, body: &[u8], accept: Images) -> Result<ChatRequest> {
     serde_json::from_slice(body)
         .context("invalid request JSON")
-        .and_then(|body| ChatRequest::parse(body, api))
+        .and_then(|body| ChatRequest::parse(body, api, accept))
 }
 
 /// Rewrites Anthropic content blocks into the OpenAI-style messages the template reads:
@@ -215,7 +307,7 @@ fn from_anthropic(messages: Vec<Value>) -> Result<Vec<Value>> {
         for block in blocks {
             match block.get("type").and_then(Value::as_str) {
                 Some("text") => text.push(json!({"type": "text", "text": block.get("text")})),
-                Some("image") => text.push(image_note()),
+                Some("image") => text.push(block.clone()),
                 Some("thinking") => {
                     reasoning.push_str(block.get("thinking").and_then(Value::as_str).unwrap_or_default());
                 }
@@ -299,7 +391,7 @@ fn tool_result_text(block: &Value) -> Result<Value> {
             .iter()
             .map(|part| match part.get("type").and_then(Value::as_str) {
                 Some("text") => Ok(json!({"type": "text", "text": part.get("text")})),
-                Some("image") => Ok(image_note()),
+                Some("image") => Ok(part.clone()),
                 Some(kind) => bail!("unsupported content part {kind}"),
                 None => bail!("unsupported content part without a type"),
             })
@@ -309,7 +401,12 @@ fn tool_result_text(block: &Value) -> Result<Value> {
     }
 }
 
-pub(crate) fn serve(session: &mut Session<'_>, port: u16, max_body: u64) -> Result<()> {
+pub(crate) fn serve(
+    session: &mut Session<'_>,
+    port: u16,
+    max_body: u64,
+    max_images: usize,
+) -> Result<()> {
     let listener = TcpListener::bind(("127.0.0.1", port))
         .with_context(|| format!("listen on 127.0.0.1:{port}"))?;
     eprintln!(
@@ -320,7 +417,9 @@ pub(crate) fn serve(session: &mut Session<'_>, port: u16, max_body: u64) -> Resu
     for stream in listener.incoming() {
         match stream {
             Ok(stream) => {
-                if let Err(error) = serve_connection(session, stream, &mut index, max_body) {
+                if let Err(error) =
+                    serve_connection(session, stream, &mut index, max_body, max_images)
+                {
                     eprintln!("request failed: {error:#}");
                 }
             }
@@ -659,6 +758,7 @@ fn serve_connection(
     stream: TcpStream,
     index: &mut usize,
     max_body: u64,
+    max_images: usize,
 ) -> Result<()> {
     let (mut reader, mut writer) = open_request(stream, REQUEST_TIMEOUT, WRITE_TIMEOUT)?;
     let head = match read_head(&mut reader) {
@@ -688,7 +788,7 @@ fn serve_connection(
     };
     let request_index = *index;
     *index = index.saturating_add(1);
-    handle(session, head, &body, &mut writer, request_index)
+    handle(session, head, &body, &mut writer, request_index, max_images)
 }
 
 fn handle(
@@ -697,6 +797,7 @@ fn handle(
     body: &[u8],
     writer: &mut TcpStream,
     index: usize,
+    max_images: usize,
 ) -> Result<()> {
     let endpoint = endpoint(&head.url);
     let api = match (&head.method, endpoint) {
@@ -721,8 +822,13 @@ fn handle(
             return Ok(());
         }
     };
-    let parsed = parse_request(api, body);
-    let parsed = match parsed {
+    let accept = if session.has_vision() {
+        Images::Accept { max: max_images }
+    } else {
+        Images::Note
+    };
+    let parsed = parse_request(api, body, accept);
+    let mut parsed = match parsed {
         Ok(parsed) => parsed,
         Err(error) => {
             failure(writer, api, 400, &format!("{error:#}"))?;
@@ -733,11 +839,28 @@ fn handle(
         failure(writer, api, 400, "streaming requires HTTP/1.1")?;
         return Ok(());
     }
-    let prepared = match session.prepare(
+    let images = std::mem::take(&mut parsed.images)
+        .iter()
+        .enumerate()
+        .map(|(index, bytes)| {
+            session
+                .image(bytes)
+                .with_context(|| format!("image {}", index + 1))
+        })
+        .collect::<Result<Vec<_>>>();
+    let images = match images {
+        Ok(images) => images,
+        Err(error) => {
+            failure(writer, api, 400, &format!("{error:#}"))?;
+            return Ok(());
+        }
+    };
+    let prepared = match session.prepare_with_images(
         &parsed.messages,
         parsed.tools.as_ref(),
         parsed.effort.as_ref(),
         &parsed.options,
+        &images,
     ) {
         Ok(prepared) => prepared,
         Err(error) => {
@@ -1268,7 +1391,7 @@ mod tests {
         if let (Some(body), Value::Object(fields)) = (body.as_object_mut(), fields) {
             body.extend(fields);
         }
-        ChatRequest::parse(body, api)
+        ChatRequest::parse(body, api, Images::Note)
     }
 
     #[derive(Clone)]
@@ -1685,7 +1808,7 @@ mod tests {
             ]})
         };
         let parsed_arguments = |arguments: &str| -> Result<Value> {
-            let parsed = ChatRequest::parse(call(arguments), Api::OpenAi)?;
+            let parsed = ChatRequest::parse(call(arguments), Api::OpenAi, Images::Note)?;
             parsed
                 .messages
                 .pointer("/1/tool_calls/0/function/arguments")
@@ -1737,6 +1860,152 @@ mod tests {
                 {"type": "text", "text": "after"},
             ]))
         );
+        Ok(())
+    }
+
+    fn accept(api: Api, max: usize, messages: Value) -> Result<ChatRequest> {
+        ChatRequest::parse(json!({"messages": messages}), api, Images::Accept { max })
+    }
+
+    #[test]
+    fn openai_images_in_user_and_tool_messages_are_decoded_in_order() -> Result<()> {
+        let parsed = accept(
+            Api::OpenAi,
+            4,
+            json!([
+                {"role": "user", "content": [
+                    {"type": "text", "text": "compare"},
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAEC", "detail": "high"}},
+                    {"type": "input_image", "image_url": "data:image/jpeg;base64,AwQF"},
+                ]},
+                {"role": "assistant", "content": "", "tool_calls": [
+                    {"id": "call", "type": "function",
+                     "function": {"name": "screenshot", "arguments": "{}"}}
+                ]},
+                {"role": "tool", "tool_call_id": "call", "content": [
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,\nBgcI\n"}},
+                    {"type": "image", "image": "data:image/webp;BASE64,CQo"},
+                ]},
+            ]),
+        )?;
+        assert_eq!(
+            parsed.images,
+            [vec![0, 1, 2], vec![3, 4, 5], vec![6, 7, 8], vec![9, 10]]
+        );
+        assert_eq!(
+            parsed.messages.pointer("/0/content"),
+            Some(&json!([
+                {"type": "text", "text": "compare"},
+                {"type": "image"},
+                {"type": "image"},
+            ]))
+        );
+        assert_eq!(
+            parsed.messages.pointer("/2/content"),
+            Some(&json!([{"type": "image"}, {"type": "image"}]))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn anthropic_images_in_user_messages_and_tool_results_are_decoded_in_order() -> Result<()> {
+        let image = |data: &str| json!({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": data}});
+        let parsed = accept(
+            Api::Anthropic,
+            3,
+            json!([
+                {"role": "user", "content": [{"type": "text", "text": "look"}, image("AAE=")]},
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "toolu_1", "name": "screenshot", "input": {}}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "toolu_1", "is_error": true, "content": [image("AgM=")]},
+                    {"type": "text", "text": "and this"},
+                    image("BAU="),
+                ]},
+            ]),
+        )?;
+        assert_eq!(parsed.images, [vec![0, 1], vec![2, 3], vec![4, 5]]);
+        assert_eq!(
+            parsed.messages.pointer("/0/content/1"),
+            Some(&json!({"type": "image"}))
+        );
+        assert_eq!(
+            parsed.messages.pointer("/2"),
+            Some(
+                &json!({"role": "tool", "tool_call_id": "toolu_1", "content": [
+                    {"type": "text", "text": "Error:"}, {"type": "image"}
+                ]})
+            )
+        );
+        assert_eq!(
+            parsed.messages.pointer("/3/content"),
+            Some(&json!([{"type": "text", "text": "and this"}, {"type": "image"}]))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn bad_images_are_rejected_with_a_reason() {
+        let user = |part: Value| json!([{"role": "user", "content": [part]}]);
+        let error = |api, part| {
+            accept(api, 4, user(part))
+                .err()
+                .map(|error| format!("{error:#}"))
+                .unwrap_or_default()
+        };
+        let openai = |url: &str| json!({"type": "image_url", "image_url": {"url": url}});
+        let anthropic = |source: Value| json!({"type": "image", "source": source});
+        assert!(error(Api::OpenAi, openai("data:image/png;base64,@@@")).contains("invalid base64"));
+        assert!(error(Api::OpenAi, openai("data:image/png;base64,")).contains("empty"));
+        assert!(error(Api::OpenAi, openai("data:image/png,AAEC")).contains("must be base64"));
+        assert!(error(Api::OpenAi, openai("data:image/png;base64")).contains("no comma"));
+        assert!(error(Api::OpenAi, openai("https://example.com/a.png")).contains("not fetched"));
+        assert!(error(Api::OpenAi, openai("HTTP://example.com/a.png")).contains("not fetched"));
+        assert!(error(Api::OpenAi, openai("file:///etc/passwd")).contains("data: URL"));
+        assert!(error(Api::OpenAi, json!({"type": "image_url"})).contains("no image_url"));
+        assert!(
+            error(Api::OpenAi, json!({"type": "image_url", "image_url": {}})).contains("no url")
+        );
+        assert!(
+            error(
+                Api::Anthropic,
+                anthropic(json!({"type": "url", "url": "https://example.com/a.png"}))
+            )
+            .contains("not fetched")
+        );
+        assert!(
+            error(
+                Api::Anthropic,
+                anthropic(json!({"type": "file", "file_id": "f"}))
+            )
+            .contains("file")
+        );
+        assert!(
+            error(Api::Anthropic, anthropic(json!({"type": "base64"}))).contains("no base64 data")
+        );
+        assert!(error(Api::Anthropic, anthropic(json!({"data": "AAEC"}))).contains("no type"));
+        assert!(
+            error(
+                Api::Anthropic,
+                anthropic(json!({"type": "base64", "data": "AA!C"}))
+            )
+            .contains("image 1")
+        );
+    }
+
+    #[test]
+    fn image_count_is_limited_per_request() -> Result<()> {
+        let part = json!({"type": "image_url", "image_url": "data:image/png;base64,AAEC"});
+        let messages = json!([
+            {"role": "user", "content": [part.clone(), part.clone()]},
+            {"role": "user", "content": [part]},
+        ]);
+        assert_eq!(accept(Api::OpenAi, 3, messages.clone())?.images.len(), 3);
+        let error = accept(Api::OpenAi, 2, messages)
+            .err()
+            .context("expected a limit error")?;
+        assert!(format!("{error:#}").contains("at most 2 images"));
         Ok(())
     }
 
@@ -1989,7 +2258,7 @@ mod tests {
             "[".repeat(depth),
             "]".repeat(depth)
         );
-        let error = parse_request(Api::OpenAi, body.as_bytes())
+        let error = parse_request(Api::OpenAi, body.as_bytes(), Images::Note)
             .err()
             .map(|error| format!("{error:#}"));
         assert!(
@@ -2014,11 +2283,11 @@ mod tests {
             r#"{"messages": []}"#,
         ] {
             assert!(
-                parse_request(Api::OpenAi, body.as_bytes()).is_err(),
+                parse_request(Api::OpenAi, body.as_bytes(), Images::Note).is_err(),
                 "{body}"
             );
         }
-        assert!(parse_request(Api::Anthropic, br#"{"messages": []}"#).is_err());
+        assert!(parse_request(Api::Anthropic, br#"{"messages": []}"#, Images::Note).is_err());
     }
 
     #[test]
@@ -2116,6 +2385,179 @@ mod tests {
             .join()
             .map_err(|_| anyhow::anyhow!("server thread panicked"))??;
         assert_eq!(timeout, Some(Duration::from_millis(250)));
+        Ok(())
+    }
+
+    fn png(width: u32, height: u32, seed: u8) -> Result<Vec<u8>> {
+        let image = image::RgbImage::from_fn(width, height, |x, y| {
+            image::Rgb([
+                (x * 7) as u8 ^ seed,
+                (y * 5) as u8,
+                ((x + y) * 3) as u8 ^ seed.rotate_left(3),
+            ])
+        });
+        let mut bytes = Cursor::new(Vec::new());
+        image.write_to(&mut bytes, image::ImageFormat::Png)?;
+        Ok(bytes.into_inner())
+    }
+
+    fn exchange(session: &mut Session<'_>, path: &str, body: &Value) -> Result<(u16, Value)> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let address = listener.local_addr()?;
+        let request = format!(
+            "POST {path} HTTP/1.1\r\nHost: test\r\nContent-Type: application/json\r\n\
+             Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.to_string().len()
+        );
+        let client = std::thread::spawn(move || -> Result<Vec<u8>> {
+            let mut stream = TcpStream::connect(address)?;
+            stream.write_all(request.as_bytes())?;
+            let mut response = Vec::new();
+            stream.read_to_end(&mut response)?;
+            Ok(response)
+        });
+        let (stream, _) = listener.accept()?;
+        let mut index = 0;
+        serve_connection(session, stream, &mut index, 32 << 20, 4)?;
+        let response = client
+            .join()
+            .map_err(|_| anyhow::anyhow!("client thread panicked"))??;
+        let text = String::from_utf8(response)?;
+        let (head, body) = text.split_once("\r\n\r\n").context("no response body")?;
+        let code = head.split(' ').nth(1).context("no status code")?.parse()?;
+        Ok((code, serde_json::from_str(body)?))
+    }
+
+    #[test]
+    #[ignore = "requires the Inkling 2 Mini GGUF, its mmproj GGUF and a CUDA device"]
+    fn screenshots_in_tool_results_reach_the_model_over_both_apis() -> Result<()> {
+        use base64::engine::general_purpose::STANDARD;
+        use bucle_engine::{
+            Model,
+            cuda::vision::VisionEncoder,
+            vision::{Projector, tokens},
+        };
+        use bucle_tokens::{ChatTemplate, Tokenizer};
+
+        use crate::session::{Vision, tests::cuda_state};
+
+        let path = std::env::var_os("BUCLE_TEST_MODEL").context("set BUCLE_TEST_MODEL")?;
+        let mmproj = std::env::var_os("BUCLE_TEST_MMPROJ").context("set BUCLE_TEST_MMPROJ")?;
+        let model = Model::load(&path)?;
+        let tokenizer = Tokenizer::load(&path)?;
+        let template = ChatTemplate::new(tokenizer.chat_template())?;
+        let capacity = 1024;
+        let state = cuda_state(&model, capacity, 2048)?;
+        let mut session = Session::new(state, tokenizer, template, capacity, false);
+        let projector = Projector::load(std::path::Path::new(&mmproj))?;
+        let encoder = VisionEncoder::new(&projector, 0)?;
+        drop(projector);
+        session.set_vision(Vision::new(encoder, model.width()));
+
+        let data = |bytes: &[u8]| STANDARD.encode(bytes);
+        let (small, large) = (png(150, 100, 1)?, png(300, 200, 2)?);
+        let extra = tokens(300, 200)? - tokens(150, 100)?;
+        assert!(extra > 0);
+        let openai = |image: &[u8]| {
+            json!({"max_tokens": 3, "temperature": 0, "reasoning_effort": "none", "messages": [
+                {"role": "user", "content": "Take a screenshot and describe it."},
+                {"role": "assistant", "content": "", "tool_calls": [
+                    {"id": "call_1", "type": "function",
+                     "function": {"name": "screenshot", "arguments": "{}"}}
+                ]},
+                {"role": "tool", "tool_call_id": "call_1", "content": [
+                    {"type": "image_url", "image_url": {"url": format!("data:image/png;base64,{}", data(image))}}
+                ]},
+            ]})
+        };
+        let anthropic = |image: &[u8]| {
+            json!({"max_tokens": 3, "temperature": 0, "messages": [
+                {"role": "user", "content": "Take a screenshot and describe it."},
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "toolu_1", "name": "screenshot", "input": {}}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "toolu_1", "content": [
+                        {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": data(image)}}
+                    ]}
+                ]},
+            ]})
+        };
+
+        let (code, first) = exchange(&mut session, "/v1/chat/completions", &openai(&small))?;
+        assert_eq!(code, 200, "{first}");
+        let (code, again) = exchange(&mut session, "/v1/chat/completions", &openai(&small))?;
+        assert_eq!(code, 200, "{again}");
+        assert_eq!(
+            first.pointer("/choices/0/message"),
+            again.pointer("/choices/0/message")
+        );
+        let (code, bigger) = exchange(&mut session, "/v1/chat/completions", &openai(&large))?;
+        assert_eq!(code, 200, "{bigger}");
+        let prompt = |reply: &Value, field: &str| reply.pointer(field).and_then(Value::as_u64);
+        let small_tokens = prompt(&first, "/usage/prompt_tokens").context("usage")?;
+        assert_eq!(
+            prompt(&bigger, "/usage/prompt_tokens"),
+            Some(small_tokens + extra as u64)
+        );
+
+        let (code, first) = exchange(&mut session, "/v1/messages", &anthropic(&small))?;
+        assert_eq!(code, 200, "{first}");
+        let (code, bigger) = exchange(&mut session, "/v1/messages", &anthropic(&large))?;
+        assert_eq!(code, 200, "{bigger}");
+        let small_tokens = prompt(&first, "/usage/input_tokens").context("usage")?;
+        assert_eq!(
+            prompt(&bigger, "/usage/input_tokens"),
+            Some(small_tokens + extra as u64)
+        );
+
+        let rejected = |reply: &Value| reply.to_string();
+        let mut bad = openai(&small);
+        if let Some(url) = bad.pointer_mut("/messages/2/content/0/image_url/url") {
+            *url = json!("data:image/png;base64,not base64!");
+        }
+        let (code, reply) = exchange(&mut session, "/v1/chat/completions", &bad)?;
+        assert_eq!(code, 400, "{reply}");
+        assert!(rejected(&reply).contains("invalid base64"), "{reply}");
+        let (code, reply) = exchange(&mut session, "/v1/messages", &anthropic(b"not an image"))?;
+        assert_eq!(code, 400, "{reply}");
+        assert!(rejected(&reply).contains("PNG, JPEG or WebP"), "{reply}");
+        let mut truncated = small.clone();
+        truncated.truncate(small.len() / 2);
+        let (code, reply) = exchange(&mut session, "/v1/messages", &anthropic(&truncated))?;
+        assert_eq!(code, 400, "{reply}");
+        let (code, reply) = exchange(
+            &mut session,
+            "/v1/messages",
+            &anthropic(&png(1400, 1400, 3)?),
+        )?;
+        assert_eq!(code, 400, "{reply}");
+        assert!(rejected(&reply).contains("context capacity"), "{reply}");
+        let mut remote = anthropic(&small);
+        if let Some(source) = remote.pointer_mut("/messages/2/content/0/content/0/source") {
+            *source = json!({"type": "url", "url": "https://example.com/a.png"});
+        }
+        let (code, reply) = exchange(&mut session, "/v1/messages", &remote)?;
+        assert_eq!(code, 400, "{reply}");
+        assert!(rejected(&reply).contains("not fetched"), "{reply}");
+        let mut many = openai(&small);
+        if let Some(parts) = many
+            .pointer_mut("/messages/2/content")
+            .and_then(Value::as_array_mut)
+        {
+            let part = parts.first().cloned().context("image part")?;
+            parts.extend(std::iter::repeat_n(part, 4));
+        }
+        let (code, reply) = exchange(&mut session, "/v1/chat/completions", &many)?;
+        assert_eq!(code, 400, "{reply}");
+        assert!(rejected(&reply).contains("at most 4 images"), "{reply}");
+
+        let (code, after) = exchange(&mut session, "/v1/chat/completions", &openai(&small))?;
+        assert_eq!(code, 200, "{after}");
+        assert_eq!(
+            after.pointer("/choices/0/message"),
+            again.pointer("/choices/0/message")
+        );
         Ok(())
     }
 }
