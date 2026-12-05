@@ -256,6 +256,13 @@ fn tool_result_content(block: &Value) -> Result<Value> {
         Some(Value::Bool(error)) => *error,
         Some(_) => bail!("is_error must be boolean"),
     };
+    let starts_with_text = block
+        .get("content")
+        .and_then(Value::as_array)
+        .and_then(|parts| parts.first())
+        .and_then(|part| part.get("type"))
+        .and_then(Value::as_str)
+        == Some("text");
     let content = tool_result_text(block)?;
     if !error {
         return Ok(content);
@@ -263,18 +270,20 @@ fn tool_result_content(block: &Value) -> Result<Value> {
     match content {
         Value::String(text) => Ok(json!(format!("Error: {text}"))),
         Value::Array(mut parts) => {
-            match parts.first_mut() {
-                Some(part) => {
-                    let text = part
-                        .get("text")
-                        .and_then(Value::as_str)
-                        .context("invalid tool result text")?;
-                    let text = json!(format!("Error: {text}"));
-                    part.as_object_mut()
-                        .context("invalid tool result content")?
-                        .insert("text".to_owned(), text);
-                }
-                None => parts.push(json!({"type": "text", "text": "Error: "})),
+            if parts.is_empty() {
+                parts.push(json!({"type": "text", "text": "Error: "}));
+            } else if starts_with_text {
+                let part = parts.first_mut().context("invalid tool result content")?;
+                let text = part
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .context("invalid tool result text")?;
+                let text = json!(format!("Error: {text}"));
+                part.as_object_mut()
+                    .context("invalid tool result content")?
+                    .insert("text".to_owned(), text);
+            } else {
+                parts.insert(0, json!({"type": "text", "text": "Error:"}));
             }
             Ok(Value::Array(parts))
         }
@@ -1499,6 +1508,30 @@ mod tests {
                 .as_deref()
                 .is_some_and(|error| error.contains("is_error")),
             "{error:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn anthropic_error_tool_result_with_leading_image_gets_an_error_part() -> Result<()> {
+        let parsed = request(
+            Api::Anthropic,
+            json!({"messages": [{"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "call", "is_error": true, "content": [
+                    {"type": "image", "source": {
+                        "type": "base64", "media_type": "image/png", "data": "BBBB"
+                    }},
+                    {"type": "text", "text": "x"},
+                ]},
+            ]}]}),
+        )?;
+        assert_eq!(
+            parsed.messages,
+            json!([{"role": "tool", "tool_call_id": "call", "content": [
+                {"type": "text", "text": "Error:"},
+                {"type": "text", "text": IMAGE_OMITTED},
+                {"type": "text", "text": "x"},
+            ]}])
         );
         Ok(())
     }
