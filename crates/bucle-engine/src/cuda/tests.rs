@@ -28,9 +28,16 @@ fn other_kernel_load_errors_are_not_driver_errors() {
     let error = kernel_load_error(DriverError(CUresult::CUDA_ERROR_INVALID_VALUE))
         .context("could not load the CUDA kernels for this GPU");
     assert!(!is_driver_too_old(&error));
-    let message = format!("{error:#}");
-    assert!(!message.contains("driver is too old for this GPU"));
-    assert!(!message.contains(MIN_DRIVER));
+    let cause = error
+        .root_cause()
+        .downcast_ref::<DriverError>()
+        .expect("original driver error");
+    assert_eq!(cause.0, CUresult::CUDA_ERROR_INVALID_VALUE);
+    if unsafe { cudarc::driver::sys::is_culib_present() } {
+        let message = format!("{error:#}");
+        assert!(!message.contains("driver is too old for this GPU"));
+        assert!(!message.contains(MIN_DRIVER));
+    }
 }
 
 #[test]
