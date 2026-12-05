@@ -171,6 +171,16 @@ impl LinkEndpoint {
         self.endpoint.local_addr()
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_client_stream_receive_window(&mut self, bytes: u32) {
+        let mut transport = TransportConfig::default();
+        transport.max_concurrent_uni_streams(1u32.into());
+        transport.max_concurrent_bidi_streams(32u32.into());
+        transport.keep_alive_interval(Some(Duration::from_secs(5)));
+        transport.stream_receive_window(bytes.into());
+        self.transport = Arc::new(transport);
+    }
+
     pub fn apply_membership(&self, update: &SignedMembership) -> Result<()> {
         let mut pool = self.pool.lock();
         let membership = pool.membership.accept_update(update)?;

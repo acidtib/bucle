@@ -499,6 +499,12 @@ async fn stalled_handshake_does_not_block_other_links() {
 }
 
 async fn linked_pair() -> (Link, Link, LinkEndpoint, LinkEndpoint) {
+    linked_pair_with_receive_window(None).await
+}
+
+async fn linked_pair_with_receive_window(
+    receive_window: Option<u32>,
+) -> (Link, Link, LinkEndpoint, LinkEndpoint) {
     let owner_id = NodeIdentity::generate().unwrap();
     let member_id = NodeIdentity::generate().unwrap();
     let mut owner = OwnerState::create(&owner_id, "owner", Vec::new(), "127.0.0.1:7741").unwrap();
@@ -509,7 +515,10 @@ async fn linked_pair() -> (Link, Link, LinkEndpoint, LinkEndpoint) {
     let held = owner.membership().clone();
     let loopback = "127.0.0.1:0".parse().unwrap();
     let owner_ep = LinkEndpoint::bind(loopback, &owner_id, held.clone()).unwrap();
-    let member_ep = LinkEndpoint::bind(loopback, &member_id, held).unwrap();
+    let mut member_ep = LinkEndpoint::bind(loopback, &member_id, held).unwrap();
+    if let Some(bytes) = receive_window {
+        member_ep.set_client_stream_receive_window(bytes);
+    }
     let (client, server) = tokio::join!(
         member_ep.connect(owner_ep.local_addr().unwrap(), owner_id.id()),
         owner_ep.accept()
@@ -571,13 +580,9 @@ async fn probe_stream_timeout_drops_only_the_stalled_stream() {
 
 #[tokio::test]
 async fn probe_reply_timeout_resets_only_the_stalled_stream() {
-    let (client, server, _member_ep, _owner_ep) = linked_pair().await;
-    let responder =
-        tokio::spawn(
-            async move { respond_to_probes_within(&server, Duration::from_millis(200)).await },
-        );
+    let (client, server, _member_ep, _owner_ep) = linked_pair_with_receive_window(Some(1024)).await;
     let (mut send, mut stalled_receive) = client.raw_connection().open_bi().await.unwrap();
-    let payload_len = 4 * 1024 * 1024usize;
+    let payload_len = 16 * 1024usize;
     let frame_len = (3 + payload_len) as u32;
     let mut frame = Vec::with_capacity(4 + 3 + payload_len);
     frame.extend_from_slice(&frame_len.to_le_bytes());
@@ -586,20 +591,15 @@ async fn probe_reply_timeout_resets_only_the_stalled_stream() {
     frame.resize(4 + 3 + payload_len, 0xa5);
     send.write_all(&frame).await.unwrap();
     send.finish().unwrap();
-    sleep(Duration::from_millis(400)).await;
-    let reply = timeout(
-        Duration::from_secs(2),
-        stalled_receive.read_to_end(frame.len()),
-    )
-    .await
-    .expect("the stalled reply stream did not reset after the limit");
-    assert!(
-        matches!(
-            reply,
-            Err(quinn::ReadToEndError::Read(quinn::ReadError::Reset(_)))
-        ),
-        "expected stream reset after reply timeout, got {reply:?}"
-    );
+    let responder =
+        tokio::spawn(
+            async move { respond_to_probes_within(&server, Duration::from_millis(200)).await },
+        );
+    let reset = timeout(Duration::from_secs(2), stalled_receive.received_reset())
+        .await
+        .expect("the stalled reply stream did not reset after the limit")
+        .unwrap();
+    assert_eq!(reset, Some(0u32.into()));
     assert!(client.is_open(), "a stalled reply closed the link");
     let ping = timeout(
         Duration::from_secs(2),
