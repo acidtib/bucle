@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use bucle_engine::vision::{ImageRows, Pixels};
 use sha2::{Digest, Sha256};
 
@@ -8,8 +8,14 @@ pub const PLACEHOLDER: &str = "<|unused_200054|>";
 const IMAGE_KEY: u64 = 1 << 63;
 
 #[derive(Clone)]
+enum Content {
+    Rows(Arc<[f32]>),
+    Pixels(Arc<Pixels>),
+}
+
+#[derive(Clone)]
 pub struct PromptImage {
-    rows: Arc<[f32]>,
+    content: Content,
     width: usize,
     tokens: usize,
     hash: u64,
@@ -21,22 +27,25 @@ impl PromptImage {
             width > 0 && !rows.is_empty() && rows.len().is_multiple_of(width),
             "image embeddings must be a positive multiple of the model width {width}"
         );
-        let mut hasher = Sha256::new();
-        hasher.update((pixels.width() as u64).to_le_bytes());
-        hasher.update((pixels.height() as u64).to_le_bytes());
-        for value in pixels.data() {
-            hasher.update(value.to_le_bytes());
-        }
-        let digest = hasher.finalize();
-        let hash = digest
-            .first_chunk::<8>()
-            .map(|bytes| u64::from_le_bytes(*bytes))
-            .context("SHA-256 digest is too short")?;
         Ok(Self {
             tokens: rows.len() / width,
-            rows: rows.into(),
+            content: Content::Rows(rows.into()),
             width,
-            hash,
+            hash: pixel_hash(pixels)?,
+        })
+    }
+
+    pub fn pending(pixels: Pixels, width: usize) -> Result<Self> {
+        let tokens = pixels.tokens();
+        ensure!(
+            width > 0 && tokens > 0,
+            "image must have tokens and the model a width"
+        );
+        Ok(Self {
+            hash: pixel_hash(&pixels)?,
+            content: Content::Pixels(Arc::new(pixels)),
+            width,
+            tokens,
         })
     }
 
@@ -47,6 +56,36 @@ impl PromptImage {
     fn key(&self, index: usize) -> u64 {
         IMAGE_KEY | (self.hash.wrapping_add(index as u64) & !IMAGE_KEY)
     }
+
+    fn encode(&mut self, encode: &mut impl FnMut(&Pixels) -> Result<Vec<f32>>) -> Result<()> {
+        let Content::Pixels(pixels) = &self.content else {
+            return Ok(());
+        };
+        let rows = encode(pixels)?;
+        ensure!(
+            Some(rows.len()) == self.tokens.checked_mul(self.width),
+            "the vision encoder returned {} values for {} image tokens of width {}",
+            rows.len(),
+            self.tokens,
+            self.width
+        );
+        self.content = Content::Rows(rows.into());
+        Ok(())
+    }
+}
+
+fn pixel_hash(pixels: &Pixels) -> Result<u64> {
+    let mut hasher = Sha256::new();
+    hasher.update((pixels.width() as u64).to_le_bytes());
+    hasher.update((pixels.height() as u64).to_le_bytes());
+    for value in pixels.data() {
+        hasher.update(value.to_le_bytes());
+    }
+    let digest = hasher.finalize();
+    digest
+        .first_chunk::<8>()
+        .map(|bytes| u64::from_le_bytes(*bytes))
+        .context("SHA-256 digest is too short")
 }
 
 #[derive(Clone, Default)]
@@ -94,22 +133,52 @@ impl Expanded {
         self.spans.first().map(|(position, _)| *position)
     }
 
-    pub fn rows_from(&self, start: usize) -> Vec<ImageRows<'_>> {
+    pub fn image_tokens(&self) -> usize {
+        self.spans.iter().map(|(_, image)| image.tokens).sum()
+    }
+
+    pub fn pending_from(&self, start: usize) -> usize {
         self.spans
             .iter()
-            .filter_map(|(position, image)| {
-                let end = position + image.tokens;
-                if end <= start {
-                    return None;
-                }
-                let first = (*position).max(start);
-                let rows = image.rows.get((first - position) * image.width..)?;
-                Some(ImageRows {
-                    position: first - start,
-                    rows,
-                })
+            .filter(|(position, image)| {
+                position + image.tokens > start && matches!(image.content, Content::Pixels(_))
             })
-            .collect()
+            .count()
+    }
+
+    pub fn encode_from(
+        &mut self,
+        start: usize,
+        mut encode: impl FnMut(&Pixels) -> Result<Vec<f32>>,
+    ) -> Result<()> {
+        for (position, image) in &mut self.spans {
+            if *position + image.tokens > start {
+                image.encode(&mut encode)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn rows_from(&self, start: usize) -> Result<Vec<ImageRows<'_>>> {
+        let mut spans = Vec::new();
+        for (position, image) in &self.spans {
+            let end = position + image.tokens;
+            if end <= start {
+                continue;
+            }
+            let Content::Rows(rows) = &image.content else {
+                bail!("image at position {position} was not encoded");
+            };
+            let first = (*position).max(start);
+            let rows = rows
+                .get((first - position) * image.width..)
+                .context("image rows are shorter than the image")?;
+            spans.push(ImageRows {
+                position: first - start,
+                rows,
+            });
+        }
+        Ok(spans)
     }
 }
 
@@ -142,7 +211,7 @@ mod tests {
         assert_eq!(expanded.keys[3], 2);
         assert!(expanded.keys[1] >= IMAGE_KEY && expanded.keys[1] != expanded.keys[2]);
         assert_eq!(expanded.first_image(), Some(1));
-        let rows = expanded.rows_from(0);
+        let rows = expanded.rows_from(0).unwrap();
         assert_eq!(rows.len(), 2);
         assert_eq!((rows[0].position, rows[0].rows.len()), (1, 2 * WIDTH));
         assert_eq!((rows[1].position, rows[1].rows.len()), (4, 3 * WIDTH));
@@ -179,12 +248,56 @@ mod tests {
     fn rows_from_clips_spans_before_the_start() {
         let expanded =
             Expanded::expand(&[1, PLACE, 2, PLACE], PLACE, &[image(1, 3), image(2, 2)]).unwrap();
-        let rows = expanded.rows_from(2);
+        let rows = expanded.rows_from(2).unwrap();
         assert_eq!(rows.len(), 2);
         assert_eq!((rows[0].position, rows[0].rows.len()), (0, 2 * WIDTH));
         assert_eq!(rows[0].rows[0], WIDTH as f32);
         assert_eq!((rows[1].position, rows[1].rows.len()), (3, 2 * WIDTH));
-        assert!(expanded.rows_from(7).is_empty());
-        assert!(Expanded::text(vec![1, 2]).rows_from(0).is_empty());
+        assert!(expanded.rows_from(7).unwrap().is_empty());
+        assert!(Expanded::text(vec![1, 2]).rows_from(0).unwrap().is_empty());
+    }
+
+    #[test]
+    fn pending_images_encode_only_past_the_reused_prefix() {
+        let pixels = |seed: u8| {
+            preprocess(&RgbImage {
+                width: 60,
+                height: 30,
+                data: vec![seed; 60 * 30 * 3],
+            })
+            .unwrap()
+        };
+        let first = PromptImage::pending(pixels(1), WIDTH).unwrap();
+        let second = PromptImage::pending(pixels(2), WIDTH).unwrap();
+        let tokens = first.tokens();
+        assert_eq!(tokens, pixels(1).tokens());
+        assert_eq!(
+            first.key(0),
+            PromptImage::new(&pixels(1), vec![0.0; tokens * WIDTH], WIDTH)
+                .unwrap()
+                .key(0)
+        );
+        let mut expanded =
+            Expanded::expand(&[1, PLACE, 2, PLACE, 3], PLACE, &[first, second]).unwrap();
+        assert_eq!(expanded.image_tokens(), 2 * tokens);
+        assert!(expanded.rows_from(0).is_err());
+        let second_start = 2 + tokens;
+        assert_eq!(expanded.pending_from(0), 2);
+        assert_eq!(expanded.pending_from(second_start), 1);
+        let mut seen = Vec::new();
+        expanded
+            .encode_from(second_start, |pixels| {
+                seen.push(pixels.data()[0]);
+                Ok(vec![7.0; pixels.tokens() * WIDTH])
+            })
+            .unwrap();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(expanded.pending_from(second_start), 0);
+        assert_eq!(expanded.pending_from(0), 1);
+        let rows = expanded.rows_from(second_start).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!((rows[0].position, rows[0].rows.len()), (0, tokens * WIDTH));
+        assert!(expanded.rows_from(0).is_err());
+        assert!(expanded.encode_from(0, |_| Ok(vec![0.0; WIDTH])).is_err());
     }
 }

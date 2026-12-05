@@ -13,6 +13,7 @@ cuda = ["bucle-engine/cuda", "dep:cudarc", "dep:libloading", "dep:tiny_http"]
 
 [dependencies]
 anyhow = "1"
+base64 = "0.22"
 bucle-engine = { path = "../bucle-engine" }
 bucle-pool = { path = "../bucle-pool" }
 bucle-tokens = { path = "../bucle-tokens" }
@@ -28,3 +29,6 @@ ureq = { version = "3", default-features = false, features = ["rustls"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[dev-dependencies]
+image = { version = "0.25", default-features = false, features = ["png"] }

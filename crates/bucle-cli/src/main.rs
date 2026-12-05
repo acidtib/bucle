@@ -505,7 +505,10 @@ fn main() -> Result<()> {
         let plan = bucle_cli::plan_memory(
             &model,
             bucle_cli::model_dense_bytes(&input.model)?,
-            draft,
+            bucle_cli::Reserve {
+                draft,
+                vision_bytes: 0,
+            },
             Some(capacity),
             input.expert_cache_mib,
             format,
@@ -621,7 +624,7 @@ fn run(
         let mut rows = if bench {
             vec![state.prefill_last(&prompt.ids)?]
         } else {
-            state.prefill_with_images(&prompt.ids, &prompt.rows_from(0))?
+            state.prefill_with_images(&prompt.ids, &prompt.rows_from(0)?)?
         };
         let prefill = start.elapsed().as_secs_f64();
         if !bench {

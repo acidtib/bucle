@@ -80,7 +80,7 @@ Given a repo, `serve` picks the file that fits your GPUs and RAM. `bucle plan` s
 | `bucle serve MODEL` | OpenAI and Anthropic chat API |
 | `bucle doctor MODEL` | lists GPUs and the memory plan, checks every GPU against the CPU |
 | `bucle plan [REPO]` | picks the GGUF that fits your GPUs and RAM |
-| `bucle pull MODEL` | downloads a GGUF to the Hugging Face cache |
+| `bucle pull MODEL` | downloads a GGUF, and the repo's `mmproj` GGUF, to the Hugging Face cache |
 | `bucle bench MODEL --tokens-file FILE` | prefill and decode speed on a prompt |
 
 `MODEL` is a repo (`unsloth/Inkling-2-Mini-GGUF`), a repo and quant
@@ -101,6 +101,12 @@ local path. `bucle COMMAND --help` lists every flag.
 | `--draft MODEL` | DSpark speculative decoding |
 | `--tail-skip N` | skip low-ranked experts in decode, lossy |
 | `--no-prefix-cache`, `--prefix-cache-dir DIR`, `--prefix-cache-mib N` | saved prompt prefixes |
+| `--mmproj PATH`, `--no-vision` | image input; by default the `mmproj` GGUF next to the model, about 1 GiB on GPU 0 |
+| `--max-images N` | images per request, default 100 |
+
+Images go in as base64: `data:` URLs in OpenAI `image_url` parts, and `base64` sources in
+Anthropic `image` blocks, in user messages and tool results. Remote image URLs are refused.
+Without a projector, images are replaced with a note.
 
 </details>
 

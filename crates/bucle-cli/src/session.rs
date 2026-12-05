@@ -1,7 +1,10 @@
 use std::cell::Cell;
 
 use anyhow::{Context, Result, ensure};
-use bucle_engine::cuda::{CudaState, InvalidPrefix};
+use bucle_engine::{
+    cuda::{CudaState, InvalidPrefix, vision::VisionEncoder},
+    vision,
+};
 use bucle_tokens::{ChatTemplate, Sampler, Sampling, TextStream, Tokenizer};
 use serde_json::Value;
 
@@ -113,6 +116,18 @@ pub(crate) struct Session<'model> {
     // next prompt rewinds here instead of re-prefilling the whole conversation.
     prompt_logits: Option<Vec<f32>>,
     prefix_cache: Option<PrefixCache>,
+    vision: Option<Vision>,
+}
+
+pub(crate) struct Vision {
+    encoder: VisionEncoder,
+    width: usize,
+}
+
+impl Vision {
+    pub fn new(encoder: VisionEncoder, width: usize) -> Self {
+        Self { encoder, width }
+    }
 }
 
 impl<'model> Session<'model> {
@@ -133,6 +148,7 @@ impl<'model> Session<'model> {
             logits: None,
             prompt_logits: None,
             prefix_cache: None,
+            vision: None,
         }
     }
 
@@ -140,11 +156,29 @@ impl<'model> Session<'model> {
         self.prefix_cache = Some(cache);
     }
 
+    pub fn set_vision(&mut self, vision: Vision) {
+        self.vision = Some(vision);
+    }
+
+    pub fn has_vision(&self) -> bool {
+        self.vision.is_some()
+    }
+
+    pub fn image(&self, bytes: &[u8]) -> Result<PromptImage> {
+        let vision = self
+            .vision
+            .as_ref()
+            .context("this server has no vision encoder loaded")?;
+        let pixels = vision::preprocess(&vision::decode(bytes)?)?;
+        PromptImage::pending(pixels, vision.width)
+    }
+
     /// Context capacity in tokens, prompt and generation together.
     pub fn capacity(&self) -> usize {
         self.capacity
     }
 
+    #[cfg(test)]
     pub fn prepare<'a>(
         &self,
         messages: &Value,
@@ -308,7 +342,7 @@ impl<'model> Session<'model> {
         mut event: impl FnMut(GenerationEvent<'_>) -> Result<()>,
     ) -> Result<Completion> {
         let Prepared {
-            prompt,
+            mut prompt,
             mut sampler,
             max_tokens,
             stream,
@@ -317,7 +351,7 @@ impl<'model> Session<'model> {
         } = prepared;
         let prior = self.logits.take();
         let saved = self.prompt_logits.take();
-        let ids = &prompt.ids;
+        let length = prompt.ids.len();
         let common = prompt
             .keys
             .iter()
@@ -328,34 +362,41 @@ impl<'model> Session<'model> {
         // last prompt's checkpoint when the prompt diverges only after it.
         let (prefix, cached, known) = match (prior, saved, self.state.checkpoint_position()) {
             (Some(prior), _, _) if common == self.cached.len() => {
-                (common, common, (ids.len() == common).then_some(prior))
+                (common, common, (length == common).then_some(prior))
             }
             (_, Some(saved), Some(position)) if common >= position => {
                 self.state.rewind()?;
-                (position, position, (ids.len() == position).then_some(saved))
+                (position, position, (length == position).then_some(saved))
             }
             _ => {
                 self.state.reset()?;
-                let start = self.start_from_shared_prefix(ids, shared_prefix)?;
+                let start = self.start_from_shared_prefix(&prompt.ids, shared_prefix)?;
                 (start.position, start.cached, None)
             }
         };
         let logits = if let Some(logits) = known {
             logits
         } else {
+            if prompt.pending_from(prefix) > 0 {
+                let vision = self
+                    .vision
+                    .as_ref()
+                    .context("this server has no vision encoder loaded")?;
+                prompt.encode_from(prefix, |pixels| vision.encoder.encode(pixels))?;
+            }
             self.state.prefill_last_with_images(
-                ids.get(prefix..).context("invalid prompt prefix")?,
-                &prompt.rows_from(prefix),
+                prompt.ids.get(prefix..).context("invalid prompt prefix")?,
+                &prompt.rows_from(prefix)?,
             )?
         };
         // API clients re-render the conversation and may drop earlier reasoning, so
         // checkpoint each prompt to rewind to.
-        if self.state.checkpoint_position() != Some(ids.len()) {
+        if self.state.checkpoint_position() != Some(length) {
             self.state.checkpoint()?;
         }
         // Only logits that match the engine checkpoint may stand in for a rewound prefill.
         let prompt_logits =
-            (self.state.checkpoint_position() == Some(ids.len())).then(|| logits.clone());
+            (self.state.checkpoint_position() == Some(length)).then(|| logits.clone());
         self.cached = prompt.keys;
 
         let mut output = Output {
@@ -624,7 +665,7 @@ impl Output<'_> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::time::Instant;
 
     use bucle_engine::{
@@ -763,7 +804,7 @@ mod tests {
         Ok(())
     }
 
-    fn cuda_state(
+    pub(crate) fn cuda_state(
         model: &Model,
         capacity: usize,
         expert_cache_mib: usize,
@@ -1064,6 +1105,74 @@ mod tests {
                 .is_err(),
             "an image without a placeholder was accepted"
         );
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires the Inkling 2 Mini GGUF, its mmproj GGUF and a CUDA device"]
+    fn reused_images_are_not_encoded_again() -> Result<()> {
+        let path = std::env::var_os("BUCLE_TEST_MODEL").context("set BUCLE_TEST_MODEL")?;
+        let mmproj = std::env::var_os("BUCLE_TEST_MMPROJ").context("set BUCLE_TEST_MMPROJ")?;
+        let model = Model::load(&path)?;
+        let tokenizer = Tokenizer::load(&path)?;
+        let template = ChatTemplate::new(tokenizer.chat_template())?;
+        let capacity = 1024;
+        let state = cuda_state(&model, capacity, 2048)?;
+        let mut session = Session::new(state, tokenizer, template, capacity, false);
+        let projector = bucle_engine::vision::Projector::load(std::path::Path::new(&mmproj))?;
+        session.set_vision(Vision::new(
+            VisionEncoder::new(&projector, 0)?,
+            model.width(),
+        ));
+        drop(projector);
+        let options = Options {
+            max_tokens: 4,
+            sampling: Sampling::default(),
+            stops: Vec::new(),
+        };
+        let effort = json!("none");
+        let image = |seed: u8| {
+            let data = (0..90 * 60 * 3)
+                .map(|index: usize| (index % 251) as u8 ^ seed)
+                .collect();
+            let pixels = vision::preprocess(&vision::RgbImage {
+                width: 90,
+                height: 60,
+                data,
+            })?;
+            PromptImage::pending(pixels, model.width())
+        };
+        let first = json!([{"role": "user", "content": [
+            {"type": "image"},
+            {"type": "text", "text": "Describe this."},
+        ]}]);
+        let prepared =
+            session.prepare_with_images(&first, None, Some(&effort), &options, &[image(1)?])?;
+        let reply = session.generate(prepared, |_, _| Ok(()))?;
+
+        let vision = session.vision.take();
+        let mut followup = first.as_array().cloned().context("messages")?;
+        followup.push(json!({"role": "assistant", "content": reply.answer}));
+        followup.push(json!({"role": "user", "content": "Say more."}));
+        let followup = Value::Array(followup);
+        let prepared =
+            session.prepare_with_images(&followup, None, Some(&effort), &options, &[image(1)?])?;
+        let tokens = prepared.prompt_tokens();
+        let reused = session.generate(prepared, |_, _| Ok(()))?;
+        assert!(reused.cached_prompt > 0 && reused.cached_prompt < tokens);
+
+        let prepared =
+            session.prepare_with_images(&followup, None, Some(&effort), &options, &[image(2)?])?;
+        let error = session
+            .generate(prepared, |_, _| Ok(()))
+            .err()
+            .context("a new image was prefilled without an encoder")?;
+        assert!(format!("{error:#}").contains("no vision encoder"));
+
+        session.vision = vision;
+        let prepared =
+            session.prepare_with_images(&followup, None, Some(&effort), &options, &[image(2)?])?;
+        assert_eq!(session.generate(prepared, |_, _| Ok(()))?.cached_prompt, 0);
         Ok(())
     }
 }

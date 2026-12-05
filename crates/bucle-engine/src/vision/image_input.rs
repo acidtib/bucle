@@ -36,6 +36,10 @@ impl Pixels {
     pub fn data(&self) -> &[f32] {
         &self.data
     }
+
+    pub fn tokens(&self) -> usize {
+        (self.width / TOKEN_EDGE) * (self.height / TOKEN_EDGE)
+    }
 }
 
 pub fn decode(bytes: &[u8]) -> Result<RgbImage> {
