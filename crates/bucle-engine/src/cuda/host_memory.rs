@@ -118,15 +118,19 @@ fn cgroup_memory(
                 .parse::<u64>()
                 .ok()?;
             let stat = read(&scope.join("memory.stat"))?;
-            let file = stat
-                .lines()
-                .filter_map(|line| line.split_once(char::is_whitespace))
-                .find_map(|(key, value)| (key == "file").then_some(value))?
-                .trim()
-                .parse()
-                .ok()?;
+            let stat_value = |key: &str| {
+                stat.lines()
+                    .filter_map(|line| line.split_once(char::is_whitespace))
+                    .find_map(|(name, value)| (name == key).then_some(value))
+            };
+            let file = stat_value("file")?.trim().parse::<u64>().ok()?;
+            let shmem = match stat_value("shmem") {
+                Some(value) => value.trim().parse::<u64>().ok()?,
+                None => 0,
+            };
             // File pages are reclaimable, even when current is above the limit.
-            let available = total.saturating_sub(current.saturating_sub(file));
+            let available =
+                total.saturating_sub(current.saturating_sub(file.saturating_sub(shmem)));
             Some(HostMemory { total, available })
         };
         if let Some(limit) = limit() {
@@ -496,6 +500,58 @@ mod tests {
                 .flatten()
         });
         assert_eq!(unit_only.available, 21);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cgroup_v2_excludes_shmem_from_reclaimable_file_cache() {
+        let host = HostMemory {
+            total: 156 << 30,
+            available: 147 << 30,
+        };
+        let actual = cgroup_memory(host, Path::new(""), |path| {
+            let name = path.file_name()?.to_str()?;
+            let contents = match name {
+                "memory.max" => "8589934592",
+                "memory.current" => "7516192768",
+                "memory.stat" => "file 6442450944\nshmem 6442450944\n",
+                _ => return None,
+            };
+            Some(contents.to_owned())
+        });
+        assert_eq!(
+            actual,
+            HostMemory {
+                total: 8 << 30,
+                available: 1 << 30,
+            }
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cgroup_v2_without_shmem_counts_file_as_reclaimable() {
+        let host = HostMemory {
+            total: 156 << 30,
+            available: 147 << 30,
+        };
+        let actual = cgroup_memory(host, Path::new(""), |path| {
+            let name = path.file_name()?.to_str()?;
+            let contents = match name {
+                "memory.max" => "8589934592",
+                "memory.current" => "7516192768",
+                "memory.stat" => "file 6442450944\n",
+                _ => return None,
+            };
+            Some(contents.to_owned())
+        });
+        assert_eq!(
+            actual,
+            HostMemory {
+                total: 8 << 30,
+                available: 7 << 30,
+            }
+        );
     }
 
     #[cfg(target_os = "linux")]
