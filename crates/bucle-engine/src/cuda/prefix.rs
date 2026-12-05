@@ -23,6 +23,12 @@ pub struct PrefixState {
     pub blobs: Vec<Vec<u8>>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PrefixSize {
+    pub blobs: usize,
+    pub bytes: u64,
+}
+
 #[derive(Debug)]
 pub struct InvalidPrefix(pub(super) &'static str);
 
@@ -209,6 +215,52 @@ impl KvPages {
     }
 }
 
+fn kv_prefix_size(
+    sliding: bool,
+    format: KvFormat,
+    width: usize,
+    capacity: usize,
+    page_rows: usize,
+    position: usize,
+) -> PrefixSize {
+    if sliding {
+        let rows = position.min(capacity);
+        let (data, scales) = split_bytes(format, rows * width);
+        PrefixSize {
+            blobs: 2,
+            bytes: 2 * (data + scales) as u64,
+        }
+    } else {
+        let full = position / page_rows;
+        let rem = position % page_rows;
+        let (full_data, full_scales) = split_bytes(format, page_rows * width);
+        let (rem_data, rem_scales) = split_bytes(format, rem * width);
+        let pages = full + usize::from(rem != 0);
+        let bytes =
+            (full as u64 * (full_data + full_scales) as u64 + (rem_data + rem_scales) as u64) * 2;
+        PrefixSize {
+            blobs: 2 * pages,
+            bytes,
+        }
+    }
+}
+
+pub(super) fn dspark_prefix_size(
+    layers: usize,
+    kv_width: u32,
+    feature_len: usize,
+    written: usize,
+    context: usize,
+) -> PrefixSize {
+    let rows = written.min(context) as u64;
+    let head = 16 + 4 * feature_len as u64;
+    let caches = 2 * layers as u64 * 4 * rows * u64::from(kv_width);
+    PrefixSize {
+        blobs: 1 + 2 * layers,
+        bytes: head + caches,
+    }
+}
+
 impl CudaState<'_> {
     /// Describes the blobs a prefix of `position` tokens has in this state: their
     /// order, formats and sizes. A saved prefix loads only into a state whose shape is
@@ -245,21 +297,32 @@ impl CudaState<'_> {
         shape
     }
 
-    pub fn min_prefix_bytes(&self, position: usize) -> u64 {
-        self.stage
-            .slots
-            .iter()
-            .map(|slot| {
-                let rows = if slot.sliding {
-                    position.min(slot.kv.capacity as usize)
-                } else {
-                    position
-                };
-                let (data, scales) = split_bytes(slot.kv.format, rows * slot.kv.width);
-                let conv: usize = slot.conv.iter().map(|history| 4 * history.len()).sum();
-                (2 * (data + scales) + conv) as u64
-            })
-            .sum()
+    pub fn prefix_size(&self) -> PrefixSize {
+        let position = self.position;
+        let mut blobs = 0usize;
+        let mut bytes = 0u64;
+        for slot in &self.stage.slots {
+            let kv = kv_prefix_size(
+                slot.sliding,
+                slot.kv.format,
+                slot.kv.width,
+                slot.kv.capacity as usize,
+                self.kv_plan.page_rows,
+                position,
+            );
+            blobs += kv.blobs;
+            bytes += kv.bytes;
+            for history in slot.conv.iter().filter(|history| !history.is_empty()) {
+                blobs += 1;
+                bytes += 4 * history.len() as u64;
+            }
+        }
+        if let Some(drafter) = &self.drafter {
+            let draft = drafter.prefix_size();
+            blobs += draft.blobs;
+            bytes += draft.bytes;
+        }
+        PrefixSize { blobs, bytes }
     }
 
     fn synchronize_all(&self) -> Result<()> {
@@ -515,7 +578,15 @@ mod tests {
         };
         let mut first = state(model, format, save.clone(), &budgets[..devices(&save)])?;
         first.prefill_last(&ids[..split])?;
+        let expected_size = first.prefix_size();
         let saved = first.save_prefix()?;
+        assert_eq!(
+            expected_size,
+            PrefixSize {
+                blobs: saved.blobs.len(),
+                bytes: saved.blobs.iter().map(|blob| blob.len() as u64).sum(),
+            }
+        );
         let expected = continue_from(&mut first, &ids[split..])?;
         drop(first);
         let mut second = state(model, format, load.clone(), &budgets[..devices(&load)])?;
@@ -728,5 +799,44 @@ mod tests {
             println!("split at {split}: identical {same}, max |diff| {max:e}");
         }
         Ok(())
+    }
+
+    #[test]
+    fn prefix_size_counts_kv_pages_and_dspark_blobs() {
+        let sliding = kv_prefix_size(true, KvFormat::F16, 1024, 1024, 64, 1500);
+        assert_eq!(
+            sliding,
+            PrefixSize {
+                blobs: 2,
+                bytes: 2 * 2 * 1024 * 1024,
+            }
+        );
+        let paged = kv_prefix_size(false, KvFormat::Q8, 1024, 0, 64, 133);
+        let (data, scales) = split_bytes(KvFormat::Q8, 133 * 1024);
+        assert_eq!(
+            paged,
+            PrefixSize {
+                blobs: 6,
+                bytes: 2 * (data + scales) as u64,
+            }
+        );
+        let empty = kv_prefix_size(false, KvFormat::F32, 1024, 0, 64, 0);
+        assert_eq!(empty, PrefixSize { blobs: 0, bytes: 0 });
+        let draft = dspark_prefix_size(2, 512, 2048, 128, 133);
+        assert_eq!(
+            draft,
+            PrefixSize {
+                blobs: 5,
+                bytes: 16 + 4 * 2048 + 2 * 2 * 4 * 128 * 512,
+            }
+        );
+        let capped = dspark_prefix_size(2, 512, 2048, 200, 100);
+        assert_eq!(
+            capped,
+            PrefixSize {
+                blobs: 5,
+                bytes: 16 + 4 * 2048 + 2 * 2 * 4 * 100 * 512,
+            }
+        );
     }
 }
