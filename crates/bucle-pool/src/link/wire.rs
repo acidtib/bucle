@@ -200,7 +200,7 @@ pub(super) async fn receive(mut stream: RecvStream) -> FrameResult<Message> {
     decode(body)
 }
 
-pub(super) async fn send(mut stream: SendStream, message: &Message) -> FrameResult<()> {
+pub(super) async fn send(stream: &mut SendStream, message: &Message) -> FrameResult<()> {
     let bytes = encode(message)?;
     stream
         .write_all(&bytes)

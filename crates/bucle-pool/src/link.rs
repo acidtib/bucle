@@ -7,7 +7,7 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
-use quinn::{Connection, Endpoint, Incoming, SendStream, TransportConfig};
+use quinn::{Connection, Endpoint, Incoming, RecvStream, SendStream, TransportConfig};
 use rustls::pki_types::CertificateDer;
 
 use crate::{NodeId, NodeIdentity, PoolError, SignedMembership, VerifiedMembership};
@@ -171,6 +171,16 @@ impl LinkEndpoint {
         self.endpoint.local_addr()
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_client_stream_receive_window(&mut self, bytes: u32) {
+        let mut transport = TransportConfig::default();
+        transport.max_concurrent_uni_streams(1u32.into());
+        transport.max_concurrent_bidi_streams(32u32.into());
+        transport.keep_alive_interval(Some(Duration::from_secs(5)));
+        transport.stream_receive_window(bytes.into());
+        self.transport = Arc::new(transport);
+    }
+
     pub fn apply_membership(&self, update: &SignedMembership) -> Result<()> {
         let mut pool = self.pool.lock();
         let membership = pool.membership.accept_update(update)?;
@@ -229,8 +239,17 @@ impl LinkEndpoint {
     }
 
     pub(crate) async fn finish_accept(&self, incoming: Incoming) -> Result<Link> {
+        self.finish_accept_within(incoming, ACCEPT_TIMEOUT).await
+    }
+
+    pub(crate) async fn finish_accept_within(
+        &self,
+        incoming: Incoming,
+        limit: Duration,
+    ) -> Result<Link> {
+        let deadline = tokio::time::Instant::now() + limit;
         let address = incoming.remote_address();
-        let connection = tokio::time::timeout(ACCEPT_TIMEOUT, incoming)
+        let connection = tokio::time::timeout_at(deadline, incoming)
             .await
             .map_err(|_| LinkError::Accept(format!("authentication timed out at {address}")))?
             .map_err(|error| LinkError::Accept(format!("peer at {address}: {error}")))?;
@@ -246,8 +265,19 @@ impl LinkEndpoint {
         let peer = tls::peer_id(certificate)
             .map_err(|error| LinkError::Accept(format!("peer at {address}: {error}")))?;
         let link = self.pool.register(peer, connection, false)?;
-        link.confirm().await?;
-        Ok(link)
+        match tokio::time::timeout_at(deadline, link.confirm()).await {
+            Ok(Ok(())) => Ok(link),
+            Ok(Err(error)) => {
+                link.0.close(1, "authentication confirm failed");
+                Err(LinkError::Accept(format!("peer at {address}: {error}")))
+            }
+            Err(_) => {
+                link.0.close(1, "authentication confirm timed out");
+                Err(LinkError::Accept(format!(
+                    "authentication confirm timed out at {address}"
+                )))
+            }
+        }
     }
 }
 
@@ -286,6 +316,11 @@ impl Link {
 
     pub fn is_open(&self) -> bool {
         self.0.connection.close_reason().is_none()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn raw_connection(&self) -> &Connection {
+        &self.0.connection
     }
 
     pub fn close(&self) {
@@ -333,7 +368,8 @@ impl Link {
             .open_bi()
             .await
             .map_err(|cause| self.error("opening request", cause))?;
-        wire::send(send, message)
+        SendGuard::new(send)
+            .send(message)
             .await
             .map_err(|cause| self.error("sending request", cause))?;
         let message = wire::receive(receive)
@@ -343,24 +379,22 @@ impl Link {
         Ok(message)
     }
 
-    pub async fn accept_request(&self) -> Result<(Message, Reply)> {
+    pub async fn accept_stream(&self) -> Result<IncomingRequest> {
         let (send, receive) = self
             .0
             .connection
             .accept_bi()
             .await
             .map_err(|cause| self.error("accepting request", cause))?;
-        let message = wire::receive(receive)
-            .await
-            .map_err(|cause| self.error("receiving request", cause))?;
-        self.check_open()?;
-        Ok((
-            message,
-            Reply {
-                link: self.clone(),
-                send,
-            },
-        ))
+        Ok(IncomingRequest {
+            link: self.clone(),
+            send: SendGuard::new(send),
+            receive,
+        })
+    }
+
+    pub async fn accept_request(&self) -> Result<(Message, Reply)> {
+        self.accept_stream().await?.receive().await
     }
 
     pub async fn profile(&self, message_sizes: &[usize]) -> Result<LinkProfile> {
@@ -405,15 +439,68 @@ impl Link {
     }
 }
 
+struct SendGuard {
+    stream: SendStream,
+    finished: bool,
+}
+
+impl SendGuard {
+    fn new(stream: SendStream) -> Self {
+        Self {
+            stream,
+            finished: false,
+        }
+    }
+
+    async fn send(mut self, message: &Message) -> std::result::Result<(), String> {
+        wire::send(&mut self.stream, message).await?;
+        self.finished = true;
+        Ok(())
+    }
+}
+
+impl Drop for SendGuard {
+    fn drop(&mut self) {
+        if !self.finished {
+            match self.stream.reset(0u32.into()) {
+                Ok(()) | Err(quinn::ClosedStream { .. }) => {}
+            }
+        }
+    }
+}
+
+pub struct IncomingRequest {
+    link: Link,
+    send: SendGuard,
+    receive: RecvStream,
+}
+
+impl IncomingRequest {
+    pub async fn receive(self) -> Result<(Message, Reply)> {
+        let message = wire::receive(self.receive)
+            .await
+            .map_err(|cause| self.link.error("receiving request", cause))?;
+        self.link.check_open()?;
+        Ok((
+            message,
+            Reply {
+                link: self.link,
+                send: self.send,
+            },
+        ))
+    }
+}
+
 pub struct Reply {
     link: Link,
-    send: SendStream,
+    send: SendGuard,
 }
 
 impl Reply {
     pub async fn send(self, message: &Message) -> Result<()> {
         self.link.check_open()?;
-        wire::send(self.send, message)
+        self.send
+            .send(message)
             .await
             .map_err(|cause| self.link.error("sending reply", cause))
     }

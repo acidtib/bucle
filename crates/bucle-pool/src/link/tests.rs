@@ -362,3 +362,66 @@ async fn rejects_malformed_frames() {
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn stalled_confirm_times_out_within_accept_timeout() {
+    let (owner_node, member_node, owner) = pool();
+    let owner_endpoint = bind(&owner_node, &owner);
+    let member_endpoint = bind(&member_node, &owner);
+    let mut transport = TransportConfig::default();
+    transport.max_concurrent_uni_streams(0u32.into());
+    transport.max_concurrent_bidi_streams(32u32.into());
+    transport.keep_alive_interval(Some(Duration::from_secs(5)));
+    let mut client_config = member_endpoint
+        .credentials
+        .client_config(&member_endpoint.pool, owner_node.id())
+        .unwrap();
+    client_config.transport_config(Arc::new(transport));
+    let target = owner_endpoint.local_addr().unwrap();
+    let client = tokio::spawn(async move {
+        let connection = member_endpoint
+            .endpoint
+            .connect_with(client_config, target, SERVER_NAME)
+            .unwrap()
+            .await
+            .unwrap();
+        connection.closed().await
+    });
+    let incoming = timeout(Duration::from_secs(2), owner_endpoint.accept_incoming())
+        .await
+        .unwrap()
+        .unwrap();
+    let accepted = timeout(
+        Duration::from_secs(2),
+        owner_endpoint.finish_accept_within(incoming, Duration::from_millis(200)),
+    )
+    .await;
+    let error = accepted
+        .expect("finish_accept hung past the confirm timeout")
+        .expect_err("finish_accept accepted a stalled confirm");
+    assert!(
+        error
+            .to_string()
+            .contains("authentication confirm timed out"),
+        "{error}"
+    );
+    let closed = timeout(Duration::from_secs(2), client)
+        .await
+        .expect("server did not close the stalled confirm connection")
+        .unwrap();
+    assert!(
+        closed
+            .to_string()
+            .contains("authentication confirm timed out"),
+        "{closed}"
+    );
+    let links = owner_endpoint.pool.lock();
+    let registered = links
+        .links
+        .get(&member_node.id())
+        .and_then(std::sync::Weak::upgrade);
+    assert!(
+        registered.is_none_or(|link| link.connection.close_reason().is_some()),
+        "an unconfirmed link stayed open in pool.links"
+    );
+}

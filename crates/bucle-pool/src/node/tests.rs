@@ -497,3 +497,138 @@ async fn stalled_handshake_does_not_block_other_links() {
     drop(release);
     client.join().unwrap();
 }
+
+async fn linked_pair() -> (Link, Link, LinkEndpoint, LinkEndpoint) {
+    linked_pair_with_receive_window(None).await
+}
+
+async fn linked_pair_with_receive_window(
+    receive_window: Option<u32>,
+) -> (Link, Link, LinkEndpoint, LinkEndpoint) {
+    let owner_id = NodeIdentity::generate().unwrap();
+    let member_id = NodeIdentity::generate().unwrap();
+    let mut owner = OwnerState::create(&owner_id, "owner", Vec::new(), "127.0.0.1:7741").unwrap();
+    let token = owner.issue_token(0, 10, 1).unwrap();
+    let nonce = generate_nonce().unwrap();
+    let request = JoinRequest::new(&token, nonce, &member_id, "member", Vec::new()).unwrap();
+    owner.admit(&request, &nonce, 0).unwrap();
+    let held = owner.membership().clone();
+    let loopback = "127.0.0.1:0".parse().unwrap();
+    let owner_ep = LinkEndpoint::bind(loopback, &owner_id, held.clone()).unwrap();
+    let mut member_ep = LinkEndpoint::bind(loopback, &member_id, held).unwrap();
+    if let Some(bytes) = receive_window {
+        member_ep.set_client_stream_receive_window(bytes);
+    }
+    let (client, server) = tokio::join!(
+        member_ep.connect(owner_ep.local_addr().unwrap(), owner_id.id()),
+        owner_ep.accept()
+    );
+    (client.unwrap(), server.unwrap(), member_ep, owner_ep)
+}
+
+#[tokio::test]
+async fn stalled_probe_stream_does_not_block_later_probes() {
+    let (client, server, _member_ep, _owner_ep) = linked_pair().await;
+    let responder = tokio::spawn(async move { respond_to_probes(&server).await });
+    let (mut stalled_send, _stalled_recv) = client.raw_connection().open_bi().await.unwrap();
+    stalled_send.write_all(&[1]).await.unwrap();
+    let reply = timeout(
+        Duration::from_secs(2),
+        client.request(&Message::Ping(b"ok".to_vec())),
+    )
+    .await
+    .expect("a stalled bidi stream wedged respond_to_probes")
+    .unwrap();
+    assert_eq!(reply, Message::Pong(b"ok".to_vec()));
+    responder.abort();
+}
+
+#[tokio::test]
+async fn probe_stream_timeout_drops_only_the_stalled_stream() {
+    let (client, server, _member_ep, _owner_ep) = linked_pair().await;
+    let responder =
+        tokio::spawn(
+            async move { respond_to_probes_within(&server, Duration::from_millis(200)).await },
+        );
+    let (mut stalled_send, mut stalled_receive) = client.raw_connection().open_bi().await.unwrap();
+    stalled_send.write_all(&[1]).await.unwrap();
+    let mut prefix = [0u8; 4];
+    let dropped = timeout(
+        Duration::from_secs(2),
+        stalled_receive.read_exact(&mut prefix),
+    )
+    .await
+    .expect("the stalled probe stream was not dropped after the limit");
+    assert!(
+        matches!(
+            dropped,
+            Err(quinn::ReadExactError::ReadError(quinn::ReadError::Reset(_)))
+        ),
+        "expected stream reset after timeout, got {dropped:?}"
+    );
+    assert!(client.is_open(), "a stalled probe closed the link");
+    let reply = timeout(
+        Duration::from_secs(2),
+        client.request(&Message::Ping(b"ok".to_vec())),
+    )
+    .await
+    .expect("a stalled probe stream blocked a later probe")
+    .unwrap();
+    assert_eq!(reply, Message::Pong(b"ok".to_vec()));
+    responder.abort();
+}
+
+#[tokio::test]
+async fn probe_reply_timeout_resets_only_the_stalled_stream() {
+    let (client, server, _member_ep, _owner_ep) = linked_pair_with_receive_window(Some(1024)).await;
+    let (mut send, mut stalled_receive) = client.raw_connection().open_bi().await.unwrap();
+    let payload_len = 16 * 1024usize;
+    let frame_len = (3 + payload_len) as u32;
+    let mut frame = Vec::with_capacity(4 + 3 + payload_len);
+    frame.extend_from_slice(&frame_len.to_le_bytes());
+    frame.extend_from_slice(&crate::link::PROTOCOL_VERSION.to_le_bytes());
+    frame.push(2);
+    frame.resize(4 + 3 + payload_len, 0xa5);
+    send.write_all(&frame).await.unwrap();
+    send.finish().unwrap();
+    let responder =
+        tokio::spawn(
+            async move { respond_to_probes_within(&server, Duration::from_millis(200)).await },
+        );
+    let reset = timeout(Duration::from_secs(2), stalled_receive.received_reset())
+        .await
+        .expect("the stalled reply stream did not reset after the limit")
+        .unwrap();
+    assert_eq!(reset, Some(0u32.into()));
+    assert!(client.is_open(), "a stalled reply closed the link");
+    let ping = timeout(
+        Duration::from_secs(2),
+        client.request(&Message::Ping(b"ok".to_vec())),
+    )
+    .await
+    .expect("a stalled reply stream blocked a later probe")
+    .unwrap();
+    assert_eq!(ping, Message::Pong(b"ok".to_vec()));
+    responder.abort();
+}
+
+#[tokio::test]
+async fn malformed_probe_frame_fails_respond_to_probes() {
+    let (client, server, _member_ep, _owner_ep) = linked_pair().await;
+    let (mut send, _receive) = client.raw_connection().open_bi().await.unwrap();
+    let mut frame = 3u32.to_le_bytes().to_vec();
+    frame.extend_from_slice(&[1, 0, 255]);
+    send.write_all(&frame).await.unwrap();
+    send.finish().unwrap();
+    let error = timeout(
+        Duration::from_secs(2),
+        respond_to_probes_within(&server, Duration::from_secs(1)),
+    )
+    .await
+    .expect("respond_to_probes did not return on a malformed probe frame")
+    .expect_err("a malformed probe frame was accepted");
+    assert!(
+        error.to_string().contains("unknown link message type"),
+        "{error}"
+    );
+}
