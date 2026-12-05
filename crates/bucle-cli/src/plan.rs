@@ -10,8 +10,12 @@ use std::{
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use bucle_engine::{
-    cuda::{CudaState, INITIAL_KV_TOKENS, LARGE_CHUNK_GROWTH},
+    cuda::{
+        CudaState, INITIAL_KV_TOKENS, LARGE_CHUNK_GROWTH,
+        vision::{planned_vram_bytes, planned_weight_bytes},
+    },
     layout::ExpertLayout,
+    vision::MAX_TOKENS,
 };
 use clap::Args;
 use cudarc::driver::CudaContext;
@@ -858,6 +862,15 @@ fn plan_sources(sources: &[String]) -> Vec<String> {
     }
 }
 
+fn vision_line() -> String {
+    format!(
+        "Vision encoder: {:.2} GiB on GPU 0 at {} image tokens ({:.2} GiB weights)",
+        planned_vram_bytes() as f64 / GIB,
+        MAX_TOKENS,
+        planned_weight_bytes() as f64 / GIB
+    )
+}
+
 pub fn plan(args: &PlanArgs) -> Result<()> {
     let sources = plan_sources(&args.sources);
     let (pool, candidates, estimates) = candidates(&sources, args.ram_gib, &args.gpu_mib)?;
@@ -914,6 +927,7 @@ pub fn plan(args: &PlanArgs) -> Result<()> {
         table.push(row);
     }
     print!("{}", render_table(&table));
+    println!("\n{}", vision_line());
     let failed: Vec<_> = candidates
         .iter()
         .filter_map(|candidate| Some((candidate, candidate.usable.as_ref().err()?)))

@@ -3323,3 +3323,382 @@ fn router_total_order_matches_cpu_on_nonfinite_scores() -> Result<()> {
     assert_eq!(ids, expected);
     Ok(())
 }
+
+#[test]
+fn vision_gemm_odd_tiles() -> Result<()> {
+    use super::vision::Matrix;
+    use crate::vision::encoder::gelu;
+
+    let Some(device) = device()? else {
+        return Ok(());
+    };
+    let stream = &device.stream;
+    let (inner, rows) = (37, 67);
+    let weights: Vec<_> = samples(19, inner * rows)
+        .into_iter()
+        .map(|value| f16::from_f32(value * 0.19))
+        .collect();
+    let mut packed = vec![0; inner * 96];
+    for (row, weights) in weights.chunks_exact(inner).enumerate() {
+        for (k, weight) in weights.iter().enumerate() {
+            packed[(row / 32 * inner + k) * 32 + row % 32] = weight.to_bits();
+        }
+    }
+    let bias = samples(31, rows);
+    for (tokens, with_bias, activation) in [(1, false, false), (7, true, false), (35, true, true)] {
+        let matrix = Matrix::from_packed(
+            &device,
+            &packed,
+            (inner, rows),
+            with_bias.then_some(bias.as_slice()),
+        )?;
+        let input = samples(47, tokens * inner);
+        let gpu_input = stream.clone_htod(&input)?;
+        let mut output = device.buffer(tokens * rows)?;
+        matrix.gemm(
+            &device,
+            &gpu_input.as_view(),
+            &mut output.as_view_mut(),
+            tokens as u32,
+            activation,
+        )?;
+        let mut expected = Vec::new();
+        for input in input.chunks_exact(inner) {
+            for (row, weight) in weights.chunks_exact(inner).enumerate() {
+                let dot: f32 = input.iter().zip(weight).map(|(&x, w)| x * w.to_f32()).sum();
+                expected.push(dot + if with_bias { bias[row] } else { 0.0 });
+            }
+        }
+        if activation {
+            gelu(&mut expected);
+        }
+        near(&stream.clone_dtoh(&output)?, &expected);
+    }
+    Ok(())
+}
+
+#[test]
+fn vision_layer_norm_matches_host() -> Result<()> {
+    use super::vision::LayerNorm;
+    use crate::vision::{NORM_EPSILON, weights::Norm};
+
+    let Some(device) = device()? else {
+        return Ok(());
+    };
+    let (tokens, width) = (5, 259);
+    let host_input: Vec<_> = samples(13, tokens * width)
+        .into_iter()
+        .map(|value| value + 1.0)
+        .collect();
+    let norm = Norm {
+        weight: samples(17, width),
+        bias: samples(19, width),
+    };
+    let stream = &device.stream;
+    let input = stream.clone_htod(&host_input)?;
+    let mut output = device.buffer(host_input.len())?;
+    LayerNorm::upload(&device, &norm)?.apply(
+        &device,
+        &input,
+        &mut output,
+        tokens as u32,
+        width as u32,
+    )?;
+    let mut expected = Vec::new();
+    for row in host_input.chunks_exact(width) {
+        let mean = row.iter().sum::<f32>() / width as f32;
+        let variance = row.iter().map(|x| (x - mean).powi(2)).sum::<f32>() / width as f32;
+        expected.extend(
+            row.iter()
+                .zip(&norm.weight)
+                .zip(&norm.bias)
+                .map(|((&x, &w), &b)| (x - mean) / (variance + NORM_EPSILON).sqrt() * w + b),
+        );
+    }
+    near(&stream.clone_dtoh(&output)?, &expected);
+    Ok(())
+}
+
+#[test]
+fn vision_rope_matches_axial_rotations() -> Result<()> {
+    use crate::vision::{HEAD_WIDTH, WIDTH, encoder::rope_cache};
+
+    let Some(device) = device()? else {
+        return Ok(());
+    };
+    let (columns, rows) = (3, 2);
+    let elements = (columns * rows + 1) * WIDTH;
+    let original = samples(23, elements * 3);
+    let rotation: Vec<_> = rope_cache(columns, rows, HEAD_WIDTH)
+        .into_iter()
+        .flat_map(|(cos, sin)| [cos, sin])
+        .collect();
+    let stream = &device.stream;
+    let mut qkv = stream.clone_htod(&original)?;
+    let rotation = stream.clone_htod(&rotation)?;
+    device.rotate_vision(&mut qkv, &rotation, elements)?;
+    let mut expected = original;
+    for plane in expected[..2 * elements].chunks_exact_mut(elements) {
+        for (token, channels) in plane.as_chunks_mut::<WIDTH>().0.iter_mut().enumerate() {
+            let (x, y) = if token == 0 {
+                (0, 0)
+            } else {
+                ((token - 1) % columns + 1, (token - 1) / columns + 1)
+            };
+            for head in channels.as_chunks_mut::<HEAD_WIDTH>().0 {
+                for (axis, position) in head
+                    .as_chunks_mut::<{ HEAD_WIDTH / 2 }>()
+                    .0
+                    .iter_mut()
+                    .zip([x, y])
+                {
+                    for (k, pair) in axis.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+                        let frequency = 10000.0f32.powf(-(k as f32) / (HEAD_WIDTH / 4) as f32);
+                        let angle = position as f32 * frequency;
+                        let (sin, cos) = angle.sin_cos();
+                        let [a, b] = *pair;
+                        *pair = [a * cos - b * sin, a * sin + b * cos];
+                    }
+                }
+            }
+        }
+    }
+    near(&stream.clone_dtoh(&qkv)?, &expected);
+    Ok(())
+}
+
+#[test]
+fn vision_attention_matches_full_softmax() -> Result<()> {
+    use crate::vision::HEAD_WIDTH;
+
+    let Some(device) = device()? else {
+        return Ok(());
+    };
+    let (tokens, heads) = (37, 2);
+    let width = heads * HEAD_WIDTH;
+    let elements = tokens * width;
+    let input: Vec<_> = samples(43, elements * 3)
+        .into_iter()
+        .enumerate()
+        .map(|(i, value)| if i < 2 * elements { value * 5.0 } else { value })
+        .collect();
+    let stream = &device.stream;
+    let qkv = stream.clone_htod(&input)?;
+    let mut output = device.buffer(elements)?;
+    device.attend_vision(&qkv, &mut output, tokens as u32, heads as u32)?;
+    let (query, rest) = input.split_at(elements);
+    let (key, value) = rest.split_at(elements);
+    let mut expected = vec![0.0f64; elements];
+    for (query, output) in query
+        .chunks_exact(width)
+        .zip(expected.chunks_exact_mut(width))
+    {
+        for (head, (query, output)) in query
+            .as_chunks::<HEAD_WIDTH>()
+            .0
+            .iter()
+            .zip(output.as_chunks_mut::<HEAD_WIDTH>().0)
+            .enumerate()
+        {
+            let offset = head * HEAD_WIDTH;
+            let scores: Vec<_> = key
+                .chunks_exact(width)
+                .map(|key| {
+                    query
+                        .iter()
+                        .zip(&key[offset..offset + HEAD_WIDTH])
+                        .map(|(&q, &k)| f64::from(q) * f64::from(k))
+                        .sum::<f64>()
+                        / 8.0
+                })
+                .collect();
+            let max = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            let weights: Vec<_> = scores.iter().map(|score| (score - max).exp()).collect();
+            let sum = weights.iter().sum::<f64>();
+            for (weight, value) in weights.iter().zip(value.chunks_exact(width)) {
+                for (output, &value) in output.iter_mut().zip(&value[offset..offset + HEAD_WIDTH]) {
+                    *output += weight / sum * f64::from(value);
+                }
+            }
+        }
+    }
+    near(
+        &stream.clone_dtoh(&output)?,
+        &expected.into_iter().map(|v| v as f32).collect::<Vec<_>>(),
+    );
+    Ok(())
+}
+
+#[test]
+fn vision_init_interpolates_and_inserts_cls() -> Result<()> {
+    let Some(device) = device()? else {
+        return Ok(());
+    };
+    let (columns, rows, source, width) = (4u32, 2u32, 2u32, 19u32);
+    let cls = samples(73, width as usize);
+    let cls_pos = samples(79, width as usize);
+    let positions = samples(83, (source * source * width) as usize);
+    let input = samples(89, ((columns * rows + 1) * width) as usize);
+    let stream = &device.stream;
+    let gpu_cls = stream.clone_htod(&cls)?;
+    let gpu_cls_pos = stream.clone_htod(&cls_pos)?;
+    let gpu_positions = stream.clone_htod(&positions)?;
+    let mut output = stream.clone_htod(&input)?;
+    let blocks = (output.len() as u32).div_ceil(THREADS);
+    launch!(
+        device,
+        vision_init,
+        grid(blocks, 1, 0),
+        &mut output,
+        &gpu_cls,
+        &gpu_cls_pos,
+        &gpu_positions,
+        &columns,
+        &rows,
+        &source,
+        &width
+    );
+    let width = width as usize;
+    let mut expected: Vec<_> = cls.iter().zip(cls_pos).map(|(a, b)| a + b).collect();
+    for y in 0..rows as usize {
+        for (x, mix) in [0.0, 0.25, 0.75, 1.0].into_iter().enumerate() {
+            for i in 0..width {
+                let left = positions[y * 2 * width + i];
+                let right = positions[(y * 2 + 1) * width + i];
+                expected
+                    .push(input[(1 + y * 4 + x) * width + i] + left * (1.0 - mix) + right * mix);
+            }
+        }
+    }
+    near(&stream.clone_dtoh(&output)?, &expected);
+    Ok(())
+}
+
+#[test]
+fn vision_residual_matches_host() -> Result<()> {
+    let Some(device) = device()? else {
+        return Ok(());
+    };
+    let (tokens, width) = (5, 43);
+    let hidden = samples(53, tokens * width);
+    let update = samples(59, tokens * width);
+    let scale = samples(61, width);
+    let stream = &device.stream;
+    let mut output = stream.clone_htod(&hidden)?;
+    device.residual_vision(
+        &mut output,
+        &stream.clone_htod(&update)?,
+        &stream.clone_htod(&scale)?,
+    )?;
+    let expected: Vec<_> = hidden
+        .iter()
+        .zip(update)
+        .zip(scale.iter().cycle())
+        .map(|((&x, update), scale)| x + update * scale)
+        .collect();
+    near(&stream.clone_dtoh(&output)?, &expected);
+    Ok(())
+}
+
+#[test]
+fn vision_merge_gathers_patches_without_cls() -> Result<()> {
+    let Some(device) = device()? else {
+        return Ok(());
+    };
+    let (columns, rows, width) = (6, 4, 17);
+    let input = samples(67, (columns * rows + 1) * width);
+    let stream = &device.stream;
+    let hidden = stream.clone_htod(&input)?;
+    let mut output = device.buffer(columns * rows * width)?;
+    let elements = output.len();
+    device.merge_vision(&hidden, &mut output, elements, columns, width)?;
+    let mut expected = Vec::new();
+    for top in (0..rows).step_by(2) {
+        for left in (0..columns).step_by(2) {
+            for y in top..top + 2 {
+                let start = (1 + y * columns + left) * width;
+                expected.extend_from_slice(&input[start..start + 2 * width]);
+            }
+        }
+    }
+    assert_eq!(stream.clone_dtoh(&output)?, expected);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires compare-output/mmproj"]
+fn vision_encode_matches_f16_cpu_oracle() -> Result<()> {
+    use super::vision::VisionEncoder;
+    use crate::vision::{Projector, RgbImage, preprocess, tokens};
+    use std::path::Path;
+
+    let Some(device) = device()? else {
+        return Ok(());
+    };
+    let path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../compare-output/mmproj/mmproj-F16.gguf");
+    let projector = Projector::load(path)?;
+    let encoder = VisionEncoder::from_device(&projector, device)?;
+    let embedding = projector.output_width();
+    for (width, height) in [(40, 40), (41, 37), (123, 77), (640, 480)] {
+        let pixels = preprocess(&RgbImage {
+            width,
+            height,
+            data: (0..width * height * 3)
+                .map(|index| (index.wrapping_mul(37) ^ (index >> 3)) as u8)
+                .collect(),
+        })?;
+        let start = Instant::now();
+        let gpu = encoder.encode(&pixels)?;
+        let elapsed = start.elapsed();
+        let cpu = projector.encode(&pixels);
+        let count = tokens(width, height)?;
+        assert_eq!(gpu.len(), count * embedding);
+        assert_eq!(gpu.len(), cpu.len());
+        let worst = gpu
+            .chunks_exact(embedding)
+            .zip(cpu.chunks_exact(embedding))
+            .map(|(gpu, cpu)| {
+                let (squared_error, squared_norm) =
+                    gpu.iter()
+                        .zip(cpu)
+                        .fold((0.0, 0.0), |(error, norm), (&a, &b)| {
+                            assert!(a.is_finite() && b.is_finite());
+                            let (a, b) = (f64::from(a), f64::from(b));
+                            (error + (a - b).powi(2), norm + b.powi(2))
+                        });
+                squared_error.sqrt() / squared_norm.sqrt().max(1e-12)
+            })
+            .fold(0.0, f64::max);
+        eprintln!(
+            "{width}x{height}: {count} tokens, {worst:.3e} max relative L2, {elapsed:?} GPU encode, {} resident bytes, {} peak buffer bytes",
+            encoder.vram_bytes(),
+            encoder.peak_vram_bytes(&pixels)?
+        );
+        assert!(worst < 1e-4, "{width}x{height}: relative L2 error {worst}");
+    }
+    let resident = encoder.vram_bytes();
+    let planned = super::vision::planned_weight_bytes();
+    assert!(resident <= planned && planned - resident <= crate::vision::WIDTH * 4);
+    let edge = crate::vision::MAX_TOKENS.isqrt() * 40;
+    let cap = preprocess(&RgbImage {
+        width: edge,
+        height: edge,
+        data: vec![0; edge * edge * 3],
+    })?;
+    assert_eq!(tokens(edge, edge)?, crate::vision::MAX_TOKENS);
+    assert_eq!(
+        encoder.peak_vram_bytes(&cap)? + planned - resident,
+        super::vision::planned_vram_bytes()
+    );
+    let pixels = preprocess(&RgbImage {
+        width: 1,
+        height: 1,
+        data: vec![1, 2, 3],
+    })?;
+    let host = encoder.encode(&pixels)?;
+    let output = encoder.encode_device(&pixels)?;
+    drop(encoder);
+    assert_eq!(output.stream().clone_dtoh(&output)?, host);
+    Ok(())
+}

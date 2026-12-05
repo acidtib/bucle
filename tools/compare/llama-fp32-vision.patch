@@ -1,0 +1,12 @@
+diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
+--- a/ggml/src/ggml.c
++++ b/ggml/src/ggml.c
+@@ -4504,7 +4504,7 @@
+         is_2D ?      b->ne[3] : 1,
+     };
+ 
+-    struct ggml_tensor * result = ggml_new_tensor(ctx, dst_type, 4, ne);
++    struct ggml_tensor * result = ggml_new_tensor(ctx, is_2D ? GGML_TYPE_F32 : dst_type, 4, ne);
+     int32_t params[] = { s0, s1, p0, p1, d0, d1, (is_2D ? 1 : 0) };
+     ggml_set_op_params(result, params, sizeof(params));
+ 

@@ -359,6 +359,98 @@ cmake --build compare-output/llama-server-build --target llama-server -j8
 python3 tools/compare/compare_tool_calls.py compare-output/Inkling-2-Mini-UD-Q4_K_XL.gguf
 ```
 
+## Vision encoder
+
+`llama_mtmd_dump` dumps llama.cpp's projected image embeddings for comparison with the
+Bucle encoder. It runs on the CPU only and writes the preprocessed pixels next to the
+embeddings. The default comparison uses a pure FP32 reference: a patched copy of the
+pinned llama.cpp checkout whose patch convolution keeps the im2col operand in F32, and a
+dump tool that asks mtmd to disable flash attention so the encoder uses F32 K/V. Stock
+llama.cpp uses an F16 im2col and lets mtmd's warmup resolve flash attention to enabled
+with F16 K/V. The patch is `llama-fp32-vision.patch`; it changes only the im2col
+destination type for 2D convolution, and the dump tool differs only in `flash_attn_type`.
+
+Build the FP32 reference from a copy, so the stock checkout stays untouched:
+
+```sh
+cp -a --reflink=auto compare-output/llama.cpp compare-output/llama.cpp-fp32-vision
+patch -p1 -d compare-output/llama.cpp-fp32-vision < tools/compare/llama-fp32-vision.patch
+cmake -S compare-output/llama.cpp-fp32-vision -B compare-output/llama-mtmd-fp32-build \
+  -DGGML_CUDA=OFF -DCMAKE_BUILD_TYPE=Release -DLLAMA_CURL=OFF -DLLAMA_BUILD_TOOLS=ON
+cmake --build compare-output/llama-mtmd-fp32-build --target mtmd -j8
+SOURCE="$PWD/compare-output/llama.cpp-fp32-vision"
+BUILD="$PWD/compare-output/llama-mtmd-fp32-build"
+c++ -std=c++17 -O2 -I"$SOURCE/tools/mtmd" -I"$SOURCE/common" -I"$SOURCE/include" \
+  -I"$SOURCE/ggml/include" tools/compare/llama_mtmd_dump.cpp -L"$BUILD/bin" \
+  -Wl,-rpath,"$BUILD/bin" -lmtmd -lllama -lggml-base -o compare-output/llama_mtmd_dump_fp32
+```
+
+Generate the fixed test images and dump each one with the F32 projector:
+
+```sh
+python3 tools/compare/make_vision_images.py
+mkdir -p compare-output/vision/llama-fp32
+for stem in tiny40 odd41x37 odd123x77 size640x480 size1000x640 over3000x2400 rgba320x240 gray240x160; do
+  compare-output/llama_mtmd_dump_fp32 compare-output/Inkling-2-Mini-Q8_0.gguf \
+    compare-output/mmproj/mmproj-F32.gguf compare-output/vision/images/$stem.png \
+    compare-output/vision/llama-fp32/$stem
+done
+```
+
+Each run writes `<prefix>.embd.f32` (row-major `[n_tokens, n_embd]`),
+`<prefix>.pixels.f32` (row-major `[ny, nx, 3]` RGB after normalization) and
+`<prefix>.json` with the decoded size, preprocessed size, token grid, counts and timings.
+The text model is loaded on the CPU with `n_gpu_layers` 0; `vocab_only` is not enough
+because it leaves the input embedding width unset. Images go through stb_image as
+3-channel RGB, so PNG alpha is dropped and grayscale is replicated, matching
+`llama-mtmd-cli`.
+
+Build the Bucle dumper and compare it with the FP32 dumps:
+
+```sh
+cargo build --release -p bucle-engine --example vision_dump
+python3 tools/compare/compare_vision.py
+```
+
+The script runs the example for every stem into `compare-output/vision/bucle/` and reads
+the matching files in `compare-output/vision/llama-fp32/`. It prints one row per stem with
+the token grid, whether the preprocessed pixels are bit-identical, the maximum absolute
+embedding difference, the maximum and mean per-token relative L2, the minimum per-token
+cosine, and the encode time for both engines. It exits nonzero when the pixels differ or
+when the maximum per-token relative L2 exceeds `--max-rel-l2` (default `5e-4`). The F32
+projector is used for the parity stems. Use `--stems` to run a subset; the quality report
+runs only for base images selected in that run.
+
+The 4047-token `over3000x2400` stem has a maximum per-token relative L2 of `6.9e-5` and
+encodes in 109 s on an i7-9700K, against 450 s for llama.cpp. Attention sums the softmax
+denominator in double, as llama.cpp does.
+
+`--cuda` runs the CUDA encoder instead, writes to `compare-output/vision/bucle-cuda/` and
+skips the quality report. Build the example with `--features cuda`. The CUDA encoder keeps
+its weights in F16 and does the math in FP32. The JSON also records its resident and peak
+VRAM. On a GTX 1080 the 4047-token stem has a maximum per-token relative L2 of `2.2e-4` and
+encodes in 15 s:
+
+```sh
+cargo build --release -p bucle-engine --features cuda --example vision_dump
+python3 tools/compare/compare_vision.py --cuda
+```
+
+The stock comparison is still available with `--stock`, which reads
+`compare-output/vision/llama/`. Those dumps use F16 im2col and F16 flash attention, so
+they need a wider tolerance:
+
+```sh
+python3 tools/compare/compare_vision.py --stock --max-rel-l2 1e-2
+```
+
+A quality report follows the parity table. It encodes `size640x480` and `size1000x640`
+with `mmproj-F16.gguf` and the Q8_0 projector and compares each result with the Bucle F32
+embedding for the same image, then prints the maximum absolute difference, the maximum and
+mean per-token relative L2, and the minimum per-token cosine. It never fails the run.
+`--no-quality` skips it. The projector is chosen from the stem suffix: `.f16` uses the F16
+file and `.q8_0` uses the Q8_0 file, everything else uses `mmproj-F32.gguf`.
+
 ## Pascal benchmarks
 
 Use the same GGUF and only one benchmark at a time. The Bucle benchmark below
