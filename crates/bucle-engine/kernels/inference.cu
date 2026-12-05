@@ -3452,6 +3452,11 @@ extern "C" __global__ void add(const float *a, const float *b, float *out, size_
     if (i < len) out[i] = a[i] + b[i];
 }
 
+__device__ __forceinline__ int total_order_key(float value) {
+    const int bits = __float_as_int(value);
+    return bits ^ ((bits >> 31) & 0x7fffffff);
+}
+
 // Most experts a token can use; the host checks `top` against it.
 constexpr uint route_top = 64;
 
@@ -3477,11 +3482,11 @@ extern "C" __global__ void route(const float *logits, const float *bias, const u
     // per rank, whose barriers made routing about 13 us per visit.
     if (!has_forced)
         for (uint i = threadIdx.x; i < experts; i += blockDim.x) {
-            const float score = scores[i];
+            const int key = total_order_key(scores[i]);
             uint rank = 0;
             for (uint j = 0; j < experts; ++j) {
-                const float other = scores[j];
-                rank += other > score || (other == score && j < i);
+                const int other = total_order_key(scores[j]);
+                rank += other > key || (other == key && j < i);
             }
             if (rank < top) picked[rank] = i;
         }
@@ -3538,11 +3543,6 @@ extern "C" __global__ void expert_subtotal(
             sum = __fadd_rn(sum, __fmul_rn(values[size_t(row) * width + column], scales[route]));
     }
     out[size_t(token) * width + column] = sum;
-}
-
-__device__ __forceinline__ int total_order_key(float value) {
-    const int bits = __float_as_int(value);
-    return bits ^ ((bits >> 31) & 0x7fffffff);
 }
 
 extern "C" __global__ void greedy_argmax(const float *logits, uint count, uint *out) {

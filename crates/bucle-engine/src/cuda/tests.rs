@@ -3244,3 +3244,82 @@ fn router_uses_forced_rank_order_and_unbiased_weights() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn router_picks_distinct_valid_experts_with_nan_scores() -> Result<()> {
+    let Some(device) = device()? else {
+        return Ok(());
+    };
+    let (experts, top, batch) = (19, 8, 2);
+    let mut logits = samples(49, experts * batch);
+    for index in [2, 5, 11, experts + 3, experts + 4] {
+        logits[index] = f32::NAN;
+    }
+    for logit in logits.iter_mut().take(experts) {
+        *logit = f32::NAN;
+    }
+    let stream = &device.stream;
+    let logits_gpu = stream.clone_htod(&logits)?;
+    let (ids, _) = device.routes(
+        &logits_gpu,
+        None,
+        None,
+        (experts as u32, top as u32, batch as u32),
+        1.0,
+    )?;
+    let ids = stream.clone_dtoh(&ids)?;
+    for token in ids.chunks_exact(top) {
+        let mut sorted = token.to_vec();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(sorted.len(), top, "{token:?}");
+        assert!(token.iter().all(|&id| (id as usize) < experts), "{token:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn router_total_order_matches_cpu_on_nonfinite_scores() -> Result<()> {
+    let Some(device) = device()? else {
+        return Ok(());
+    };
+    let (experts, top, batch) = (19, 19, 3);
+    let nan = f32::from_bits(0xffc00000);
+    let mut logits = samples(50, experts * batch);
+    for (token, row) in logits.chunks_exact_mut(experts).enumerate() {
+        row[0] = nan;
+        row[1] = f32::INFINITY;
+        row[2] = f32::NEG_INFINITY;
+        row[3] = -0.0;
+        row[4] = 0.0;
+        match token {
+            0 => row[5] = nan,
+            1 => row[6] = nan,
+            _ => row.fill(nan),
+        }
+    }
+    let stream = &device.stream;
+    let logits_gpu = stream.clone_htod(&logits)?;
+    let (ids, _) = device.routes(
+        &logits_gpu,
+        None,
+        None,
+        (experts as u32, top as u32, batch as u32),
+        1.0,
+    )?;
+    let ids = stream.clone_dtoh(&ids)?;
+    let mut expected = Vec::new();
+    for logits in logits.chunks_exact(experts) {
+        let probabilities: Vec<_> = logits.iter().copied().map(sigmoid).collect();
+        let mut rank: Vec<_> = (0..experts).collect();
+        rank.sort_unstable_by(|&a, &b| {
+            probabilities[b]
+                .total_cmp(&probabilities[a])
+                .then(a.cmp(&b))
+        });
+        rank.truncate(top);
+        expected.extend(rank.into_iter().map(|id| id as u32));
+    }
+    assert_eq!(ids, expected);
+    Ok(())
+}
