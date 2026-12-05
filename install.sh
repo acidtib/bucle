@@ -62,7 +62,8 @@ if [ -n "$glibc" ]; then
 fi
 
 if command -v nvidia-smi > /dev/null 2>&1; then
-    driver=$(nvidia-smi --query-gpu=driver_version --format=csv,noheader 2> /dev/null | head -n 1)
+    driver=$(nvidia-smi --query-gpu=driver_version --format=csv,noheader 2> /dev/null) || driver=
+    driver=$(printf '%s\n' "$driver" | head -n 1)
     caps=$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2> /dev/null) || caps=
     min_driver=525
     if [ -n "$caps" ]; then
@@ -77,7 +78,13 @@ if command -v nvidia-smi > /dev/null 2>&1; then
         min_driver=550
         say "warning: could not read the GPU compute capability; Bucle needs 525 or newer on Pascal and 550 or newer on newer cards"
     fi
-    if [ -n "$driver" ] && [ "${driver%%.*}" -lt "$min_driver" ]; then
+    driver_major=${driver%%.*}
+    case "$driver_major" in
+        *[!0123456789]*) driver_major= ;;
+    esac
+    if ! [ "$driver_major" -ge 0 ] 2> /dev/null; then
+        say "warning: could not read the NVIDIA driver version from nvidia-smi"
+    elif [ "$driver_major" -lt "$min_driver" ]; then
         say "warning: NVIDIA driver $driver found; Bucle needs $min_driver or newer for these GPUs"
     fi
 else
