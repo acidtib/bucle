@@ -379,6 +379,16 @@ impl Dspark {
         ]
     }
 
+    pub(super) fn prefix_size(&self) -> super::PrefixSize {
+        super::prefix::dspark_prefix_size(
+            self.layers.len(),
+            self.kv_heads * self.head_width,
+            self.feature.len(),
+            self.written,
+            self.context,
+        )
+    }
+
     /// The context count and feature, then each layer's cached keys and values (FP32,
     /// little-endian), for a prefix saved to disk. Unlike `saved`, which only marks a
     /// rewind point, this includes the K/V rows.

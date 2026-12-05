@@ -263,7 +263,7 @@ use experts::{ExpertWeights, ExpertWork};
 use kv_pages::{PeerAttention, PeerSlot, Placement};
 pub use kv_plan::{KvDevice, KvLocation, KvPlan, plan_kv};
 use pool::{PeerAccess, Pool};
-pub use prefix::{InvalidPrefix, PrefixState};
+pub use prefix::{InvalidPrefix, PrefixSize, PrefixState};
 pub use profile::{DeviceCosts, ExpertCosts, HostCosts};
 use timing::{ExpertTiming, Stage, Timing, VisitEvents};
 use weights::{
