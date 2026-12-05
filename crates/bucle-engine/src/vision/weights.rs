@@ -104,7 +104,7 @@ impl Projector {
 }
 
 impl Linear {
-    fn pack(weights: Vec<f32>, input_width: usize, bias: Option<Vec<f32>>) -> Self {
+    pub(crate) fn pack(weights: Vec<f32>, input_width: usize, bias: Option<Vec<f32>>) -> Self {
         let mut panels = Vec::with_capacity(weights.len() / PANEL_WIDTH);
         for panel in weights.chunks_exact(input_width * PANEL_WIDTH) {
             for input in 0..input_width {

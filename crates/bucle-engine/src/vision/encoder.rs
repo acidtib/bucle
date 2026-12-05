@@ -609,6 +609,94 @@ fn tile_fma(
 mod tests {
     use super::*;
 
+    fn samples(seed: u64, count: usize) -> Vec<f32> {
+        let mut state = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (0..count)
+            .map(|_| {
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                ((state >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
+            })
+            .collect()
+    }
+
+    #[test]
+    fn linear_matches_naive_on_edge_shapes() {
+        let (inner, outputs) = (13, 3 * PANEL_WIDTH);
+        let weights = samples(3, inner * outputs);
+        let bias = samples(5, outputs);
+        let linear = Linear::pack(weights.clone(), inner, Some(bias.clone()));
+        for rows in [1, 4, 5, 9, 70] {
+            let input = samples(rows as u64, rows * inner);
+            let output = linear.apply(&input);
+            assert_eq!(output.len(), rows * outputs);
+            for (row, actual) in input.chunks_exact(inner).zip(output.chunks_exact(outputs)) {
+                for ((weight, &bias), &actual) in weights.chunks_exact(inner).zip(&bias).zip(actual)
+                {
+                    let expected: f64 = row
+                        .iter()
+                        .zip(weight)
+                        .map(|(&x, &w)| f64::from(x) * f64::from(w))
+                        .sum::<f64>()
+                        + f64::from(bias);
+                    assert!((f64::from(actual) - expected).abs() < 1e-5, "{rows} rows");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn tiled_attention_matches_full_softmax() {
+        for tokens in [1, 7, 37, KEY_BLOCK + QUERY_BLOCK + 3] {
+            let elements = tokens * WIDTH;
+            let query: Vec<_> = samples(11, elements).iter().map(|x| x * 4.0).collect();
+            let key: Vec<_> = samples(13, elements).iter().map(|x| x * 4.0).collect();
+            let value = samples(17, elements);
+            let output = attention(&query, &key, &value);
+            assert_eq!(output.len(), elements);
+            let scale = (HEAD_WIDTH as f64).sqrt().recip();
+            for head in 0..HEADS {
+                let slice = |data: &[f32], token: usize| {
+                    let start = token * WIDTH + head * HEAD_WIDTH;
+                    data[start..start + HEAD_WIDTH].to_vec()
+                };
+                for token in 0..tokens {
+                    let q = slice(&query, token);
+                    let scores: Vec<f64> = (0..tokens)
+                        .map(|other| {
+                            let dot: f64 = q
+                                .iter()
+                                .zip(slice(&key, other))
+                                .map(|(&a, b)| f64::from(a) * f64::from(b))
+                                .sum();
+                            dot * scale
+                        })
+                        .collect();
+                    let max = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                    let weights: Vec<f64> = scores.iter().map(|s| (s - max).exp()).collect();
+                    let sum: f64 = weights.iter().sum();
+                    let mut expected = [0.0f64; HEAD_WIDTH];
+                    for (other, weight) in weights.iter().enumerate() {
+                        for (expected, &value) in expected.iter_mut().zip(&slice(&value, other)) {
+                            *expected += weight / sum * f64::from(value);
+                        }
+                    }
+                    for (channel, (&actual, &expected)) in
+                        slice(&output, token).iter().zip(&expected).enumerate()
+                    {
+                        assert!(
+                            (f64::from(actual) - expected).abs() < 1e-5,
+                            "{tokens} tokens, head {head}, token {token}, channel {channel}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn merge_order() {
         let patches: Vec<_> = (0..24).map(|value| value as f32).collect();
