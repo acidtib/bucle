@@ -25,6 +25,14 @@ def main():
         "default": {"messages": basic, "tools": []},
         **{effort: {"messages": basic, "tools": [], "reasoning_effort": effort}
            for effort in ("none", "minimal", "low", "medium", "high", "xhigh", "max", 0.45)},
+        "image": {"messages": [
+            {"role": "user", "content": [
+                {"type": "image"},
+                {"type": "text", "text": "What is in this picture?"},
+            ]},
+            {"role": "assistant", "content": "A cat."},
+            {"role": "tool", "tool_call_id": "call1", "content": [{"type": "image_url"}]},
+        ], "tools": []},
         "tools": {
             "messages": basic + [
                 {"role": "assistant", "tool_calls": [{"id": "call1", "type": "function",

@@ -13,6 +13,7 @@ pub mod plan;
 pub mod pool;
 #[cfg(feature = "cuda")]
 mod prefix_cache;
+pub mod prompt_images;
 #[cfg(feature = "cuda")]
 mod session;
 #[cfg(feature = "cuda")]

@@ -8,6 +8,7 @@ use serde_json::Value;
 use crate::{
     DraftDepth,
     prefix_cache::{self, PrefixCache},
+    prompt_images::{Expanded, PLACEHOLDER, PromptImage},
 };
 
 pub(crate) struct Options {
@@ -17,7 +18,7 @@ pub(crate) struct Options {
 }
 
 pub(crate) struct Prepared<'a> {
-    ids: Vec<usize>,
+    prompt: Expanded,
     sampler: Sampler,
     max_tokens: usize,
     stream: TextStream<'a>,
@@ -30,7 +31,7 @@ pub(crate) struct Prepared<'a> {
 
 impl Prepared<'_> {
     pub fn prompt_tokens(&self) -> usize {
-        self.ids.len()
+        self.prompt.ids.len()
     }
 }
 
@@ -105,7 +106,7 @@ pub(crate) struct Session<'model> {
     capacity: usize,
     use_draft: bool,
     // If logits is None, an earlier generation failed and the cache cannot be reused.
-    cached: Vec<usize>,
+    cached: Vec<u64>,
     logits: Option<Vec<f32>>,
     // The last prompt's final logits, at the engine checkpoint taken after its prefill.
     // Clients that drop earlier reasoning diverge inside the previous reply, so the
@@ -151,14 +152,40 @@ impl<'model> Session<'model> {
         effort: Option<&Value>,
         options: &'a Options,
     ) -> Result<Prepared<'a>> {
+        self.prepare_with_images(messages, tools, effort, options, &[])
+    }
+
+    pub fn prepare_with_images<'a>(
+        &self,
+        messages: &Value,
+        tools: Option<&Value>,
+        effort: Option<&Value>,
+        options: &'a Options,
+        images: &[PromptImage],
+    ) -> Result<Prepared<'a>> {
         let rendered = self.template.render_chat(messages, tools, effort)?;
         let ids = self.tokenizer.encode_chat(&rendered)?;
+        let placeholder = self
+            .tokenizer
+            .special_tokens()
+            .find_map(|(token, id)| (token == PLACEHOLDER).then_some(id));
+        let prompt = match placeholder {
+            Some(placeholder) => Expanded::expand(&ids, placeholder, images)?,
+            None => {
+                ensure!(
+                    images.is_empty(),
+                    "this model has no image placeholder token"
+                );
+                Expanded::text(ids)
+            }
+        };
         let shared_prefix = if self.prefix_cache.is_some() {
-            self.shared_prefix(messages, tools, effort, &ids)
+            self.shared_prefix(messages, tools, effort, &prompt.ids)
+                .filter(|&prefix| prompt.first_image().is_none_or(|image| prefix <= image))
         } else {
             None
         };
-        let mut prepared = self.prepare_ids(ids, options)?;
+        let mut prepared = self.prepare_prompt(prompt, options)?;
         prepared.shared_prefix = shared_prefix;
         // The template accepts OpenAI tools ({"function": {...}}) and bare declarations.
         prepared.tools = tools
@@ -209,17 +236,17 @@ impl<'model> Session<'model> {
         .then_some(prefix.len())
     }
 
-    fn prepare_ids<'a>(&self, ids: Vec<usize>, options: &'a Options) -> Result<Prepared<'a>> {
+    fn prepare_prompt<'a>(&self, prompt: Expanded, options: &'a Options) -> Result<Prepared<'a>> {
         ensure!(options.max_tokens > 0, "max_tokens must be positive");
+        let len = prompt.ids.len();
         ensure!(
-            !ids.is_empty() && ids.len() < self.capacity,
-            "prompt has {} tokens; context capacity is {}",
-            ids.len(),
+            len > 0 && len < self.capacity,
+            "prompt has {len} tokens; context capacity is {}",
             self.capacity
         );
         Ok(Prepared {
-            max_tokens: options.max_tokens.min(self.capacity - ids.len()),
-            ids,
+            max_tokens: options.max_tokens.min(self.capacity - len),
+            prompt,
             sampler: Sampler::new(options.sampling)?,
             stream: TextStream::new(&options.stops)?,
             tools: Vec::new(),
@@ -281,7 +308,7 @@ impl<'model> Session<'model> {
         mut event: impl FnMut(GenerationEvent<'_>) -> Result<()>,
     ) -> Result<Completion> {
         let Prepared {
-            ids,
+            prompt,
             mut sampler,
             max_tokens,
             stream,
@@ -290,7 +317,9 @@ impl<'model> Session<'model> {
         } = prepared;
         let prior = self.logits.take();
         let saved = self.prompt_logits.take();
-        let common = ids
+        let ids = &prompt.ids;
+        let common = prompt
+            .keys
             .iter()
             .zip(&self.cached)
             .take_while(|(left, right)| left == right)
@@ -307,15 +336,17 @@ impl<'model> Session<'model> {
             }
             _ => {
                 self.state.reset()?;
-                let start = self.start_from_shared_prefix(&ids, shared_prefix)?;
+                let start = self.start_from_shared_prefix(ids, shared_prefix)?;
                 (start.position, start.cached, None)
             }
         };
         let logits = if let Some(logits) = known {
             logits
         } else {
-            self.state
-                .prefill_last(ids.get(prefix..).context("invalid prompt prefix")?)?
+            self.state.prefill_last_with_images(
+                ids.get(prefix..).context("invalid prompt prefix")?,
+                &prompt.rows_from(prefix),
+            )?
         };
         // API clients re-render the conversation and may drop earlier reasoning, so
         // checkpoint each prompt to rewind to.
@@ -325,7 +356,7 @@ impl<'model> Session<'model> {
         // Only logits that match the engine checkpoint may stand in for a rewound prefill.
         let prompt_logits =
             (self.state.checkpoint_position() == Some(ids.len())).then(|| logits.clone());
-        self.cached = ids;
+        self.cached = prompt.keys;
 
         let mut output = Output {
             reasoning: TextStream::new(&[])?,
@@ -409,7 +440,7 @@ impl<'model> Session<'model> {
                     }
                     accepted += 1;
                     generated += 1;
-                    self.cached.push(id);
+                    self.cached.push(id as u64);
                     logits = row;
                     stopped = id == end || output.token(self.tokenizer.piece(id)?, event)?;
                     if stopped {
@@ -420,7 +451,7 @@ impl<'model> Session<'model> {
                 depth.record(drafted, accepted - 1);
             } else {
                 generated += 1;
-                self.cached.push(anchor);
+                self.cached.push(anchor as u64);
                 stopped = anchor == end || output.token(self.tokenizer.piece(anchor)?, event)?;
                 if sampler.greedy() {
                     greedy = Some(self.state.decode_greedy(anchor)?);
@@ -777,10 +808,10 @@ mod tests {
             messages.push(json!({"role": "user", "content": question}));
             let prepared = session.prepare(&json!(messages), None, Some(&effort), &options)?;
             assert!(
-                prepared.ids.starts_with(&session.cached),
+                prepared.prompt.keys.starts_with(&session.cached),
                 "previous turn is not a prefix"
             );
-            let ids = prepared.ids.clone();
+            let ids = prepared.prompt.ids.clone();
             let start = Instant::now();
             let completion = session.generate(prepared, |_, _| Ok(()))?;
             eprintln!(
@@ -794,7 +825,9 @@ mod tests {
                 .cached
                 .get(ids.len()..)
                 .context("generation IDs")?
-                .to_vec();
+                .iter()
+                .map(|&key| key as usize)
+                .collect::<Vec<_>>();
             let resumed_logits = session.logits.take().context("cached logits")?;
             session.state.reset()?;
             let mut logits = session
@@ -846,7 +879,7 @@ mod tests {
         let mut messages = vec![json!({"role": "user", "content": "Name three primary colors."})];
         for turn in 0..3 {
             let prepared = session.prepare(&json!(messages), None, Some(&effort), &options)?;
-            let ids = prepared.ids.clone();
+            let ids = prepared.prompt.ids.clone();
             let completion = session.generate(prepared, |_, _| Ok(()))?;
             let input = ids.len() - completion.cached_prompt;
             eprintln!(
@@ -862,7 +895,9 @@ mod tests {
                 .cached
                 .get(ids.len()..)
                 .context("generation IDs")?
-                .to_vec();
+                .iter()
+                .map(|&key| key as usize)
+                .collect::<Vec<_>>();
             let resumed = session.logits.take().context("cached logits")?;
             // Replay from scratch and leave the session as generation would have:
             // checkpoint at the prompt, positioned after the reply.
@@ -943,6 +978,92 @@ mod tests {
         );
         assert_eq!(retry.answer, reference.answer);
         assert_eq!(retry.generated, reference.generated);
+        Ok(())
+    }
+
+    fn synthetic_image(seed: u8, width: usize, tokens: usize) -> Result<PromptImage> {
+        let pixels = bucle_engine::vision::preprocess(&bucle_engine::vision::RgbImage {
+            width: 40,
+            height: 40,
+            data: vec![seed; 40 * 40 * 3],
+        })?;
+        let rows = (0..width * tokens)
+            .map(|index| (index as f32 * 0.37 + f32::from(seed)).sin() * 1.4)
+            .collect();
+        PromptImage::new(&pixels, rows, width)
+    }
+
+    #[test]
+    #[ignore = "requires the Inkling 2 Mini GGUF and a CUDA device"]
+    fn image_prompts_reuse_only_the_same_image() -> Result<()> {
+        let path = std::env::var_os("BUCLE_TEST_MODEL").context("set BUCLE_TEST_MODEL")?;
+        let model = Model::load(&path)?;
+        let width = model.width();
+        let tokenizer = Tokenizer::load(&path)?;
+        let template = ChatTemplate::new(tokenizer.chat_template())?;
+        let capacity = 512;
+        let state = cuda_state(&model, capacity, 2048)?;
+        let mut session = Session::new(state, tokenizer, template, capacity, false);
+        let options = Options {
+            max_tokens: 6,
+            sampling: Sampling::default(),
+            stops: Vec::new(),
+        };
+        let effort = json!("none");
+        let messages = json!([{"role": "user", "content": [
+            {"type": "image"},
+            {"type": "text", "text": "What is in this picture?"},
+        ]}]);
+        let (first, second) = (synthetic_image(1, width, 6)?, synthetic_image(2, width, 6)?);
+        let run = |session: &mut Session<'_>,
+                   image: &PromptImage|
+         -> Result<(Completion, usize, usize)> {
+            let prepared = session.prepare_with_images(
+                &messages,
+                None,
+                Some(&effort),
+                &options,
+                std::slice::from_ref(image),
+            )?;
+            let tokens = prepared.prompt_tokens();
+            let start = prepared.prompt.first_image().context("image span")?;
+            Ok((session.generate(prepared, |_, _| Ok(()))?, tokens, start))
+        };
+
+        let (cold, tokens, start) = run(&mut session, &first)?;
+        assert_eq!(cold.cached_prompt, 0);
+        let (warm, _, _) = run(&mut session, &first)?;
+        assert_eq!(warm.cached_prompt, tokens, "the same image was not reused");
+        assert_eq!(warm.answer, cold.answer);
+
+        let (switched, _, _) = run(&mut session, &second)?;
+        assert!(
+            switched.cached_prompt <= start,
+            "a different image reused {} of {tokens} tokens past the image at {start}",
+            switched.cached_prompt
+        );
+        session.state.reset()?;
+        session.cached.clear();
+        session.logits = None;
+        session.prompt_logits = None;
+        let (fresh, _, _) = run(&mut session, &second)?;
+        assert_eq!(fresh.cached_prompt, 0);
+        assert_eq!(switched.answer, fresh.answer);
+        assert_eq!(switched.generated, fresh.generated);
+
+        let text_only = json!([{"role": "user", "content": "What is in this picture?"}]);
+        assert!(
+            session
+                .prepare_with_images(
+                    &text_only,
+                    None,
+                    Some(&effort),
+                    &options,
+                    std::slice::from_ref(&first)
+                )
+                .is_err(),
+            "an image without a placeholder was accepted"
+        );
         Ok(())
     }
 }

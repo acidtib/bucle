@@ -370,7 +370,9 @@ llama.cpp uses an F16 im2col and lets mtmd's warmup resolve flash attention to e
 with F16 K/V. The patch is `llama-fp32-vision.patch`; it changes only the im2col
 destination type for 2D convolution, and the dump tool differs only in `flash_attn_type`.
 
-Build the FP32 reference from a copy, so the stock checkout stays untouched:
+Build the FP32 reference from a copy, so the stock checkout stays untouched. The link
+flags put the build's own libraries first, ahead of any system ggml, and `realpath` keeps
+the library path valid when `compare-output` is a symlink in a worktree:
 
 ```sh
 cp -a --reflink=auto compare-output/llama.cpp compare-output/llama.cpp-fp32-vision
@@ -378,11 +380,13 @@ patch -p1 -d compare-output/llama.cpp-fp32-vision < tools/compare/llama-fp32-vis
 cmake -S compare-output/llama.cpp-fp32-vision -B compare-output/llama-mtmd-fp32-build \
   -DGGML_CUDA=OFF -DCMAKE_BUILD_TYPE=Release -DLLAMA_CURL=OFF -DLLAMA_BUILD_TOOLS=ON
 cmake --build compare-output/llama-mtmd-fp32-build --target mtmd -j8
-SOURCE="$PWD/compare-output/llama.cpp-fp32-vision"
-BUILD="$PWD/compare-output/llama-mtmd-fp32-build"
+SOURCE="$(realpath compare-output/llama.cpp-fp32-vision)"
+BUILD="$(realpath compare-output/llama-mtmd-fp32-build)"
+LINK=(-L"$BUILD/bin" -Wl,--disable-new-dtags,-rpath,"$BUILD/bin",--no-as-needed
+  -lmtmd -lllama -lggml -lggml-cpu -lggml-base)
 c++ -std=c++17 -O2 -I"$SOURCE/tools/mtmd" -I"$SOURCE/common" -I"$SOURCE/include" \
-  -I"$SOURCE/ggml/include" tools/compare/llama_mtmd_dump.cpp -L"$BUILD/bin" \
-  -Wl,-rpath,"$BUILD/bin" -lmtmd -lllama -lggml-base -o compare-output/llama_mtmd_dump_fp32
+  -I"$SOURCE/ggml/include" tools/compare/llama_mtmd_dump.cpp "${LINK[@]}" \
+  -o compare-output/llama_mtmd_dump_fp32
 ```
 
 Generate the fixed test images and dump each one with the F32 projector:
@@ -450,6 +454,36 @@ embedding for the same image, then prints the maximum absolute difference, the m
 mean per-token relative L2, and the minimum per-token cosine. It never fails the run.
 `--no-quality` skips it. The projector is chosen from the stem suffix: `.f16` uses the F16
 file and `.q8_0` uses the Q8_0 file, everything else uses `mmproj-F32.gguf`.
+
+## Image prompts
+
+`compare_image_prompt.py` checks the logits after a prompt with an image against
+llama.cpp on the same GGUF, mmproj and image. Build the reference tool against the FP32
+vision build above:
+
+```sh
+c++ -std=c++17 -O2 -Wno-deprecated-declarations -I"$SOURCE/tools/mtmd" -I"$SOURCE/common" \
+  -I"$SOURCE/include" -I"$SOURCE/ggml/include" tools/compare/llama_mtmd_logits.cpp \
+  "${LINK[@]}" -o compare-output/llama_mtmd_logits
+RUSTFLAGS="-C target-cpu=native" cargo build --release --features cuda
+cargo build --release -p bucle-tokens --examples
+python3 tools/compare/compare_image_prompt.py compare-output/Inkling-2-Mini-Q8_0.gguf
+```
+
+The script renders one user turn with an image part and a question through Bucle's chat
+template. For llama.cpp it replaces `<|content_image|><|unused_200054|>` with mtmd's
+media marker, which is what llama-server's Inkling parser does (`inkling_split_media` in
+`common/parsers/inkling.cpp`); mtmd then writes `<|content_image|>` before the embeddings.
+It fails unless llama.cpp's token layout, with the image run collapsed to one
+placeholder, equals Bucle's token IDs. llama.cpp runs on the CPU with the F32 mmproj and
+writes the logits after the prompt and after each of `--steps` greedy tokens. Bucle runs
+`bucle decode` on CUDA with F32 K/V and F32 prefill activations, encodes the image on
+the CPU, and replays llama.cpp's greedy tokens, so every row compares logits for the
+same text. A text-only turn with the same question runs first as the baseline. The
+table shows per-row relative L2, mean KL(llama.cpp || Bucle) and top-1 agreement. The
+script fails if the first row's top-1 differs in either case or the image case's mean KL
+exceeds `--max-kl` (default `1e-2`). `--no-text` skips the baseline, and
+`--expert-cache-mib` is passed to `bucle decode`.
 
 ## Pascal benchmarks
 

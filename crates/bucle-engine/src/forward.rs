@@ -4,6 +4,7 @@ use crate::{
     model::{Config, Layer, LoopWeights, Model},
     schedule::Visit,
     state::{Routes, Slot, State},
+    vision::{ImageRows, check_image_rows},
 };
 
 const MIX_EPSILON: f32 = 1e-6;
@@ -19,7 +20,15 @@ struct Token {
 impl State<'_> {
     /// Process a causal chunk, returning logits for each input token in order.
     pub fn prefill(&mut self, ids: &[usize]) -> Result<Vec<Vec<f32>>> {
-        self.run(ids, false)?
+        self.prefill_with_images(ids, &[])
+    }
+
+    pub fn prefill_with_images(
+        &mut self,
+        ids: &[usize],
+        images: &[ImageRows],
+    ) -> Result<Vec<Vec<f32>>> {
+        self.run(ids, images, false)?
             .iter()
             .map(|token| self.model.logits(token))
             .collect()
@@ -27,7 +36,7 @@ impl State<'_> {
 
     /// Append one token to the same request, returning the next-token logits.
     pub fn decode(&mut self, id: usize) -> Result<Vec<f32>> {
-        let mut tokens = self.run(&[id], false)?;
+        let mut tokens = self.run(&[id], &[], false)?;
         self.model
             .logits(&tokens.pop().context("missing decoded token")?)
     }
@@ -35,7 +44,7 @@ impl State<'_> {
     /// Return hidden states as [token][visit in execution order][channel].
     pub fn trace(&mut self, ids: &[usize]) -> Result<Vec<Vec<Vec<f32>>>> {
         Ok(self
-            .run(ids, true)?
+            .run(ids, &[], true)?
             .into_iter()
             .map(|token| token.trace)
             .collect())
@@ -65,7 +74,7 @@ impl State<'_> {
             .collect()
     }
 
-    fn run(&mut self, ids: &[usize], trace: bool) -> Result<Vec<Token>> {
+    fn run(&mut self, ids: &[usize], images: &[ImageRows], trace: bool) -> Result<Vec<Token>> {
         let model = self.model;
         ensure!(
             ids.len() <= model.config.context - self.position,
@@ -76,6 +85,7 @@ impl State<'_> {
             "token ID outside unpadded vocabulary 0..{}",
             model.config.vocab
         );
+        check_image_rows(ids.len(), model.config.width, images)?;
         check_route_coverage(self.forced_routes.as_ref(), self.position + ids.len())?;
         let mut recorded = self
             .recorded_routes
@@ -83,10 +93,19 @@ impl State<'_> {
             .map(|_| vec![Vec::new(); ids.len()]);
         let mut tokens = ids
             .iter()
-            .map(|&id| {
-                let mut cur = model.embedding.row(&model.map, id)?;
-                // Raw image embeddings would bypass this norm.
-                rms(&mut cur, Some(&model.embedding_norm), model.config.epsilon);
+            .enumerate()
+            .map(|(index, &id)| {
+                let image = images
+                    .iter()
+                    .find_map(|image| image.within(index, 1, model.config.width));
+                let cur = match image {
+                    Some((_, row)) => row.to_vec(),
+                    None => {
+                        let mut cur = model.embedding.row(&model.map, id)?;
+                        rms(&mut cur, Some(&model.embedding_norm), model.config.epsilon);
+                        cur
+                    }
+                };
                 Ok(Token {
                     cur,
                     blocks: Vec::new(),

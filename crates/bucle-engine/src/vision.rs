@@ -5,6 +5,64 @@ pub(crate) mod weights;
 pub use image_input::{Pixels, RgbImage, decode, preprocess, tokens};
 pub use weights::Projector;
 
+use anyhow::{Result, ensure};
+
+#[derive(Clone, Copy)]
+pub struct ImageRows<'a> {
+    pub position: usize,
+    pub rows: &'a [f32],
+}
+
+impl ImageRows<'_> {
+    pub fn tokens(&self, width: usize) -> usize {
+        self.rows.len() / width
+    }
+
+    #[cfg(feature = "cuda")]
+    pub(crate) fn shifted(self, offset: usize) -> Self {
+        Self {
+            position: self.position + offset,
+            rows: self.rows,
+        }
+    }
+
+    pub(crate) fn within(&self, start: usize, len: usize, width: usize) -> Option<(usize, &[f32])> {
+        let first = self.position.max(start);
+        let end = (self.position + self.tokens(width)).min(start + len);
+        if first >= end {
+            return None;
+        }
+        let rows = self
+            .rows
+            .get((first - self.position) * width..(end - self.position) * width)?;
+        Some((first - start, rows))
+    }
+}
+
+pub(crate) fn check_image_rows(len: usize, width: usize, images: &[ImageRows]) -> Result<()> {
+    let mut end = 0;
+    for image in images {
+        ensure!(
+            !image.rows.is_empty() && image.rows.len().is_multiple_of(width),
+            "image rows must be a positive multiple of the model width {width}"
+        );
+        ensure!(
+            image.position >= end,
+            "image spans must be sorted and must not overlap"
+        );
+        end = image.position + image.tokens(width);
+        ensure!(
+            end <= len,
+            "image span ends at {end}, past the {len} prompt tokens"
+        );
+        ensure!(
+            image.rows.iter().all(|value| value.is_finite()),
+            "image rows must be finite"
+        );
+    }
+    Ok(())
+}
+
 const CHANNELS: usize = 3;
 const IMAGE_SIZE: usize = 640;
 pub(crate) const PATCH: usize = 20;

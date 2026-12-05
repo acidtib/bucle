@@ -6,7 +6,13 @@ use std::{
 };
 
 pub use crate::KvFormat;
-use crate::{Model, forward::check_route_coverage, model::Layer, state::Routes};
+use crate::{
+    Model,
+    forward::check_route_coverage,
+    model::Layer,
+    state::Routes,
+    vision::{ImageRows, check_image_rows},
+};
 use anyhow::{Context, Result, bail, ensure};
 #[cfg(test)]
 pub(in crate::cuda) use cudarc::driver::sys::CUevent_flags;
@@ -1949,7 +1955,7 @@ impl<'a> CudaState<'a> {
         );
         ensure!(self.pending.is_none(), "verify without commit");
         self.pending = Some((self.position, Vec::new()));
-        let result = self.run(ids, false, Logits::All, true);
+        let result = self.run(ids, &[], false, Logits::All, true);
         if result.is_err() {
             self.pending = None;
         }
@@ -2149,14 +2155,30 @@ impl<'a> CudaState<'a> {
     }
 
     pub fn prefill(&mut self, ids: &[usize]) -> Result<Vec<Vec<f32>>> {
+        self.prefill_with_images(ids, &[])
+    }
+
+    pub fn prefill_with_images(
+        &mut self,
+        ids: &[usize],
+        images: &[ImageRows],
+    ) -> Result<Vec<Vec<f32>>> {
         self.ensure_resolved()?;
-        Ok(self.run(ids, false, Logits::All, false)?.logits)
+        Ok(self.run(ids, images, false, Logits::All, false)?.logits)
     }
 
     /// Like `prefill`, but returns only the last token's logits.
     pub fn prefill_last(&mut self, ids: &[usize]) -> Result<Vec<f32>> {
+        self.prefill_last_with_images(ids, &[])
+    }
+
+    pub fn prefill_last_with_images(
+        &mut self,
+        ids: &[usize],
+        images: &[ImageRows],
+    ) -> Result<Vec<f32>> {
         self.ensure_resolved()?;
-        self.run(ids, false, Logits::Last, false)?
+        self.run(ids, images, false, Logits::Last, false)?
             .logits
             .pop()
             .context("missing prefill logits")
@@ -2184,7 +2206,7 @@ impl<'a> CudaState<'a> {
 
     fn decode_run(&mut self, id: usize, logits: Logits) -> Result<Output> {
         self.ensure_resolved()?;
-        let output = self.run(&[id], false, logits, true)?;
+        let output = self.run(&[id], &[], false, logits, true)?;
         // The decode worker has joined after issuing this token's uploads. The
         // per-visit decode path has also issued all its admissions by this point.
         if self.pending.is_none()
@@ -2201,12 +2223,13 @@ impl<'a> CudaState<'a> {
 
     pub fn trace(&mut self, ids: &[usize]) -> Result<Vec<Vec<Vec<f32>>>> {
         self.ensure_resolved()?;
-        Ok(self.run(ids, true, Logits::Skip, false)?.trace)
+        Ok(self.run(ids, &[], true, Logits::Skip, false)?.trace)
     }
 
     fn run(
         &mut self,
         ids: &[usize],
+        images: &[ImageRows],
         trace: bool,
         logits: Logits,
         allow_tail_skip: bool,
@@ -2222,6 +2245,11 @@ impl<'a> CudaState<'a> {
         self.sequence_health.ensure_usable()?;
         let pages = self.context.for_call(self.position, ids.len())?;
         validate_token_ids(ids, self.model.config.vocab)?;
+        check_image_rows(ids.len(), self.model.config.width, images)?;
+        let images: Vec<_> = images
+            .iter()
+            .map(|image| image.shifted(self.position))
+            .collect();
         check_route_coverage(self.forced_routes.as_ref(), self.position + ids.len())?;
         self.save_rings_before(ids.len())?;
         if pages > self.context.pages {
@@ -2237,7 +2265,7 @@ impl<'a> CudaState<'a> {
         }
         let lease = self.lend_for_prefill(ids.len())?;
         let chunk_tokens = lease.as_ref().map_or(PREFILL_CHUNK, |(_, tokens)| *tokens);
-        let output = self.run_chunks(ids, chunk_tokens, (trace, logits, allow_tail_skip));
+        let output = self.run_chunks(ids, &images, chunk_tokens, (trace, logits, allow_tail_skip));
         let returned = match lease {
             Some((lease, _)) => self.return_prefill(lease),
             None => Ok(()),
@@ -2349,6 +2377,7 @@ impl<'a> CudaState<'a> {
     fn run_chunks(
         &mut self,
         ids: &[usize],
+        images: &[ImageRows],
         chunk_tokens: usize,
         (trace, logits, allow_tail_skip): (bool, Logits, bool),
     ) -> Result<Output> {
@@ -2394,7 +2423,14 @@ impl<'a> CudaState<'a> {
                 cache.begin_prefill_pair()?;
             }
             let second = chunks.get(index + 1).filter(|_| self.pending.is_none());
-            let run = self.begin_chunk(first, self.position, trace, rows(index), 0, streaming)?;
+            let run = self.begin_chunk(
+                (first, images),
+                self.position,
+                trace,
+                rows(index),
+                0,
+                streaming,
+            )?;
             if first.len() == 1
                 && second.is_none()
                 && !streaming // The lease temporarily invalidates the decode slot table.
@@ -2415,7 +2451,7 @@ impl<'a> CudaState<'a> {
             if let Some(&second) = second {
                 let position = self.position + first.len();
                 runs.push(self.begin_chunk(
-                    second,
+                    (second, images),
                     position,
                     trace,
                     rows(index + 1),
@@ -2597,7 +2633,7 @@ impl<'a> CudaState<'a> {
     /// Embeds one chunk and sets up its residual stream.
     fn begin_chunk(
         &mut self,
-        ids: &[usize],
+        (ids, images): (&[usize], &[ImageRows]),
         position: usize,
         trace: bool,
         rows: Logits,
@@ -2619,12 +2655,23 @@ impl<'a> CudaState<'a> {
         self.timing.tokens += batch;
         let initial = self.timing.event(device)?;
         let raw = device.gather(&self.embedding, ids)?;
-        let cur = Arc::new(device.norm(
+        let mut cur = device.norm(
             &raw,
             Some(&self.embedding_norm),
             (width, chunk.batch),
             config.epsilon,
-        )?);
+        )?;
+        for (offset, rows) in images
+            .iter()
+            .filter_map(|image| image.within(position, batch, config.width))
+        {
+            let start = offset * config.width;
+            let mut target = cur
+                .try_slice_mut(start..start + rows.len())
+                .context("image rows outside the prefill chunk")?;
+            device.stream.memcpy_htod(rows, &mut target)?;
+        }
+        let cur = Arc::new(cur);
         self.timing.dense += Timing::seconds(&initial, &self.timing.event(device)?)?;
         // Writes go to `carry.blocks.len()`, which stays below the live block count.
         let stack = device.buffer(len * model.schedule.attn_res_blocks(config.block))?;
