@@ -183,7 +183,7 @@ dependencies = [
 
 [[package]]
 name = "bucle-cli"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -205,7 +205,7 @@ dependencies = [
 
 [[package]]
 name = "bucle-engine"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "anyhow",
  "bucle-gguf",
@@ -220,7 +220,7 @@ dependencies = [
 
 [[package]]
 name = "bucle-gguf"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "anyhow",
  "memmap2",
@@ -249,7 +249,7 @@ dependencies = [
 
 [[package]]
 name = "bucle-tokens"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "anyhow",
  "bucle-gguf",

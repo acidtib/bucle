@@ -1,5 +1,31 @@
 # Changelog
 
+## [0.1.8](https://github.com/acidtib/bucle/compare/v0.1.7...v0.1.8) (2026-12-05)
+
+
+### Features
+
+* accept images over the OpenAI and Anthropic APIs ([#281](https://github.com/acidtib/bucle/issues/281)) ([2af294d](https://github.com/acidtib/bucle/commit/2af294da94a05a3fa8238a29deaa9080dd844c40))
+* feed image embeddings into the prompt and key cached image spans ([#280](https://github.com/acidtib/bucle/issues/280)) ([4791334](https://github.com/acidtib/bucle/commit/4791334cacde049ca751912ff562cd88d3ad4a06))
+* load and run the Inkling 2 Mini vision encoder ([#279](https://github.com/acidtib/bucle/issues/279)) ([b55a9ee](https://github.com/acidtib/bucle/commit/b55a9eed50ab7f90ff9e8241af9f7b43554edf3d))
+* replace image parts with a text note instead of failing requests ([#275](https://github.com/acidtib/bucle/issues/275)) ([cd5e522](https://github.com/acidtib/bucle/commit/cd5e522431d1f8d9d464062b821a4ba97748dd04))
+* scale bucle plan decode estimates by GPU memory bandwidth ([#276](https://github.com/acidtib/bucle/issues/276)) ([bf1dcc5](https://github.com/acidtib/bucle/commit/bf1dcc55b0ad6a10514f3c51662951be682afdca))
+
+
+### Bug Fixes
+
+* account for serialized framing in prefix cache budget ([#268](https://github.com/acidtib/bucle/issues/268)) ([ba239b0](https://github.com/acidtib/bucle/commit/ba239b047c034e4a37ab41f4197d587823577e4a))
+* bound pool link confirm and probe streams with timeouts ([#271](https://github.com/acidtib/bucle/issues/271)) ([c6bbbfa](https://github.com/acidtib/bucle/commit/c6bbbfad55441bf9d47274e90064271f8d222714))
+* exclude shmem from reclaimable cgroup v2 file cache ([#272](https://github.com/acidtib/bucle/issues/272)) ([8a60f8a](https://github.com/acidtib/bucle/commit/8a60f8a72815b2a2860c370c325722b78cae7390))
+* handle nvidia-smi driver query failures in installer ([#265](https://github.com/acidtib/bucle/issues/265)) ([d2f5b33](https://github.com/acidtib/bucle/commit/d2f5b3372939218f2a70e6a8f0ed9fc702e52778))
+* **hub:** keep finished parallel chunks on unexpected range responses ([#269](https://github.com/acidtib/bucle/issues/269)) ([3e0f9bc](https://github.com/acidtib/bucle/commit/3e0f9bc323a8f5d0405d5e2c9ec21db4ad7adbe9))
+* randomize omitted HTTP sampling seeds ([#267](https://github.com/acidtib/bucle/issues/267)) ([a03fd98](https://github.com/acidtib/bucle/commit/a03fd986b2d24c8cd1be67aa113766d999113a68))
+* rank route scores in IEEE total order so NaN picks stay valid ([#278](https://github.com/acidtib/bucle/issues/278)) ([259fc99](https://github.com/acidtib/bucle/commit/259fc997054051f56fdb242963342ae780daad5c))
+* reject 0 GPUs in bucle plan, size VRAM per file, key bucle-plan by hardware ([#270](https://github.com/acidtib/bucle/issues/270)) ([f2931a6](https://github.com/acidtib/bucle/commit/f2931a6e0ee6b8ba14df57cbe559e1330ff8ff02))
+* reject unroutable pool owner addresses and bind IPv6 owners ([#274](https://github.com/acidtib/bucle/issues/274)) ([536ec95](https://github.com/acidtib/bucle/commit/536ec95a4d91f232d0f6ae8665d601a745b43ed1))
+* return Anthropic reasoning as thinking blocks and honor thinking ([#277](https://github.com/acidtib/bucle/issues/277)) ([a42dd9e](https://github.com/acidtib/bucle/commit/a42dd9e8f5d48f01305fda5537437ebbf84b0bbd))
+* split pre-tokenizer input without regex backtracking ([#273](https://github.com/acidtib/bucle/issues/273)) ([20b26bb](https://github.com/acidtib/bucle/commit/20b26bbd2ec5c02b73006d7150002adc6f634b04))
+
 ## [0.1.7](https://github.com/acidtib/bucle/compare/v0.1.6...v0.1.7) (2026-12-04)
 
 
