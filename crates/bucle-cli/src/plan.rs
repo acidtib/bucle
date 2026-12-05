@@ -122,14 +122,50 @@ fn measured_quality() -> Result<Vec<Quality>> {
         .collect()
 }
 
+struct Gpu {
+    ordinal: usize,
+    name: String,
+    total_bytes: u64,
+    display: bool,
+    free: usize,
+    total: usize,
+}
+
+enum Gpus {
+    Given(Vec<u64>),
+    Detected(Vec<Gpu>),
+}
+
 struct Pool {
-    gpu_bytes: Vec<u64>,
+    gpus: Gpus,
     host_available: u64,
     headroom: u64,
 }
 
+fn probe_devices() -> Result<Vec<Gpu>> {
+    let probes = crate::gpus::probe_all()?;
+    probes
+        .iter()
+        .map(|probe| -> Result<Gpu> {
+            let device = CudaContext::new(probe.ordinal)
+                .with_context(|| format!("open CUDA device {} for plan", probe.ordinal))?;
+            let (free, total) = device
+                .mem_get_info()
+                .with_context(|| format!("read VRAM on CUDA device {}", probe.ordinal))?;
+            Ok(Gpu {
+                ordinal: probe.ordinal,
+                name: probe.name.clone(),
+                total_bytes: probe.total_bytes,
+                display: probe.display,
+                free,
+                total,
+            })
+        })
+        .collect()
+}
+
 impl Pool {
-    fn detect(layout: &ExpertLayout, ram_gib: Option<f64>, gpu_mib: &[u64]) -> Result<Self> {
+    fn detect(ram_gib: Option<f64>, gpu_mib: &[u64]) -> Result<Self> {
         let (_, available, headroom) = CudaState::host_memory()?;
         let host_available = match ram_gib {
             Some(gib) => {
@@ -138,13 +174,31 @@ impl Pool {
             }
             None => available,
         };
-        if !gpu_mib.is_empty() {
-            return Ok(Self {
-                gpu_bytes: gpu_mib.iter().map(|mib| mib * MIB as u64).collect(),
+        if gpu_mib.is_empty() {
+            Self::from_devices(probe_devices()?, host_available, headroom)
+        } else {
+            Ok(Self {
+                gpus: Gpus::Given(gpu_mib.iter().map(|mib| mib * MIB as u64).collect()),
                 host_available,
                 headroom,
-            });
+            })
         }
+    }
+
+    fn from_devices(devices: Vec<Gpu>, host_available: u64, headroom: u64) -> Result<Self> {
+        crate::gpus::ensure_devices(devices.len())?;
+        Ok(Self {
+            gpus: Gpus::Detected(devices),
+            host_available,
+            headroom,
+        })
+    }
+
+    fn budgets(&self, layout: &ExpertLayout) -> Result<Vec<u64>> {
+        let devices = match &self.gpus {
+            Gpus::Given(bytes) => return Ok(bytes.clone()),
+            Gpus::Detected(devices) => devices,
+        };
         let ring_bytes = usize::try_from(layout.sliding_row_bytes)
             .context("sliding-window ring too large")?
             .checked_mul(LARGE_CHUNK_GROWTH)
@@ -152,20 +206,26 @@ impl Pool {
         let fixed = fixed_bytes(layout.dense_bytes(), false, ring_bytes, 0)?;
         let bytes_per_token = usize::try_from(layout.kv_bytes_per_token)
             .context("K/V row too large for this platform")?;
-        let probes = crate::gpus::probe_all()?;
-        let gpu_bytes = probes
+        devices
             .iter()
-            .map(|probe| -> Result<u64> {
-                let device = CudaContext::new(probe.ordinal)
-                    .with_context(|| format!("open CUDA device {} for plan", probe.ordinal))?;
-                let (free, total) = device
-                    .mem_get_info()
-                    .with_context(|| format!("read VRAM on CUDA device {}", probe.ordinal))?;
-                let available = available_bytes(probe.ordinal, free, total, fixed, probe.display);
-                let first_page = if probe.ordinal == 0 {
+            .map(|device| -> Result<u64> {
+                let available = available_bytes(
+                    device.ordinal,
+                    device.free,
+                    device.total,
+                    fixed,
+                    device.display,
+                );
+                let first_page = if device.ordinal == 0 {
                     let page =
                         first_page_bytes(None, INITIAL_KV_TOKENS, available, bytes_per_token)?;
-                    check_primary_vram(&probe.name, probe.total_bytes, fixed, probe.display, page)?;
+                    check_primary_vram(
+                        &device.name,
+                        device.total_bytes,
+                        fixed,
+                        device.display,
+                        page,
+                    )?;
                     page
                 } else {
                     0
@@ -173,12 +233,7 @@ impl Pool {
                 u64::try_from(available.saturating_sub(first_page))
                     .context("GPU budget too large for this platform")
             })
-            .collect::<Result<_>>()?;
-        Ok(Self {
-            gpu_bytes,
-            host_available,
-            headroom,
-        })
+            .collect()
     }
 }
 
@@ -195,7 +250,7 @@ struct Estimate {
     classes: Vec<Class>,
 }
 
-fn estimate(layout: &ExpertLayout, pool: &Pool, routes: &Routes) -> Result<Estimate> {
+fn estimate(layout: &ExpertLayout, gpu_bytes: &[u64], routes: &Routes) -> Result<Estimate> {
     ensure!(
         routes.visits == layout.visit_layers.len()
             && layout
@@ -228,7 +283,7 @@ fn estimate(layout: &ExpertLayout, pool: &Pool, routes: &Routes) -> Result<Estim
             .or_default()
             .push(index);
     }
-    let mut slots = vec![0usize; pool.gpu_bytes.len()];
+    let mut slots = vec![0usize; gpu_bytes.len()];
     let mut gpu_expert_bytes = 0;
     let mut classes = Vec::new();
     for ((_, _, stride), layers) in groups {
@@ -236,7 +291,7 @@ fn estimate(layout: &ExpertLayout, pool: &Pool, routes: &Routes) -> Result<Estim
         let demand = stride * routes.experts as u64 * layers.len() as u64;
         let mut remaining = demand / stride;
         let mut class_slots = 0;
-        for (device, &budget) in slots.iter_mut().zip(&pool.gpu_bytes) {
+        for (device, &budget) in slots.iter_mut().zip(gpu_bytes) {
             let share = (u128::from(budget) * u128::from(demand)
                 / u128::from(layout.expert_bytes.max(1))) as u64;
             let count = (share / stride).min(remaining);
@@ -503,18 +558,15 @@ fn candidates(
     let routes = Routes::recorded()?;
     let quality = measured_quality()?;
     let rows = rows(sources)?;
-    let reference = rows
-        .iter()
-        .find_map(|row| row.layout.as_ref().ok())
-        .context("no file has a readable Inkling 2 Mini GGUF header")?;
-    let pool = Pool::detect(reference, ram_gib, gpu_mib)?;
+    let pool = Pool::detect(ram_gib, gpu_mib)?;
     let mut candidates = Vec::new();
     let mut estimates = Vec::new();
     for row in rows {
         let usable = (|| -> Result<_> {
             let layout = row.layout?;
             ensure!(layout.cuda(), "no CUDA kernel for its expert formats");
-            let estimate = estimate(&layout, &pool, &routes)?;
+            let gpu_bytes = pool.budgets(&layout)?;
+            let estimate = estimate(&layout, &gpu_bytes, &routes)?;
             let needed =
                 layout.file_bytes.saturating_sub(estimate.gpu_expert_bytes) + pool.headroom;
             ensure!(
@@ -677,6 +729,8 @@ fn short_reason(error: &anyhow::Error) -> String {
         format!("{} RAM", &text[start..start + end])
     } else if text.contains("another model shape") {
         "other model shape".to_owned()
+    } else if text.contains("needs at least") {
+        "too big for GPU 0".to_owned()
     } else if text.contains("unsupported") {
         "unsupported type".to_owned()
     } else if text.contains("could not read the GGUF header") {
@@ -715,13 +769,18 @@ pub fn resolve_model(model: &std::ffi::OsStr, replan: bool) -> Result<std::path:
         .filter(|text| !Path::new(text).exists() && !text.contains(':'))
         .filter(|text| text.split('/').count() == 2);
     if let Some(repo) = repo {
-        let remembered = if replan { None } else { hub::planned(repo) };
+        let identity = hardware_identity()?;
+        let remembered = if replan {
+            None
+        } else {
+            hub::planned(repo, &identity)
+        };
         let planned = match remembered {
             Some(name) => Some(name),
             None => match choose(&[repo.to_string()]) {
                 Ok(name) => {
                     eprintln!("bucle plan picked {name} for this machine");
-                    hub::remember_plan(repo, &name)?;
+                    hub::remember_plan(repo, &name, &identity)?;
                     Some(name)
                 }
                 Err(error) => {
@@ -735,6 +794,17 @@ pub fn resolve_model(model: &std::ffi::OsStr, replan: bool) -> Result<std::path:
         }
     }
     hub::local_or_pull(model, hub::Role::Model)
+}
+
+fn hardware_identity() -> Result<String> {
+    let probes = crate::gpus::probe_all()?;
+    crate::gpus::ensure_devices(probes.len())?;
+    let (total, _, _) = CudaState::host_memory()?;
+    let gpus: Vec<String> = probes
+        .iter()
+        .map(|probe| format!("{} {}", probe.name, probe.total_bytes))
+        .collect();
+    Ok(format!("{}; host RAM {} GiB", gpus.join(", "), total >> 30))
 }
 
 pub fn choose(sources: &[String]) -> Result<String> {
@@ -759,15 +829,30 @@ fn plan_sources(sources: &[String]) -> Vec<String> {
 pub fn plan(args: &PlanArgs) -> Result<()> {
     let sources = plan_sources(&args.sources);
     let (pool, candidates, estimates) = candidates(&sources, args.ram_gib, &args.gpu_mib)?;
-    let gpus: Vec<String> = pool
-        .gpu_bytes
-        .iter()
-        .enumerate()
-        .map(|(ordinal, bytes)| format!("GPU {ordinal} {:.1} GiB", *bytes as f64 / GIB))
-        .collect();
+    let gpus = match &pool.gpus {
+        Gpus::Given(bytes) => format!(
+            "Expert cache: {}",
+            bytes
+                .iter()
+                .enumerate()
+                .map(|(ordinal, bytes)| format!("GPU {ordinal} {:.1} GiB", *bytes as f64 / GIB))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        Gpus::Detected(devices) => devices
+            .iter()
+            .map(|device| {
+                format!(
+                    "GPU {} {:.1} GiB free",
+                    device.ordinal,
+                    device.free as f64 / GIB
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", "),
+    };
     println!(
-        "Expert cache: {}; host RAM available {:.1} GiB",
-        gpus.join(", "),
+        "{gpus}; host RAM available {:.1} GiB",
         pool.host_available as f64 / GIB
     );
     let picked = pick(&candidates);
@@ -802,7 +887,7 @@ pub fn plan(args: &PlanArgs) -> Result<()> {
         .filter_map(|candidate| Some((candidate, candidate.usable.as_ref().err()?)))
         .filter(|(_, error)| {
             let reason = short_reason(error);
-            reason != "no CUDA kernel" && !reason.ends_with(" RAM")
+            reason != "no CUDA kernel" && reason != "too big for GPU 0" && !reason.ends_with(" RAM")
         })
         .collect();
     if !failed.is_empty() {
@@ -869,12 +954,38 @@ mod tests {
         }
     }
 
-    fn pool(gpu_mib: &[u64]) -> Pool {
-        Pool {
-            gpu_bytes: gpu_mib.iter().map(|mib| mib * MIB as u64).collect(),
-            host_available: 64 << 30,
-            headroom: 2 << 30,
-        }
+    fn budgets(gpu_mib: &[u64]) -> Vec<u64> {
+        gpu_mib.iter().map(|mib| mib * MIB as u64).collect()
+    }
+
+    #[test]
+    fn zero_gpus_are_rejected_when_detecting_pool() {
+        let Err(error) = Pool::from_devices(Vec::new(), 64 << 30, 2 << 30) else {
+            panic!("a pool with no GPUs was accepted");
+        };
+        assert_eq!(error.to_string(), crate::gpus::NO_DEVICES_MESSAGE);
+    }
+
+    #[test]
+    fn detected_pool_sizes_gpu_budgets_per_file_layout() -> Result<()> {
+        let gpu = Gpu {
+            ordinal: 0,
+            name: "test card".to_owned(),
+            total_bytes: 8 << 30,
+            display: false,
+            free: 7 << 30,
+            total: 8 << 30,
+        };
+        let pool = Pool::from_devices(vec![gpu], 64 << 30, 2 << 30)?;
+        let small = layout(5);
+        let mut large = layout(5);
+        large.dense_gpu_bytes = 3 << 30;
+        let small = pool.budgets(&small)?;
+        let large = pool.budgets(&large)?;
+        assert_eq!(small.len(), 1);
+        assert_eq!(large.len(), 1);
+        assert_eq!(small[0], large[0] + (1 << 30));
+        Ok(())
     }
 
     #[test]
@@ -893,10 +1004,10 @@ mod tests {
     fn hits_grow_with_the_cache_and_stop_at_every_expert() -> Result<()> {
         let routes = Routes::recorded()?;
         let layout = layout(5);
-        let none = estimate(&layout, &pool(&[0]), &routes)?;
-        let one = estimate(&layout, &pool(&[4000]), &routes)?;
-        let two = estimate(&layout, &pool(&[4000, 7000]), &routes)?;
-        let all = estimate(&layout, &pool(&[100_000]), &routes)?;
+        let none = estimate(&layout, &budgets(&[0]), &routes)?;
+        let one = estimate(&layout, &budgets(&[4000]), &routes)?;
+        let two = estimate(&layout, &budgets(&[4000, 7000]), &routes)?;
+        let all = estimate(&layout, &budgets(&[100_000]), &routes)?;
         assert_eq!(none.decode_hits, 0.0);
         assert!(0.0 < one.decode_hits && one.decode_hits < two.decode_hits);
         assert_eq!(all.decode_hits, 1.0);

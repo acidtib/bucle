@@ -197,16 +197,23 @@ fn plan_path(repo: &str) -> Result<PathBuf> {
         .join(PLAN_FILE))
 }
 
-pub fn planned(repo: &str) -> Option<String> {
-    let name = fs::read_to_string(plan_path(repo).ok()?).ok()?;
-    let name = name.trim();
-    (Role::Model.holds(name) && is_safe_path(name)).then(|| name.to_string())
+pub fn planned(repo: &str, identity: &str) -> Option<String> {
+    let text = fs::read_to_string(plan_path(repo).ok()?).ok()?;
+    parse_plan(&text, identity)
 }
 
-pub fn remember_plan(repo: &str, name: &str) -> Result<()> {
+fn parse_plan(text: &str, identity: &str) -> Option<String> {
+    let mut lines = text.lines();
+    let name = lines.next()?.trim();
+    let stored = lines.next()?.trim();
+    (stored == identity && Role::Model.holds(name) && is_safe_path(name)).then(|| name.to_string())
+}
+
+pub fn remember_plan(repo: &str, name: &str, identity: &str) -> Result<()> {
     let path = plan_path(repo)?;
     fs::create_dir_all(path.parent().context("plan directory")?)?;
-    fs::write(&path, name).with_context(|| format!("write {}", path.display()))
+    fs::write(&path, format!("{name}\n{identity}\n"))
+        .with_context(|| format!("write {}", path.display()))
 }
 
 pub struct HeaderSource {
@@ -1606,6 +1613,30 @@ mod tests {
         ] {
             assert_eq!(ModelRef::parse(local, Role::Model), None, "{local}");
         }
+    }
+
+    #[test]
+    fn plans_are_used_only_for_the_same_hardware() -> Result<()> {
+        let identity = "test card 8589934592; host RAM 64 GiB";
+        let name = "Inkling-2-Mini-UD-Q4_K_XL.gguf";
+        let stored = |name: &str, identity: &str| format!("{name}\n{identity}\n");
+        assert_eq!(
+            parse_plan(&stored(name, identity), identity).as_deref(),
+            Some(name)
+        );
+        assert_eq!(
+            parse_plan(
+                &stored(name, identity),
+                "other card 8589934592; host RAM 64 GiB"
+            ),
+            None
+        );
+        assert_eq!(parse_plan(name, identity), None);
+        assert_eq!(
+            parse_plan(&stored("..\\evil.gguf", identity), identity),
+            None
+        );
+        Ok(())
     }
 
     #[test]
