@@ -36,7 +36,7 @@ jobs:
             target
           key: x86_64-linux-${{ hashFiles('Cargo.lock') }}
       - name: Test
-        run: cargo test --release
+        run: cargo test --release --features cuda
       - name: Build
         # Baseline x86-64: the AVX2 kernels are picked at run time, and an x86-64-v3 build
         # measured no faster (#59).
@@ -85,7 +85,7 @@ jobs:
           sub-packages: '["nvcc", "cudart", "cuobjdump"]'
       - uses: dtolnay/rust-toolchain@stable
       - name: Test
-        run: cargo test --release
+        run: cargo test --release --features cuda
       - name: Build
         env:
           RUSTFLAGS: -C target-cpu=x86-64
