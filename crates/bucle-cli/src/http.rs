@@ -1,4 +1,5 @@
 use std::{
+    hash::{BuildHasher, RandomState},
     io::{self, BufRead, BufReader, Read, Write},
     net::{TcpListener, TcpStream},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -109,25 +110,29 @@ impl ChatRequest {
                 _ => Ok(default),
             }
         };
-        let number = |name, default| -> Result<u64> {
-            match body.get(name) {
-                Some(value) if !value.is_null() => value
-                    .as_u64()
-                    .with_context(|| format!("{name} must be a nonnegative integer")),
-                _ => Ok(default),
-            }
+        let number = |name| -> Result<Option<u64>> {
+            body.get(name)
+                .filter(|value| !value.is_null())
+                .map(|value| {
+                    value
+                        .as_u64()
+                        .with_context(|| format!("{name} must be a nonnegative integer"))
+                })
+                .transpose()
         };
-        let top_k = number("top_k", 0)?.try_into()?;
+        let top_k = number("top_k")?.unwrap_or(0).try_into()?;
         // Absent limits mean the reply may use the rest of the context; Session::prepare
         // caps the value at capacity minus the prompt.
-        let limit = number("max_tokens", usize::MAX as u64)?;
-        let limit = number("max_completion_tokens", limit)?.try_into()?;
+        let limit = number("max_tokens")?.unwrap_or(usize::MAX as u64);
+        let limit = number("max_completion_tokens")?
+            .unwrap_or(limit)
+            .try_into()?;
         let sampling = Sampling {
             temperature: float("temperature", 0.0)?,
             top_k,
             top_p: float("top_p", 1.0)?,
             min_p: float("min_p", 0.0)?,
-            seed: number("seed", 0)?,
+            seed: number("seed")?.unwrap_or_else(|| RandomState::new().hash_one(())),
         };
         let stream = body.get("stream").map_or(Ok(false), |value| {
             value.as_bool().context("stream must be boolean")
@@ -1230,6 +1235,39 @@ mod tests {
     fn negative_token_limits_are_rejected() {
         assert!(request(Api::OpenAi, json!({"max_tokens": -1})).is_err());
         assert!(request(Api::OpenAi, json!({"max_completion_tokens": -1})).is_err());
+    }
+
+    #[test]
+    fn requests_without_a_seed_sample_different_tokens() -> Result<()> {
+        let sample = |api, fields| -> Result<Vec<_>> {
+            let mut sampler = bucle_tokens::Sampler::new(request(api, fields)?.options.sampling)?;
+            (0..16).map(|_| sampler.sample(&[0.0; 256])).collect()
+        };
+        for api in [Api::OpenAi, Api::Anthropic] {
+            let fields = json!({"temperature": 1.0});
+            let first = sample(api, fields.clone())?;
+            assert_ne!(first, sample(api, fields)?);
+            assert_ne!(
+                first,
+                sample(api, json!({"temperature": 1.0, "seed": null}))?
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_sampling_seeds_are_preserved_and_validated() -> Result<()> {
+        for seed in [0, 42, u64::MAX] {
+            let fields = json!({"temperature": 1.0, "seed": seed});
+            let sampling = request(Api::OpenAi, fields.clone())?.options.sampling;
+            let repeated = request(Api::OpenAi, fields)?.options.sampling;
+            assert_eq!(sampling.seed, seed);
+            assert_eq!(repeated.seed, seed);
+        }
+        for seed in [json!(-1), json!(0.5), json!("42")] {
+            assert!(request(Api::OpenAi, json!({"seed": seed})).is_err());
+        }
+        Ok(())
     }
 
     #[test]
