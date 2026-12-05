@@ -68,15 +68,16 @@ impl FromStr for JoinToken {
 }
 
 pub(crate) fn validate_address(addr: &str) -> Result<()> {
-    if addr.parse::<SocketAddr>().is_ok() {
-        return Ok(());
+    if let Ok(addr) = addr.parse::<SocketAddr>() {
+        return crate::membership::validate_link_addr(addr);
     }
     let (host, port) = addr.rsplit_once(':').ok_or(PoolError::InvalidAddress)?;
+    let port = port.parse::<u16>().map_err(|_| PoolError::InvalidAddress)?;
     if host.is_empty()
+        || port == 0
         || !host
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_'))
-        || port.parse::<u16>().is_err()
     {
         return Err(PoolError::InvalidAddress);
     }
@@ -162,4 +163,42 @@ fn join_mac(secret: &[u8; 32], message: &[u8]) -> Result<Hmac<Sha256>> {
     let mut mac = Hmac::<Sha256>::new_from_slice(secret).map_err(|_| PoolError::JoinMac)?;
     mac.update(message);
     Ok(mac)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_address_rejects_port_zero_and_unspecified_ips() {
+        for bad in [
+            "192.168.1.5:0",
+            "0.0.0.0:7741",
+            "0.0.0.0:0",
+            "224.0.0.1:7741",
+            "239.255.255.250:7741",
+            "255.255.255.255:7741",
+            "myhost:0",
+            "[::]:7741",
+            "[ff02::1]:7741",
+            "[::1]:0",
+        ] {
+            assert!(validate_address(bad).is_err(), "accepted {bad}");
+        }
+    }
+
+    #[test]
+    fn validate_address_accepts_unicast_addresses_and_hostnames() {
+        for good in [
+            "192.168.1.5:7741",
+            "255.255.255.254:7741",
+            "myhost:7741",
+            "example.com:7741",
+            "[::1]:7741",
+            "[fe80::1]:7741",
+            "[2001:db8::1]:7741",
+        ] {
+            assert!(validate_address(good).is_ok(), "rejected {good}");
+        }
+    }
 }
