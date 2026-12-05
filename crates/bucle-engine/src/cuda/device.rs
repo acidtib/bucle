@@ -216,6 +216,13 @@ kernels!(
     decode_signal,
     chunk_merge,
     greedy_argmax,
+    vision_gemm,
+    vision_init,
+    vision_layer_norm,
+    vision_rope,
+    vision_attention,
+    vision_residual,
+    vision_merge,
 );
 
 impl Device {
