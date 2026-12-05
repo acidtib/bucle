@@ -567,6 +567,10 @@ impl Model {
         &self.schedule
     }
 
+    pub fn width(&self) -> usize {
+        self.config.width
+    }
+
     pub fn default_passes(&self) -> usize {
         self.default_passes
     }

@@ -7,8 +7,12 @@ use anyhow::{Context, Result, bail, ensure};
 use bucle_cli::DraftDepth;
 #[cfg(feature = "cuda")]
 use bucle_cli::ServeArgs;
-use bucle_engine::{Model, State};
-use bucle_tokens::Sampler;
+use bucle_cli::prompt_images::{Expanded, PLACEHOLDER, PromptImage};
+use bucle_engine::{
+    Model, State,
+    vision::{self, ImageRows, Projector},
+};
+use bucle_tokens::{Sampler, Tokenizer};
 use clap::{Args, Parser, Subcommand};
 
 #[derive(Parser)]
@@ -146,6 +150,19 @@ struct Input {
     /// Write contiguous little-endian F32 rows without a header.
     #[arg(long)]
     binary: bool,
+    #[arg(
+        long,
+        value_name = "PATH",
+        help = "Vision projector GGUF for --image (logits and decode only)"
+    )]
+    mmproj: Option<PathBuf>,
+    #[arg(
+        long,
+        value_name = "PATH",
+        requires = "mmproj",
+        help = "Image for the next image placeholder token in the prompt, in order. Encoded on the CPU."
+    )]
+    image: Vec<PathBuf>,
     /// Test only: use these expert IDs instead of the router's top-k. Little-endian
     /// I32 `[token][visit][expert]`, as written by `tools/compare/llama_route.cpp`.
     #[arg(long)]
@@ -214,7 +231,8 @@ trait Inference {
     fn record_routes(&mut self);
     fn take_routes(&mut self) -> Vec<usize>;
     fn trace(&mut self, ids: &[usize]) -> Result<Vec<Vec<Vec<f32>>>>;
-    fn prefill(&mut self, ids: &[usize]) -> Result<Vec<Vec<f32>>>;
+    fn prefill_with_images(&mut self, ids: &[usize], images: &[ImageRows])
+    -> Result<Vec<Vec<f32>>>;
     fn prefill_last(&mut self, ids: &[usize]) -> Result<Vec<f32>>;
     fn decode(&mut self, id: usize) -> Result<Vec<f32>>;
     fn decode_greedy(&mut self, id: usize) -> Result<usize>;
@@ -240,8 +258,12 @@ macro_rules! inference {
             fn trace(&mut self, ids: &[usize]) -> Result<Vec<Vec<Vec<f32>>>> {
                 self.trace(ids)
             }
-            fn prefill(&mut self, ids: &[usize]) -> Result<Vec<Vec<f32>>> {
-                self.prefill(ids)
+            fn prefill_with_images(
+                &mut self,
+                ids: &[usize],
+                images: &[ImageRows],
+            ) -> Result<Vec<Vec<f32>>> {
+                self.prefill_with_images(ids, images)
             }
             fn prefill_last(&mut self, ids: &[usize]) -> Result<Vec<f32>> {
                 ($prefill_last)(self, ids)
@@ -453,6 +475,7 @@ fn main() -> Result<()> {
     if let Some(passes) = input.passes {
         model.set_passes(passes)?;
     }
+    let prompt = image_prompt(&command, &model, input)?;
     if let Some(path) = &input.experts {
         model.attach_experts(path)?;
     }
@@ -466,8 +489,8 @@ fn main() -> Result<()> {
             } => steps + speculate,
             _ => 0,
         };
-        let capacity = input
-            .tokens
+        let capacity = prompt
+            .ids
             .len()
             .checked_add(steps)
             .context("too many tokens")?;
@@ -515,7 +538,7 @@ fn main() -> Result<()> {
             readings.as_deref(),
         );
         bucle_cli::print_expert_pool(&state, &model, attention, prefill_activations)?;
-        return run(&command, input, &mut state);
+        return run(&command, input, &prompt, &mut state);
     }
     #[cfg(feature = "cuda")]
     ensure!(
@@ -527,10 +550,43 @@ fn main() -> Result<()> {
         input.kv_format.is_none(),
         "--kv-format requires --device cuda"
     );
-    run(&command, input, &mut model.state())
+    run(&command, input, &prompt, &mut model.state())
 }
 
-fn run(command: &Command, input: &Input, state: &mut impl Inference) -> Result<()> {
+fn image_prompt(command: &Command, model: &Model, input: &Input) -> Result<Expanded> {
+    let Some(mmproj) = &input.mmproj else {
+        return Ok(Expanded::text(input.tokens.clone()));
+    };
+    ensure!(
+        matches!(command, Command::Logits(_) | Command::Decode { .. }),
+        "--mmproj and --image apply to logits and decode only"
+    );
+    let projector = Projector::load(mmproj)?;
+    projector.check_output_width(model.width())?;
+    let tokenizer = Tokenizer::load(&input.model)?;
+    let placeholder = tokenizer
+        .special_tokens()
+        .find_map(|(token, id)| (token == PLACEHOLDER).then_some(id))
+        .with_context(|| format!("the model has no {PLACEHOLDER} token"))?;
+    let images = input
+        .image
+        .iter()
+        .map(|path| {
+            let bytes = std::fs::read(path)
+                .with_context(|| format!("could not read image {}", path.display()))?;
+            let pixels = vision::preprocess(&vision::decode(&bytes)?)?;
+            PromptImage::new(&pixels, projector.encode(&pixels), model.width())
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Expanded::expand(&input.tokens, placeholder, &images)
+}
+
+fn run(
+    command: &Command,
+    input: &Input,
+    prompt: &Expanded,
+    state: &mut impl Inference,
+) -> Result<()> {
     if let Some(path) = &input.routes {
         let bytes = std::fs::read(path)
             .with_context(|| format!("could not read route file {}", path.display()))?;
@@ -551,7 +607,7 @@ fn run(command: &Command, input: &Input, state: &mut impl Inference) -> Result<(
     }
     let mut output = BufWriter::new(io::stdout());
     if matches!(command, Command::Trace(_)) {
-        for token in state.trace(&input.tokens)? {
+        for token in state.trace(&prompt.ids)? {
             for visit in token {
                 write_row(&mut output, &visit, input.binary)?;
             }
@@ -563,9 +619,9 @@ fn run(command: &Command, input: &Input, state: &mut impl Inference) -> Result<(
         // Bench only needs the row that starts decode. Asking for the last row lets
         // the CUDA prefill skip the output head for the other rows, as serve does.
         let mut rows = if bench {
-            vec![state.prefill_last(&input.tokens)?]
+            vec![state.prefill_last(&prompt.ids)?]
         } else {
-            state.prefill(&input.tokens)?
+            state.prefill_with_images(&prompt.ids, &prompt.rows_from(0))?
         };
         let prefill = start.elapsed().as_secs_f64();
         if !bench {
@@ -589,8 +645,8 @@ fn run(command: &Command, input: &Input, state: &mut impl Inference) -> Result<(
                 writeln!(
                     output,
                     "prefill: {:.3} tokens/s ({prefill:.3} s, {} tokens)",
-                    input.tokens.len() as f64 / prefill,
-                    input.tokens.len()
+                    prompt.ids.len() as f64 / prefill,
+                    prompt.ids.len()
                 )?;
                 output.flush()?;
                 if profile {
@@ -624,7 +680,7 @@ fn run(command: &Command, input: &Input, state: &mut impl Inference) -> Result<(
                 "--speculate and --replay-decode-tokens cannot be combined"
             );
             if speculate > 0 && *steps > 0 {
-                let mut context = input.tokens.clone();
+                let mut context = prompt.ids.clone();
                 let mut next = Sampler::argmax(&logits)?;
                 let (mut passes, mut drafted, mut accepted_drafts) = (0, 0, 0);
                 let mut depth = DraftDepth::new(speculate);
